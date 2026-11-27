@@ -1,19 +1,28 @@
 #!/bin/bash
-# Takes a fresh snapshot on the VPS, copies it to this machine and verifies it locally.
-# Run from the laptop: scripts/pull_backup.sh ubuntu@<ip> [DEST]
+# Takes a fresh snapshot on the host running the monitor, copies it here and verifies it.
+# VPS:      scripts/pull_backup.sh ubuntu@<ip> [DEST]
+# Mac mini: scripts/pull_backup.sh --mac you@mini.local [DEST]
 set -euo pipefail
 
-TARGET="${1:-}"
-DEST="${2:-${MONEYMAKER_BACKUP_DIR:-data/backups}}"
 APP_USER="moneymaker"
 REMOTE_REPO="/home/$APP_USER/MoneyMaker"
+if [ "${1:-}" = "--mac" ]; then
+    APP_USER=""
+    REMOTE_REPO="${MONEYMAKER_REMOTE_REPO:-personal/MoneyMaker}"
+    shift
+fi
+REMOTE_REPO="${MONEYMAKER_REMOTE_REPO:-$REMOTE_REPO}"
+TARGET="${1:-}"
+DEST="${2:-${MONEYMAKER_BACKUP_DIR:-data/backups}}"
 
 usage() {
     cat >&2 <<EOF
-usage: $0 <ssh-target> [DEST]
-  ssh-target  e.g. ubuntu@203.0.113.10
+usage: $0 [--mac] <ssh-target> [DEST]
+  --mac       the monitor runs as the SSH user from ~/personal/MoneyMaker, as on the Mac mini
+              (set MONEYMAKER_REMOTE_REPO to change the path, relative to the remote home)
+  ssh-target  e.g. ubuntu@203.0.113.10 or you@mini.local
   DEST        local directory for the snapshot (default: $DEST)
-Requires passwordless sudo on the VPS, as Oracle's ubuntu user has by default.
+Without --mac, runs as the moneymaker user via passwordless sudo, as on the VPS.
 EOF
     exit 2
 }
@@ -24,22 +33,37 @@ say() { printf '==> %s\n' "$*"; }
 # Prints an error and exits.
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# Runs $* on the VPS as the app user from its repo.
-on_vps() { ssh "$TARGET" "sudo -u $APP_USER -H bash -lc 'cd $REMOTE_REPO && $*'"; }
+# Runs $* on the host from its repo, as the app user when one is set.
+on_host() {
+    if [ -n "$APP_USER" ]; then
+        ssh "$TARGET" "sudo -u $APP_USER -H bash -lc 'cd $REMOTE_REPO && $*'"
+    else
+        ssh "$TARGET" "bash -lc 'cd $REMOTE_REPO && $*'"
+    fi
+}
+
+# Streams the remote file $1, relative to the repo, to stdout.
+remote_cat() {
+    if [ -n "$APP_USER" ]; then
+        ssh "$TARGET" "sudo -u $APP_USER cat '$REMOTE_REPO/$1'"
+    else
+        ssh "$TARGET" "cat '$REMOTE_REPO/$1'"
+    fi
+}
 
 [ -n "$TARGET" ] || usage
 case "$TARGET" in -*) usage ;; esac
 
 say "snapshotting on $TARGET"
-on_vps "scripts/backup_db.sh" >&2
+on_host "scripts/backup_db.sh" >&2
 
-newest="$(on_vps "ls -1t data/backups/matches-*.db.gz | head -n 1" | tr -d '\r')"
+newest="$(on_host "ls -1t data/backups/matches-*.db.gz | head -n 1" | tr -d '\r')"
 [ -n "$newest" ] || die "no snapshot found on $TARGET"
 name="$(basename "$newest")"
 install -d -m 700 "$DEST"
 
 say "copying $name"
-ssh "$TARGET" "sudo -u $APP_USER cat '$REMOTE_REPO/$newest'" > "$DEST/.$name.part"
+remote_cat "$newest" > "$DEST/.$name.part"
 mv "$DEST/.$name.part" "$DEST/$name"
 chmod 600 "$DEST/$name"
 
