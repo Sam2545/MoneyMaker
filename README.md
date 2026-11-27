@@ -57,43 +57,71 @@ back to a local model without it; set `EMBEDDING_MODEL` to use an OpenRouter mod
 
 ## Running on a Mac mini
 
-The monitor runs unattended as the LaunchAgent `com.moneymaker.monitor` (started at login and
-restarted if it exits). AI discovery is **not** scheduled: run
-`uv run moneymaker match --scope crypto --match "btc|bitcoin|eth|sol|xrp"` by hand when you want
-to look for new templates, then `moneymaker review` to grade them; the monitor picks up new
+The Mac mini is the main host. It runs three LaunchAgents, started at login:
+`com.moneymaker.monitor` (restarted if it exits), `com.moneymaker.backup` (nightly snapshot) and
+`com.moneymaker.healthcheck` (heartbeat check every minute). AI discovery is **not** scheduled:
+run `uv run moneymaker match --scope crypto --match "btc|bitcoin|eth|sol|xrp"` by hand when you
+want to look for new templates, then `moneymaker review` to grade them; the monitor picks up new
 approvals at its next refresh.
+
+**One main copy of `data/matches.db`.** Once the mini runs, it holds the main database: grade
+pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing a separate
+`data/matches.db` on the laptop; the two would diverge with no way to merge them.
 
 1. **Keep it awake and running.** System Settings → Energy: turn on *Prevent automatic sleeping
    when the display is off* and *Start up automatically after a power failure* (or
    `sudo pmset -a sleep 0 disksleep 0 autorestart 1`). Turn on automatic login for the user that
-   runs the agent (System Settings → Users & Groups), since LaunchAgents only start in a
-   logged-in session.
-2. **FileVault.** With FileVault on, automatic login is disabled and the mini waits at the unlock
-   screen after every reboot, so the monitor stays down until someone logs in. Either keep
+   runs the agents (System Settings → Users & Groups), since LaunchAgents only start in a
+   logged-in session. Use wired ethernet, and put the mini on a UPS before it trades.
+2. **No surprise reboots.** System Settings → General → Software Update → Automatic Updates:
+   turn off *Install macOS updates* (keep security responses and system files on if you like)
+   and install updates yourself when nothing is running.
+3. **FileVault.** With FileVault on, automatic login is disabled and the mini waits at the unlock
+   screen after every reboot, so the agents stay down until someone logs in. Either keep
    FileVault on and log in after reboots (use `sudo fdesetup authrestart` for planned restarts),
    or turn it off and accept that the keys below sit unencrypted on disk.
-3. **Install.** Install [uv](https://docs.astral.sh/uv/) (it lands in `~/.local/bin`), clone the
-   repo and run `uv sync`. Copy these from your laptop, which are not in git:
-   - `.env` (API keys),
+4. **Remote access (optional).** To grade pairs or pull backups from the laptop, turn on
+   System Settings → General → Sharing → *Remote Login* for your user only, with key-based SSH.
+   Keep it reachable on your home network or over [Tailscale](https://tailscale.com); do not
+   forward port 22 on your router.
+5. **Install.** Install [uv](https://docs.astral.sh/uv/) (it lands in `~/.local/bin`), clone the
+   repo to `~/personal/MoneyMaker` and run `uv sync`. Copy these from your laptop, which are not
+   in git:
+   - `.env` (API keys; add `MONITOR_PING_URL`, see step 8), `chmod 600`,
    - `secrets/kalshi.pem` (`chmod 600`),
    - `data/matches.db`, your decisions and templates. Copy a consistent snapshot with
      `sqlite3 data/matches.db ".backup /tmp/matches.db"` and move that file, not the live
      `-wal` / `-shm` files.
-4. **Start.** `scripts/install_launchd.sh install` writes
-   `~/Library/LaunchAgents/com.moneymaker.monitor.plist` with this repo's path and starts it
-   with `launchctl bootstrap gui/$UID`. `scripts/install_launchd.sh render DIR` only writes the
-   plist to DIR for inspection.
-5. **Check.** `scripts/install_launchd.sh status` shows the agent state and the last heartbeat.
-   Logs go to `data/logs/monitor-YYYY-MM-DD.log`, daily summaries to
+6. **Start.** `scripts/install_launchd.sh install` writes the three plists to
+   `~/Library/LaunchAgents` with this repo's path and starts them with
+   `launchctl bootstrap gui/$UID`. `scripts/install_launchd.sh render DIR` only writes them to
+   DIR for inspection.
+7. **Backups.** `com.moneymaker.backup` snapshots `data/matches.db` at 03:17 into
+   `data/backups/matches-<UTC>.db.gz`, checks each with `pragma integrity_check` and keeps the
+   newest 14. These stay on the mini, so copy one off it regularly from the laptop:
+   `scripts/pull_backup.sh --mac you@<mini>.local` snapshots, copies and verifies it into
+   `data/backups/`. To restore, `scripts/install_launchd.sh uninstall`, `gunzip -c` the snapshot
+   over `data/matches.db`, delete any `matches.db-wal` / `-shm`, and install again.
+8. **Liveness alerts.** The monitor writes `data/monitor.heartbeat` every minute and
+   `com.moneymaker.healthcheck` GETs `MONITOR_PING_URL` from `.env` only while that heartbeat is
+   under 3 minutes old. Point it at a dead-man's-switch check (for example a free
+   [healthchecks.io](https://healthchecks.io) check with a 1-minute period and a few minutes'
+   grace) so you are emailed when pings stop, whether the monitor wedged, crashed, or the mini
+   lost power or network.
+9. **Check.** `scripts/install_launchd.sh status` shows each agent's state, the heartbeat age
+   and the newest snapshots. Logs go to `data/logs/monitor-YYYY-MM-DD.log` and
+   `data/logs/launchd-<job>.log`, daily summaries to
    `data/logs/opportunities-YYYY-MM-DD.{json,md}`, and `uv run moneymaker opportunities` prints
    the last 24 hours.
-6. **Update.** `git pull && uv sync && scripts/install_launchd.sh install` restarts the agent on
-   the new code. `scripts/install_launchd.sh uninstall` stops and removes it.
+10. **Update.** `git pull && uv sync && scripts/install_launchd.sh install` restarts the agents
+    on the new code. `scripts/install_launchd.sh uninstall` stops and removes them.
 
 `scripts/run_job.sh <command> [args...]` runs any `moneymaker` command the same way the agent does,
 appending to `data/logs/<command>-YYYY-MM-DD.log`.
 
 ## Running on a VPS (Oracle Cloud Always Free)
+
+An alternative to the Mac mini; run only one of the two.
 
 The monitor runs as the systemd service `moneymaker-monitor` under a dedicated `moneymaker` user,
 starts at boot without anyone logging in and restarts 30 s after it exits. Its output goes to
