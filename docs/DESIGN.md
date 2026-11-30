@@ -424,6 +424,20 @@ per contract, and correlated outcomes (every BTC pair settling YES in the same r
 batch at once. The bot never moves money between venues; it sizes against both balances,
 steers toward the venue with more cash, and alerts when a manual transfer is due.
 
+**No withdrawals or transfers, ever.** The bot trades only with the cash already in each
+account and never moves money out of an account or between accounts. This is enforced three
+ways:
+
+1. **Keys.** The Kalshi trading key is created with `read` + `write::trade` only. The PM US key
+   is a developer-portal key, which the docs give no withdrawal endpoint; confirm with support
+   (§9 question 8).
+2. **Code.** Each venue client sends authenticated requests only to an explicit allowlist of
+   method + path pairs (market data, balance, positions, orders, fills, settlements, order
+   create/cancel). Anything else raises before signing. No transfer, withdrawal, deposit,
+   subaccount or API-key endpoint is on the list, and a test fails if one is added.
+3. **Balances.** Keep only the trading balance on each venue; that, not the code, is the real
+   cap on any loss.
+
 **Balances (verified against the docs, 2026-11-30).**
 
 | | Kalshi | PM US |
@@ -431,7 +445,8 @@ steers toward the venue with more cash, and alerts when a manual transfer is due
 | Spendable cash | `GET /portfolio/balance` → `balance` (cents, "available"); confirm whether it already excludes resting orders, otherwise subtract the cost of this account's resting orders from `GET /portfolio/orders` (`/portfolio/summary/total_resting_order_value` is for FCM members only) | `GET /v1/account/balances` → `buyingPower` (after open orders); `unsettledFunds` is "not yet available to trade" |
 | Positions | `GET /portfolio/positions` | `GET /v1/portfolio/positions` |
 | Payouts | `GET /portfolio/settlements` | `GET /v1/portfolio/activities` with `ACTIVITY_TYPE_POSITION_RESOLUTION`; the payout is derived from `beforePosition` / `afterPosition` |
-| Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys; no withdrawal endpoint is documented, and withdrawals go only to the original payment method |
+| Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys |
+| Withdrawal APIs | Only `POST /margin/settlement_balance_withdrawal` on the separate Klear clearing API, with an admin bearer token and an MFA code; trade-API keys cannot call it | Only the partner `CashMovementService/CreateCashMovement`, firm-scoped and needing `write:cash-movements`; retail withdrawals go to the original payment method |
 
 **Sizing.** For each venue, `free = spendable − reserved − buffer`, where `reserved` is the cost
 plus fees of this process's in-flight orders on that venue and `buffer` (default 10% of the
