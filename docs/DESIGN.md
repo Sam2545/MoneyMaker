@@ -396,6 +396,24 @@ whose close times have not passed. Implications are priced only in their safe di
    within `hedge_max_loss_per_contract`. If that fails, unwind the first leg. Every naked contract
    counts against `max_unhedged_notional`.
 
+**Slow or rejected orders.** PM US rejects any order it has received but not processed within
+5 s during periods of high latency ("a 5-second stopgap to inbound orders"). Kalshi documents
+no equivalent. The executor treats every order as one of four outcomes: filled, partly filled,
+rejected, or unknown (our request timed out, or the connection dropped before a response).
+
+- **Unknown is never assumed unfilled.** Every order carries a client order id. On a timeout
+  the executor looks the order up by that id (REST, then the private WebSocket) before doing
+  anything else, and counts its full size as unhedged until the lookup settles it.
+- **First leg rejected or unfilled:** no position exists, so the trade is dropped. This is the
+  cheap failure, which is why the leg more likely to be rejected goes first: PM US while its
+  stopgap is in play, otherwise the less liquid leg.
+- **Second leg rejected after the first filled:** the first leg is naked. The hedge loop
+  retries the second leg at the break-even price while the book still allows it, within
+  `hedge_max_loss_per_contract`, and otherwise unwinds the first leg with an IOC sell. Each
+  retry re-reads the book; none waits longer than PM's 5 s window.
+- **PM `synchronousExecution`** is used with `maxBlockTime` ≤ 4 s, so our own wait ends before
+  PM's stopgap and a missing response means "unknown", not "rejected".
+
 ### 7.2 Risk controls (all enforced in `RiskManager`, outside the strategy)
 
 | Control | Default (start small) |
@@ -405,6 +423,7 @@ whose close times have not passed. Implications are priced only in their safe di
 | Max unhedged notional (global) | $25. Any breach halts new entries |
 | Max daily realized loss | $25. Kill switch: halt and cancel all open orders |
 | Stale data | No entries if either book's age > 1.5 s or its WS is reconnecting |
+| Venue latency | No entries on a venue while its order acknowledgement p90 over the last 5 min exceeds 1 s, its feed delay (§5.4 leg timing) p90 exceeds 1 s, or it rejected an order for latency in the last 5 min; resumes after 5 min clear |
 | Clock skew | Halt if local clock vs exchange > 5 s (PM US rejects at 30 s) |
 | Rules drift | Suspend a pair whenever either market's rules hash changes |
 | Reconciliation | Every 30 s, compare the internal positions/balances with each venue's portfolio API; any mismatch halts |
