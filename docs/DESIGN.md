@@ -471,31 +471,39 @@ ways:
 | Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys |
 | Withdrawal APIs | Only `POST /margin/settlement_balance_withdrawal` on the separate Klear clearing API, with an admin bearer token and an MFA code; trade-API keys cannot call it | Only the partner `CashMovementService/CreateCashMovement`, firm-scoped and needing `write:cash-movements`; retail withdrawals go to the original payment method |
 
-**Sizing.** For each venue, `free = spendable − reserved − buffer`, where `reserved` is the cost
-plus fees of this process's in-flight orders on that venue and `buffer` (default 10% of the
-venue's equity) is kept for hedge-loop retries and unwinds. A trade's size is the minimum of the
-depth-sized `C` (§5.1), `free_kalshi / cost_per_contract_kalshi`,
-`free_pm / cost_per_contract_pm` and the §7.2 limits, where each venue's cost per contract
-includes its fee at the order price. Every decision logs which of these bound it (`depth`,
-`cash_kalshi`, `cash_pm` or a risk limit), so adding capital is justified only when `cash_*`
-binds often.
+**Sizing (`treasury.py`).** For each venue, `free = spendable − reserved − buffer`, where
+`reserved` is the cost plus fees of this process's orders sent since the last balance read and
+`buffer` is 10% of the venue's equity, kept for hedge-loop retries and unwinds. Equity is
+spendable cash plus positions marked at the bid; reserved cash is still inside spendable until
+a balance read reflects the order. A balance read that began after a reservation was made
+clears it, except for orders whose outcome is unknown, which stay reserved until resolved.
 
-**Steering.** Let `share_v = equity_v / (equity_kalshi + equity_pm)`, with equity = spendable
-cash + reserved + positions marked at the bid. When an opportunity is ranked, a direction that
-spends `s_v` dollars on venue v is penalized by `λ · max(0, target_v − share_v) · s_v / C` per
-contract, with `target_v = 0.5` and `λ` tuned in paper trading. This prefers, among profitable
-directions and pairs, the ones whose expensive leg sits on the venue with more cash. It
-never makes an unprofitable trade look profitable: the penalty applies only in ranking, after
-the §5.1 threshold.
+A trade's size is the largest whole number of contracts within every cap: book depth (§5.1),
+each venue's `(free − $0.01) / cost_per_contract` (the cent covers per-order fee rounding), the
+$50 per-pair notional and each venue's remaining room under its $500 notional (open exposure
+plus reservations). Each leg's cost per contract is its average fill price plus its unrounded
+fee. Every decision records the caps and which one bound (`depth`, `pair_limit`,
+`cash_<venue>`, `venue_limit_<venue>`), so adding capital is justified only when `cash_*` binds
+often.
 
-**Transfers.** When either `share_v` falls below 0.30, the bot sends a `capital.rebalance`
-alert naming the amount that would restore 50/50. Below 0.15 it stops opening trades that
-spend on that venue until the alert clears. Transfers are manual (withdraw to bank, deposit to
-the other venue) and slow: PM US deposits take 3–4 business days to clear for withdrawal by ACH
-or debit card and 1 business day by wire, withdrawals follow deposits first-in-first-out back
-to the original method, and ACH deposits give instant buying power for part of the amount.
-Kalshi's transfer timing is not in its API docs. The buffer and thresholds must therefore
-absorb several days of drift.
+**Target split.** Each venue's target share of total equity is an exponential average of its
+share of spending per executed trade over about 50 trades, starting at 50/50 and clamped to
+20–80%, so a strategy that habitually holds the expensive leg on one venue does not keep
+flagging that venue as short.
+
+**Transfers.** When a venue's equity share falls below 60% of its target (30% at a 50/50
+target), the bot raises a `capital.rebalance` alert with the transfer that would bring it back
+to target. Transfers are manual (withdraw to bank, deposit to the other venue) and slow: PM US
+deposits take 3–4 business days to clear for withdrawal by ACH or debit card and 1 business day
+by wire, withdrawals follow deposits first-in-first-out back to the original method, and ACH
+deposits give instant buying power for part of the amount. Kalshi's transfer timing is not in
+its API docs. The buffer and thresholds must therefore absorb several days of drift.
+
+**Steering and hard stop (under revision).** The earlier draft penalized directions that spend
+on the venue below target and stopped trades that spend on a venue under 15%. Both are on
+hold: every pair spends on both venues, so the stop would halt all trading, and with fair
+prices the expected payout on each venue equals what it spends, so steering changes where cash
+is locked until settlement but not where equity drifts. See §9 question 11.
 
 **Settlement latency.** Neither venue documents how long after resolution a payout becomes
 spendable ("typically shortly after expiration" on Kalshi; PM `unsettledFunds` until then).
@@ -554,3 +562,6 @@ Open questions:
     implying Θ ≈ 0.110 for that sports market (0.1095–0.1112 under cent rounding), and the maker
     was paid a $0.06 rebate. Compare against each market's `feeCoefficient` on the test trades;
     the fee model does not yet credit maker rebates.
+11. Capital steering: should ranking prefer directions that lock less cash on the venue with less
+    free cash (which keeps it trading longer before a transfer), and should a venue with
+    exhausted free cash halt all new entries or only shrink them through the `cash_*` cap?
