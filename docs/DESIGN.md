@@ -415,6 +415,55 @@ The order-placement code path is **disabled by default** (`LIVE_TRADING=false`).
 venue only after: eligibility is verified, PM `BUY_SHORT` price semantics are confirmed, Kalshi fees
 are reconciled, and the Phase 4 exit criterion is met.
 
+### 7.3 Capital across venues (`Treasury`)
+
+Every pair pays $1 on exactly one venue, so cash moves toward the venue whose leg won. Buying
+Kalshi YES at 0.45 and PM NO at 0.50 changes Kalshi cash by +0.55 and PM by −0.50 per contract
+on YES, or −0.45 and +0.50 on NO. Over many trades the split is a random walk of about ±$0.50
+per contract, and correlated outcomes (every BTC pair settling YES in the same rally) move a
+batch at once. The bot never moves money between venues; it sizes against both balances,
+steers toward the venue with more cash, and alerts when a manual transfer is due.
+
+**Balances (verified against the docs, 2026-11-30).**
+
+| | Kalshi | PM US |
+|---|---|---|
+| Spendable cash | `GET /portfolio/balance` → `balance` (cents, "available"); confirm whether it already excludes resting orders, otherwise subtract the cost of this account's resting orders from `GET /portfolio/orders` (`/portfolio/summary/total_resting_order_value` is for FCM members only) | `GET /v1/account/balances` → `buyingPower` (after open orders); `unsettledFunds` is "not yet available to trade" |
+| Positions | `GET /portfolio/positions` | `GET /v1/portfolio/positions` |
+| Payouts | `GET /portfolio/settlements` | `GET /v1/portfolio/activities` with `ACTIVITY_TYPE_POSITION_RESOLUTION`; the payout is derived from `beforePosition` / `afterPosition` |
+| Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys; no withdrawal endpoint is documented, and withdrawals go only to the original payment method |
+
+**Sizing.** For each venue, `free = spendable − reserved − buffer`, where `reserved` is the cost
+plus fees of this process's in-flight orders on that venue and `buffer` (default 10% of the
+venue's equity) is kept for hedge-loop retries and unwinds. A trade's size is the minimum of the
+depth-sized `C` (§5.1), `free_kalshi / cost_per_contract_kalshi`,
+`free_pm / cost_per_contract_pm` and the §7.2 limits, where each venue's cost per contract
+includes its fee at the order price. Every decision logs which of these bound it (`depth`,
+`cash_kalshi`, `cash_pm` or a risk limit), so adding capital is justified only when `cash_*`
+binds often.
+
+**Steering.** Let `share_v = equity_v / (equity_kalshi + equity_pm)`, with equity = spendable
+cash + reserved + positions marked at the bid. When an opportunity is ranked, a direction that
+spends `s_v` dollars on venue v is penalized by `λ · max(0, target_v − share_v) · s_v / C` per
+contract, with `target_v = 0.5` and `λ` tuned in paper trading. This prefers, among profitable
+directions and pairs, the ones whose expensive leg sits on the venue with more cash. It
+never makes an unprofitable trade look profitable: the penalty applies only in ranking, after
+the §5.1 threshold.
+
+**Transfers.** When either `share_v` falls below 0.30, the bot sends a `capital.rebalance`
+alert naming the amount that would restore 50/50. Below 0.15 it stops opening trades that
+spend on that venue until the alert clears. Transfers are manual (withdraw to bank, deposit to
+the other venue) and slow: PM US deposits take 3–4 business days to clear for withdrawal by ACH
+or debit card and 1 business day by wire, withdrawals follow deposits first-in-first-out back
+to the original method, and ACH deposits give instant buying power for part of the amount.
+Kalshi's transfer timing is not in its API docs. The buffer and thresholds must therefore
+absorb several days of drift.
+
+**Settlement latency.** Neither venue documents how long after resolution a payout becomes
+spendable ("typically shortly after expiration" on Kalshi; PM `unsettledFunds` until then).
+Measure it on the 1-contract test trades, which on 15-minute markets settle within the hour;
+cash counts as spendable only once the venue reports it so.
+
 ## 8. Storage and services
 
 - **Postgres:**
@@ -444,10 +493,19 @@ are reconciled, and the Phase 4 exit criterion is met.
 | 6 | Speed (snapshot resync, colocated region), capital recycling, maker-side quoting | — |
 
 Open questions:
-1. PM US `BUY_SHORT` price quoting: YES or NO terms? Test with 1 contract.
+1. PM US `BUY_SHORT` price quoting: YES or NO terms? The concepts page says "the price always
+   refers to the YES side" (buying NO at 0.40 is selling YES at 0.60), but the order reference
+   does not say it for short intents. Test with 1 contract.
 2. Kalshi fee schedule details: exact per-series multipliers and rounding. Get the PDF and reconcile.
 3. PM US WS connection and subscription limits are undocumented. Measure them.
 4. PM US `/v1/markets` has no event linkage field in practice (`eventSlug` absent). Event
    grouping may need `/v1/events` with nested markets.
 5. Account-level terms: confirm that automated API trading and the planned volume are permitted
    under each venue's member agreement, and check any position limits on the target contracts.
+6. Kalshi `balance`: does "available" already exclude cash held by resting orders? Check with
+   one resting order.
+7. PM US `buyingPower`: does it also exclude `unsettledFunds`, `marginRequirement` and
+   `balanceReservation`? Check after the first settlement.
+8. Can PM US developer-portal keys withdraw or transfer funds? Ask support; until answered,
+   treat the PM key as able to do anything the account can.
+9. Payout latency on each venue, from market close to spendable cash (§7.3).
