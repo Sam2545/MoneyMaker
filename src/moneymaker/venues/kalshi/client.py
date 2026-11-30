@@ -15,15 +15,30 @@ import websockets
 
 from moneymaker.backoff import backoff_delay
 from moneymaker.config import Settings, get_settings
-from moneymaker.models import Market, MarketStatus, Venue
+from moneymaker.models import Market, MarketStatus, Side, Venue
 from moneymaker.orderbook import ONE, OrderBook
+from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
+from moneymaker.venues.allowlist import Allowlist, Endpoint
 from moneymaker.venues.base import collect_books
 from moneymaker.venues.kalshi.auth import KalshiSigner
 
 log = structlog.get_logger(__name__)
 
 PAGE_SIZE = 1000
+
+ALLOWLIST = Allowlist("kalshi", [
+    Endpoint("GET", "/series"),
+    Endpoint("GET", "/markets"),
+    Endpoint("GET", "/markets/{ticker}/orderbook"),
+    Endpoint("GET", "/portfolio/balance"),
+    Endpoint("GET", "/portfolio/positions"),
+    Endpoint("GET", "/portfolio/orders"),
+    Endpoint("GET", "/portfolio/orders/{order_id}"),
+    Endpoint("GET", "/portfolio/fills"),
+    Endpoint("GET", "/portfolio/settlements"),
+])
+WS_ALLOWLIST = Allowlist("kalshi-ws", [Endpoint("GET", "/trade-api/ws/v2")])
 
 _STATUS = {
     "active": MarketStatus.OPEN,
@@ -95,6 +110,94 @@ def apply_ws_delta(book: OrderBook, msg: dict[str, Any]) -> None:
         book.apply_delta("ask", ONE - price, delta, exchange_ts=ts)
 
 
+def _dec(v: Any) -> Decimal:
+    """Converts a fixed-point string or number to Decimal, treating missing values as 0."""
+    return Decimal(str(v)) if v not in (None, "") else Decimal(0)
+
+
+def _side(v: str | None) -> Side:
+    """Converts a Kalshi outcome side to a Side."""
+    return Side.YES if v == "yes" else Side.NO
+
+
+def parse_balance(d: dict[str, Any]) -> Balance:
+    """Converts a /portfolio/balance payload, whose amounts are cents, to dollars."""
+    value = d.get("portfolio_value")
+    updated = d.get("updated_ts")
+    return Balance(
+        venue=Venue.KALSHI,
+        spendable=Decimal(d.get("balance") or 0) / 100,
+        portfolio_value=None if value is None else Decimal(value) / 100,
+        updated_at=datetime.fromtimestamp(updated, UTC) if updated else None,
+        raw=d,
+    )
+
+
+def parse_position(d: dict[str, Any]) -> Position:
+    """Converts a market_positions entry to a Position."""
+    return Position(
+        venue=Venue.KALSHI,
+        market_id=d["ticker"],
+        contracts=_dec(d.get("position_fp")),
+        exposure=_dec(d.get("market_exposure_dollars")),
+        realized_pnl=_dec(d.get("realized_pnl_dollars")),
+        fees_paid=_dec(d.get("fees_paid_dollars")),
+        updated_at=_ts(d.get("last_updated_ts")),
+        raw=d,
+    )
+
+
+def parse_order(d: dict[str, Any]) -> Order:
+    """Converts an orders entry to an Order."""
+    return Order(
+        venue=Venue.KALSHI,
+        order_id=d["order_id"],
+        client_order_id=d.get("client_order_id") or None,
+        market_id=d["ticker"],
+        side=_side(d.get("outcome_side") or d.get("side")),
+        status=d.get("status", ""),
+        yes_price=_dec(d.get("yes_price_dollars")),
+        initial=_dec(d.get("initial_count_fp")),
+        filled=_dec(d.get("fill_count_fp")),
+        remaining=_dec(d.get("remaining_count_fp")),
+        fees=_dec(d.get("taker_fees_dollars")) + _dec(d.get("maker_fees_dollars")),
+        created_at=_ts(d.get("created_time")),
+        raw=d,
+    )
+
+
+def parse_fill(d: dict[str, Any]) -> Fill:
+    """Converts a fills entry to a Fill."""
+    return Fill(
+        venue=Venue.KALSHI,
+        fill_id=d.get("fill_id") or d["trade_id"],
+        order_id=d["order_id"],
+        market_id=d.get("ticker") or d["market_ticker"],
+        side=_side(d.get("outcome_side") or d.get("side")),
+        contracts=_dec(d.get("count_fp")),
+        yes_price=_dec(d.get("yes_price_dollars")),
+        is_taker=bool(d.get("is_taker")),
+        fee=_dec(d.get("fee_cost")),
+        created_at=_ts(d.get("created_time")),
+        raw=d,
+    )
+
+
+def parse_settlement(d: dict[str, Any]) -> Settlement:
+    """Converts a settlements entry to a Settlement; revenue is in cents."""
+    return Settlement(
+        venue=Venue.KALSHI,
+        market_id=d["ticker"],
+        result=d.get("market_result", ""),
+        yes_contracts=_dec(d.get("yes_count_fp")),
+        no_contracts=_dec(d.get("no_count_fp")),
+        payout=Decimal(d.get("revenue") or 0) / 100,
+        fees=_dec(d.get("fee_cost")),
+        settled_at=_ts(d.get("settled_time")),
+        raw=d,
+    )
+
+
 class KalshiClient:
     venue = Venue.KALSHI
 
@@ -113,8 +216,10 @@ class KalshiClient:
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Sends a rate-limited GET and returns the JSON body.
-        Retries 429 and 5xx responses with backoff, up to 5 times.
+        Raises ForbiddenEndpoint before signing when path is not allowlisted. Retries 429 and
+        5xx responses with backoff, up to 5 times.
         """
+        ALLOWLIST.check("GET", path)
         headers = self.signer.headers("GET", self._rest_path + path) if self.signer else {}
         for attempt in itertools.count():
             await self._limiter.acquire()
@@ -160,6 +265,67 @@ class KalshiClient:
                 break
         return out[:limit] if limit is not None else out
 
+    def _require_signer(self) -> None:
+        """Raises RuntimeError when no Kalshi keys are configured."""
+        if self.signer is None:
+            raise RuntimeError(
+                "Kalshi portfolio requires KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH"
+            )
+
+    async def _paged(
+        self, path: str, key: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Returns every item under key from a cursor-paginated endpoint."""
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            page = {**(params or {}), "limit": PAGE_SIZE}
+            if cursor:
+                page["cursor"] = cursor
+            data = await self._get(path, page)
+            out.extend(data.get(key) or [])
+            cursor = data.get("cursor")
+            if not cursor:
+                return out
+
+    async def get_balance(self) -> Balance:
+        """Returns the account's available cash and portfolio value."""
+        self._require_signer()
+        return parse_balance(await self._get("/portfolio/balance"))
+
+    async def list_positions(self, *, settled: bool = False) -> list[Position]:
+        """Returns market positions with non-zero contracts, unsettled unless settled is True."""
+        self._require_signer()
+        params = {"count_filter": "position",
+                  "settlement_status": "settled" if settled else "unsettled"}
+        return [parse_position(d)
+                for d in await self._paged("/portfolio/positions", "market_positions", params)]
+
+    async def list_orders(self, *, status: str | None = "resting",
+                          ticker: str | None = None) -> list[Order]:
+        """Returns orders, resting by default, optionally for one market."""
+        self._require_signer()
+        params = {k: v for k, v in (("status", status), ("ticker", ticker)) if v}
+        return [parse_order(d) for d in await self._paged("/portfolio/orders", "orders", params)]
+
+    async def get_order(self, order_id: str) -> Order:
+        """Returns one order by its exchange id."""
+        self._require_signer()
+        return parse_order((await self._get(f"/portfolio/orders/{order_id}"))["order"])
+
+    async def list_fills(self, *, since: datetime | None = None) -> list[Fill]:
+        """Returns fills, newest first, optionally only those after since."""
+        self._require_signer()
+        params = {"min_ts": int(since.timestamp())} if since else {}
+        return [parse_fill(d) for d in await self._paged("/portfolio/fills", "fills", params)]
+
+    async def list_settlements(self, *, since: datetime | None = None) -> list[Settlement]:
+        """Returns settlements, optionally only those after since."""
+        self._require_signer()
+        params = {"min_ts": int(since.timestamp())} if since else {}
+        return [parse_settlement(d)
+                for d in await self._paged("/portfolio/settlements", "settlements", params)]
+
     async def get_orderbook(self, venue_market_id: str) -> OrderBook:
         """Returns a full-depth REST snapshot of a market's book."""
         data = await self._get(f"/markets/{venue_market_id}/orderbook", {"depth": 0})
@@ -198,6 +364,7 @@ class KalshiClient:
         books = {t: OrderBook(self.venue, t) for t in venue_market_ids}
         ws_url = self.settings.kalshi_ws_url
         ws_path = urlparse(ws_url).path
+        WS_ALLOWLIST.check("GET", ws_path)
         attempt = 0
         while True:
             last_seq: dict[int, int] = {}

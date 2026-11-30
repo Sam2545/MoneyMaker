@@ -67,6 +67,48 @@ async def cmd_stream(venue: Venue, market_ids: Sequence[str]) -> None:
         await client.aclose()
 
 
+async def cmd_portfolio(venue: Venue, days: float) -> None:
+    """Prints balance, open positions, resting orders, and recent fills and settlements."""
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    if venue is not Venue.KALSHI:
+        raise SystemExit("portfolio is only implemented for kalshi so far")
+    client = KalshiClient()
+    since = datetime.now(UTC) - timedelta(days=days)
+    try:
+        bal = await client.get_balance()
+        positions = await client.list_positions()
+        orders = await client.list_orders()
+        fills = await client.list_fills(since=since)
+        settlements = await client.list_settlements(since=since)
+    finally:
+        await client.aclose()
+    reserved = sum((o.reserved for o in orders), start=Decimal(0))
+    value = "-" if bal.portfolio_value is None else f"${bal.portfolio_value:,.2f}"
+    print(f"{venue.value}: spendable ${bal.spendable:,.2f} · portfolio value {value} · "
+          f"resting orders hold ${reserved:,.2f}")
+    print(f"\npositions ({len(positions)})")
+    for x in positions:
+        side = x.side.value if x.side else "-"
+        print(f"  {x.market_id:<40} {side:>3} {abs(x.contracts):>10,.2f}  "
+              f"cost ${x.exposure:,.2f}  fees ${x.fees_paid:,.2f}")
+    print(f"\nresting orders ({len(orders)})")
+    for o in orders:
+        print(f"  {o.market_id:<40} {o.side.value:>3} {o.remaining:>8,.2f} @ {o.price:.4f}"
+              f"  holds ${o.reserved:,.2f}  id {o.order_id}")
+    print(f"\nfills, last {days:g} days ({len(fills)})")
+    for f in fills[:20]:
+        when = f.created_at.strftime("%m-%d %H:%M:%S") if f.created_at else "-"
+        print(f"  {when}  {f.market_id:<40} {f.side.value:>3} {f.contracts:>8,.2f} @ "
+              f"{f.price:.4f}  fee ${f.fee:,.4f}  {'taker' if f.is_taker else 'maker'}")
+    print(f"\nsettlements, last {days:g} days ({len(settlements)})")
+    for st in settlements[:20]:
+        when = st.settled_at.strftime("%m-%d %H:%M:%S") if st.settled_at else "-"
+        print(f"  {when}  {st.market_id:<40} {st.result:>6}  paid ${st.payout:,.2f}  "
+              f"fees ${st.fees:,.2f}")
+
+
 def print_match_summary(run) -> None:
     """Prints counts, the best-priced pairs, and the report path for a match run."""
     st = run.stats
@@ -116,6 +158,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("stream", help="stream live top-of-book")
     p.add_argument("venue", type=Venue)
     p.add_argument("market_ids", nargs="+")
+
+    p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
+    p.add_argument("venue", type=Venue)
+    p.add_argument("--days", type=float, default=7, help="fill and settlement lookback")
 
     from moneymaker.matching.pipeline import SCOPES
 
@@ -174,6 +220,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             asyncio.run(cmd_book(args.venue, args.market_id, args.depth))
         elif args.cmd == "stream":
             asyncio.run(cmd_stream(args.venue, args.market_ids))
+        elif args.cmd == "portfolio":
+            asyncio.run(cmd_portfolio(args.venue, args.days))
         elif args.cmd == "match":
             from moneymaker.matching.pipeline import run_match
 

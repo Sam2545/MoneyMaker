@@ -17,6 +17,7 @@ uv run moneymaker markets kalshi --limit 20
 uv run moneymaker book polymarket_us <slug>
 uv run moneymaker stream kalshi <ticker> [<ticker> ...]       # needs Kalshi keys
 uv run moneymaker stream polymarket_us <slug> [<slug> ...]    # WS with keys, REST polling without
+uv run moneymaker portfolio kalshi [--days 7]                # balance, positions, orders, fills (read-only)
 ```
 
 ## Matching (Phase 2)
