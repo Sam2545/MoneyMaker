@@ -401,9 +401,12 @@ whose close times have not passed. Implications are priced only in their safe di
 no equivalent. The executor treats every order as one of four outcomes: filled, partly filled,
 rejected, or unknown (our request timed out, or the connection dropped before a response).
 
-- **Unknown is never assumed unfilled.** Every order carries a client order id. On a timeout
-  the executor looks the order up by that id (REST, then the private WebSocket) before doing
-  anything else, and counts its full size as unhedged until the lookup settles it.
+- **Unknown is never assumed unfilled.** On a timeout the executor resolves the order before
+  doing anything else, and counts its full size as unhedged until it does. Kalshi orders carry
+  our `client_order_id`, so it looks that up. PM US orders have no client order id, so it reads
+  the market's open orders, then its recent trade activity (each trade's own execution carries
+  the order id) and the position change, and also watches the private WebSocket. Only one
+  order per PM market may be in flight at a time, so the match is unambiguous.
 - **First leg rejected or unfilled:** no position exists, so the trade is dropped. This is the
   cheap failure, which is why the leg more likely to be rejected goes first: PM US while its
   stopgap is in play, otherwise the less liquid leg.
@@ -463,7 +466,8 @@ ways:
 |---|---|---|
 | Spendable cash | `GET /portfolio/balance` → `balance` (cents, "available"); confirm whether it already excludes resting orders, otherwise subtract the cost of this account's resting orders from `GET /portfolio/orders` (`/portfolio/summary/total_resting_order_value` is for FCM members only) | `GET /v1/account/balances` → `buyingPower` (after open orders); `unsettledFunds` is "not yet available to trade" |
 | Positions | `GET /portfolio/positions` | `GET /v1/portfolio/positions` |
-| Payouts | `GET /portfolio/settlements` | `GET /v1/portfolio/activities` with `ACTIVITY_TYPE_POSITION_RESOLUTION`; the payout is derived from `beforePosition` / `afterPosition` |
+| Payouts | `GET /portfolio/settlements` | `GET /v1/portfolio/activities` with `ACTIVITY_TYPE_POSITION_RESOLUTION`: `side` LONG means YES won and SHORT means NO won, and the payout is $1 per winning contract in `beforePosition` (checked on a real resolution, 2026-11-30) |
+| Fills | `GET /portfolio/fills` (`fee_cost`) | Trade activities: the account's own `aggressorExecution` or `passiveExecution` (by `isAggressor`) has the order id, side, `lastPx` in YES terms and `commissionNotionalCollected`, negative for maker rebates; none of this is in the documented schema |
 | Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys |
 | Withdrawal APIs | Only `POST /margin/settlement_balance_withdrawal` on the separate Klear clearing API, with an admin bearer token and an MFA code; trade-API keys cannot call it | Only the partner `CashMovementService/CreateCashMovement`, firm-scoped and needing `write:cash-movements`; retail withdrawals go to the original payment method |
 
@@ -527,9 +531,12 @@ cash counts as spendable only once the venue reports it so.
 | 6 | Speed (snapshot resync, colocated region), capital recycling, maker-side quoting | — |
 
 Open questions:
-1. PM US `BUY_SHORT` price quoting: YES or NO terms? The concepts page says "the price always
-   refers to the YES side" (buying NO at 0.40 is selling YES at 0.60), but the order reference
-   does not say it for short intents. Test with 1 contract.
+1. PM US `BUY_SHORT` price quoting: YES or NO terms? Evidence so far says YES. The concepts page
+   says "the price always refers to the YES side"; a real buy-NO order was recorded as intent
+   `BUY_SHORT`, side `SELL`, action `BUY`, filled at `avgPx` 0.655 while the position's average
+   was 0.345 (= 1 − 0.655), and its limit was 0.555, which is a sensible slippage limit only in
+   YES terms. Confirm with a 1-contract non-marketable limit and see which side of the book it
+   rests on.
 2. Kalshi fee schedule details: exact per-series multipliers and rounding. Get the PDF and reconcile.
 3. PM US WS connection and subscription limits are undocumented. Measure them.
 4. PM US `/v1/markets` has no event linkage field in practice (`eventSlug` absent). Event
@@ -543,3 +550,7 @@ Open questions:
 8. Can PM US developer-portal keys withdraw or transfer funds? Ask support; until answered,
    treat the PM key as able to do anything the account can.
 9. Payout latency on each venue, from market close to spendable cash (§7.3).
+10. PM US fee reconciliation: one real taker fill of 26.08 contracts at 0.655 was charged $0.65,
+    implying Θ ≈ 0.110 for that sports market (0.1095–0.1112 under cent rounding), and the maker
+    was paid a $0.06 rebate. Compare against each market's `feeCoefficient` on the test trades;
+    the fee model does not yet credit maker rebates.

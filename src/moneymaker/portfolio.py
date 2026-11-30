@@ -58,39 +58,42 @@ class Order:
     remaining: Decimal
     fees: Decimal
     created_at: datetime | None
+    buy: bool = True
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def price(self) -> Decimal:
-        """Returns the price paid per contract on the order's own side."""
+        """Returns the price per contract on the order's own side."""
         return self.yes_price if self.side is Side.YES else 1 - self.yes_price
 
     @property
     def reserved(self) -> Decimal:
-        """Returns the cash a resting order holds for its unfilled contracts, before fees."""
-        return self.remaining * self.price if self.status == "resting" else Decimal(0)
+        """Returns the cash a resting buy holds for its unfilled contracts, before fees."""
+        if self.status != "resting" or not self.buy:
+            return Decimal(0)
+        return self.remaining * self.price
 
 
 @dataclass(frozen=True)
 class Fill:
-    """One execution of an order."""
+    """One execution of an order; venues that omit order id, side or fee leave them None."""
 
     venue: Venue
     fill_id: str
-    order_id: str
+    order_id: str | None
     market_id: str
-    side: Side
+    side: Side | None
     contracts: Decimal
     yes_price: Decimal
     is_taker: bool
-    fee: Decimal
+    fee: Decimal | None
     created_at: datetime | None
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def price(self) -> Decimal:
-        """Returns the price per contract on the fill's own side."""
-        return self.yes_price if self.side is Side.YES else 1 - self.yes_price
+        """Returns the price per contract on the fill's own side, or the YES price without one."""
+        return 1 - self.yes_price if self.side is Side.NO else self.yes_price
 
 
 @dataclass(frozen=True)

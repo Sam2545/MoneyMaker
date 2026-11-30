@@ -162,6 +162,7 @@ def parse_order(d: dict[str, Any]) -> Order:
         remaining=_dec(d.get("remaining_count_fp")),
         fees=_dec(d.get("taker_fees_dollars")) + _dec(d.get("maker_fees_dollars")),
         created_at=_ts(d.get("created_time")),
+        buy=d.get("action", "buy") != "sell",
         raw=d,
     )
 

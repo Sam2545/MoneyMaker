@@ -47,3 +47,28 @@ def test_allowlist_rejects_money_movement_entries(template):
     """When an entry names money movement or API keys, building the allowlist should fail."""
     with pytest.raises(ValueError):
         Allowlist("x", [Endpoint("POST", template)])
+
+
+PM_MONEY_MOVEMENT = [
+    ("POST", "/v1/aeropay/deposits"),
+    ("POST", "/v1/checkout/deposits"),
+    ("POST", "/polymarket.us.cashmovement.v1.CashMovementService/CreateCashMovement"),
+    ("POST", "/v1/orders"),
+    ("POST", "/v1/order/abc/cancel"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), PM_MONEY_MOVEMENT)
+def test_pm_refuses_money_movement_and_order_writes(method, path):
+    """When asked for a deposit, cash movement or (for now) order write, it should refuse."""
+    from moneymaker.venues.polymarket_us.client import ALLOWLIST as PM
+
+    assert not PM.allows(method, path)
+
+
+def test_pm_allowlist_is_read_only_until_order_writes_are_added():
+    """While only the read client exists, every allowed PM endpoint should be a GET."""
+    from moneymaker.venues.polymarket_us.client import ALLOWLIST as PM
+
+    assert {e.method for e in PM.endpoints} == {"GET"}
+    assert PM.allows("GET", "/v1/order/E16HN8JG15P1")

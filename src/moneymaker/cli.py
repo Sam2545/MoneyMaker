@@ -72,9 +72,7 @@ async def cmd_portfolio(venue: Venue, days: float) -> None:
     from datetime import UTC, datetime, timedelta
     from decimal import Decimal
 
-    if venue is not Venue.KALSHI:
-        raise SystemExit("portfolio is only implemented for kalshi so far")
-    client = KalshiClient()
+    client = KalshiClient() if venue is Venue.KALSHI else PolymarketUSClient()
     since = datetime.now(UTC) - timedelta(days=days)
     try:
         bal = await client.get_balance()
@@ -100,8 +98,10 @@ async def cmd_portfolio(venue: Venue, days: float) -> None:
     print(f"\nfills, last {days:g} days ({len(fills)})")
     for f in fills[:20]:
         when = f.created_at.strftime("%m-%d %H:%M:%S") if f.created_at else "-"
-        print(f"  {when}  {f.market_id:<40} {f.side.value:>3} {f.contracts:>8,.2f} @ "
-              f"{f.price:.4f}  fee ${f.fee:,.4f}  {'taker' if f.is_taker else 'maker'}")
+        side = f.side.value if f.side else "-"
+        fee = "-" if f.fee is None else f"${f.fee:,.4f}"
+        print(f"  {when}  {f.market_id:<40} {side:>3} {f.contracts:>8,.2f} @ "
+              f"{f.price:.4f}  fee {fee}  {'taker' if f.is_taker else 'maker'}")
     print(f"\nsettlements, last {days:g} days ({len(settlements)})")
     for st in settlements[:20]:
         when = st.settled_at.strftime("%m-%d %H:%M:%S") if st.settled_at else "-"
