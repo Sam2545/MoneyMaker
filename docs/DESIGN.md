@@ -571,8 +571,9 @@ Open questions:
    says "the price always refers to the YES side"; a real buy-NO order was recorded as intent
    `BUY_SHORT`, side `SELL`, action `BUY`, filled at `avgPx` 0.655 while the position's average
    was 0.345 (= 1 − 0.655), and its limit was 0.555, which is a sensible slippage limit only in
-   YES terms. Confirm with a 1-contract non-marketable limit and see which side of the book it
-   rests on.
+   YES terms. Confirm with `moneymaker probe-pm-short`, which rests a 1-contract order at a
+   price that cannot fill under either reading and checks which book level it joins; PM NO-side
+   orders are refused until `PM_SHORT_PRICE_VERIFIED=true`.
 2. Kalshi fee schedule details: exact per-series multipliers and rounding. Get the PDF and reconcile.
 3. PM US WS connection and subscription limits are undocumented. Measure them.
 4. PM US `/v1/markets` has no event linkage field in practice (`eventSlug` absent). Event

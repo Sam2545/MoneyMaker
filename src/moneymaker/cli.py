@@ -10,6 +10,7 @@ import structlog
 
 from moneymaker.models import Side, Venue
 from moneymaker.orderbook import OrderBook
+from moneymaker.orders import OrderNotSent, OrderRejected, OrderUnknown
 from moneymaker.venues.base import VenueClient
 from moneymaker.venues.kalshi.client import KalshiClient
 from moneymaker.venues.polymarket_us.client import PolymarketUSClient
@@ -109,6 +110,112 @@ async def cmd_portfolio(venue: Venue, days: float) -> None:
               f"fees ${st.fees:,.2f}")
 
 
+def confirm(prompt: str, token: str, assume_yes: bool) -> None:
+    """Exits unless assume_yes is set or the user types token."""
+    if assume_yes:
+        return
+    answer = input(f"{prompt}\nType {token!r} to send it: ").strip()
+    if answer != token:
+        raise SystemExit("not sent")
+
+
+def fmt_ack(ack) -> str:
+    """Formats an OrderAck as one line."""
+    price = "-" if ack.avg_price is None else f"{ack.avg_price:.4f}"
+    fee = "-" if ack.fee is None else f"${ack.fee:,.4f}"
+    return (f"order {ack.order_id}: {ack.status}, filled {ack.filled} @ {price}, fee {fee}, "
+            f"remaining {ack.remaining}")
+
+
+async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, mode: str,
+                         wait_s: float, assume_yes: bool) -> None:
+    """Places one 1-contract buy to check a venue: resting then canceled, or taken with IOC."""
+    from decimal import Decimal
+
+    from moneymaker.orders import TimeInForce
+    from moneymaker.venue_checks import implied_fee_rate, is_marketable, one_contract, settle
+
+    client = KalshiClient() if venue is Venue.KALSHI else PolymarketUSClient()
+    try:
+        book = await client.get_orderbook(market_id)
+        limit = Decimal(price)
+        marketable = is_marketable(book, side, limit)
+        if mode == "rest" and marketable:
+            raise SystemExit(f"{side.value} at {limit} would trade now; pick a lower price")
+        tif = TimeInForce.GTC if mode == "rest" else TimeInForce.IOC
+        req = one_contract(venue, market_id, side, limit, tif)
+        confirm(f"{venue.value}: buy 1 {side.value} of {market_id} at {limit} "
+                f"({tif.value}, max ${limit:.2f} plus fee)", market_id, assume_yes)
+        ack = await client.place_order(req)
+        print(fmt_ack(ack))
+        if mode == "take":
+            rate = implied_fee_rate(ack)
+            if rate is not None:
+                print(f"implied fee coefficient: {rate:.4f} "
+                      f"(model: Kalshi 0.07 x multiplier, PM feeCoefficient)")
+            return
+        try:
+            await settle(wait_s)
+            print("resting:", (await client.get_order(ack.order_id)).status)
+        finally:
+            try:
+                await client.cancel_order(ack.order_id, market_id)
+                await settle(1)
+                print("after cancel:", (await client.get_order(ack.order_id)).status)
+            except Exception as exc:
+                print(f"WARNING: could not cancel order {ack.order_id} on {market_id}: "
+                      f"{exc!r}; cancel it in the app")
+    finally:
+        await client.aclose()
+
+
+async def cmd_probe_pm_short(slug: str, wait_s: float, assume_yes: bool) -> None:
+    """Rests a 1-contract PM buy-NO at a price safe under either reading, then cancels it."""
+    from moneymaker.orders import OrderUnknown, TimeInForce
+    from moneymaker.venue_checks import one_contract, probe_price, probe_verdict, settle
+
+    client = PolymarketUSClient()
+    order_id = None
+    try:
+        before = await client.get_orderbook(slug)
+        bid = before.best_bid()
+        sent = probe_price(bid[0] if bid else None)
+        if sent is None:
+            raise SystemExit("this market's YES bid is too high to probe safely; pick one whose "
+                             "best YES bid is below about 0.40")
+        req = one_contract(Venue.POLYMARKET_US, slug, Side.NO, 1 - sent, TimeInForce.GTC)
+        confirm(f"polymarket_us: BUY_SHORT 1 of {slug} with price {sent} (rests unfilled under "
+                f"either reading; canceled after {wait_s:g} s)", slug, assume_yes)
+        try:
+            ack = await client.place_order(req, price_value=sent)
+        except OrderUnknown as exc:
+            order_id = exc.order_id
+            raise
+        order_id = ack.order_id
+        await settle(wait_s)
+        after = await client.get_orderbook(slug)
+        state = (await client.get_order(order_id)).raw.get("state")
+        result = probe_verdict(before, after, sent)
+        print(f"sent {sent}: YES asks grew {result.grew_at_yes_terms} at {result.yes_terms_level}"
+              f" and {result.grew_at_no_terms} at {result.no_terms_level}; order state {state}")
+        print(f"verdict: {result.verdict}")
+        if result.verdict == "yes_terms":
+            print("matches the client; set PM_SHORT_PRICE_VERIFIED=true in .env")
+        elif result.verdict == "no_terms":
+            print("does NOT match the client: leave PM_SHORT_PRICE_VERIFIED unset and report it")
+    finally:
+        if order_id is not None:
+            try:
+                await client.cancel_order(order_id, slug)
+                await settle(1)
+                print("canceled; final state:",
+                      (await client.get_order(order_id)).raw.get("state"))
+            except Exception as exc:
+                print(f"WARNING: could not cancel order {order_id} on {slug}: {exc!r}; "
+                      "cancel it in the app")
+        await client.aclose()
+
+
 def print_match_summary(run) -> None:
     """Prints counts, the best-priced pairs, and the report path for a match run."""
     st = run.stats
@@ -158,6 +265,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("stream", help="stream live top-of-book")
     p.add_argument("venue", type=Venue)
     p.add_argument("market_ids", nargs="+")
+
+    p = sub.add_parser("test-order", help="place one 1-contract buy to check a venue")
+    p.add_argument("venue", type=Venue)
+    p.add_argument("market_id")
+    p.add_argument("side", type=Side)
+    p.add_argument("price", help="limit price per contract on that side")
+    p.add_argument("--mode", choices=("rest", "take"), default="rest",
+                   help="rest: resting order then cancel; take: IOC that may fill")
+    p.add_argument("--wait", type=float, default=5.0, help="seconds to leave a resting order")
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
+    p = sub.add_parser("probe-pm-short", help="check how PM US prices short-intent orders")
+    p.add_argument("slug")
+    p.add_argument("--wait", type=float, default=3.0)
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
 
     p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
     p.add_argument("venue", type=Venue)
@@ -220,6 +342,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             asyncio.run(cmd_book(args.venue, args.market_id, args.depth))
         elif args.cmd == "stream":
             asyncio.run(cmd_stream(args.venue, args.market_ids))
+        elif args.cmd == "test-order":
+            asyncio.run(cmd_test_order(args.venue, args.market_id, args.side, args.price,
+                                       args.mode, args.wait, args.yes))
+        elif args.cmd == "probe-pm-short":
+            asyncio.run(cmd_probe_pm_short(args.slug, args.wait, args.yes))
         elif args.cmd == "portfolio":
             asyncio.run(cmd_portfolio(args.venue, args.days))
         elif args.cmd == "match":
@@ -273,8 +400,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             print("\n" + ", ".join(f"{k} {v}" for k, v in counts.items() if v))
     except KeyboardInterrupt:
         pass
-    except RuntimeError as exc:
+    except (RuntimeError, OrderNotSent, OrderRejected) as exc:
         raise SystemExit(f"error: {exc}") from None
+    except OrderUnknown as exc:
+        raise SystemExit(f"UNKNOWN ORDER STATE: {exc}; check open orders and positions with "
+                         f"`moneymaker portfolio` before doing anything else") from None
 
 
 if __name__ == "__main__":

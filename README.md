@@ -57,6 +57,30 @@ DESIGN.md §4.4.
 Needs `TYPESAFE_API_KEY` for Jev and `GEMINI_API_KEY` for `gemini-embedding-2` embeddings (falls
 back to a local model without it; set `EMBEDDING_MODEL` to use an OpenRouter model instead). Scopes: crypto, economics, politics, sports, culture, climate, tech.
 
+## Venue checks (real orders, 1 contract)
+
+Order placement is off unless `LIVE_TRADING=true` is set (in `.env` or the shell). These
+commands place a single contract and ask you to type the market id before sending.
+`KALSHI_ENV=demo` sends Kalshi orders to its demo exchange with demo keys.
+
+```bash
+LIVE_TRADING=true uv run moneymaker test-order kalshi <ticker> yes 0.05            # rests, then cancels
+LIVE_TRADING=true uv run moneymaker test-order kalshi <ticker> yes 0.55 --mode take # IOC; prints fee rate
+LIVE_TRADING=true uv run moneymaker probe-pm-short <slug>                           # PM short price terms
+LIVE_TRADING=true uv run moneymaker test-order polymarket_us <slug> yes 0.05
+```
+
+- `rest` refuses a price that would trade now, waits `--wait` seconds and cancels; any failure
+  still cancels, or prints the order id to cancel by hand.
+- `take` sends an IOC that may fill and prints the fee coefficient implied by the fill, to
+  compare with the fee model (Kalshi 0.07 x series multiplier, PM `feeCoefficient`).
+- `probe-pm-short` rests a 1-contract `BUY_SHORT` at a price that cannot fill whether PM reads it
+  in YES or NO terms (needs a market whose best YES bid is below about 0.40), sees which book
+  level it joins, and cancels it. PM NO-side orders are refused until `PM_SHORT_PRICE_VERIFIED=true`
+  is set, which you should do only after a `yes_terms` verdict.
+- After a filled `take` on a 15-minute market, `moneymaker portfolio <venue>` after it settles
+  shows how long the payout took to become spendable.
+
 ## Running on a Mac mini
 
 The Mac mini is the main host. It runs three LaunchAgents, started at login:

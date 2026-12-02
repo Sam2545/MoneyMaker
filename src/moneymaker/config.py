@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     embedding_model: str = "gemini-embedding-2"
 
     http_timeout_s: float = 10.0
+    order_timeout_s: float = 5.0
+    live_trading: bool = False
+    pm_short_price_verified: bool = False
     ws_ping_interval_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
 

@@ -17,6 +17,17 @@ from moneymaker.backoff import backoff_delay
 from moneymaker.config import Settings, get_settings
 from moneymaker.models import Market, MarketStatus, Side, Venue
 from moneymaker.orderbook import ONE, OrderBook
+from moneymaker.orders import (
+    Action,
+    OrderAck,
+    OrderNotSent,
+    OrderRejected,
+    OrderRequest,
+    OrderUnknown,
+    TimeInForce,
+    ack_status,
+    require_live,
+)
 from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
@@ -37,7 +48,14 @@ ALLOWLIST = Allowlist("kalshi", [
     Endpoint("GET", "/portfolio/orders/{order_id}"),
     Endpoint("GET", "/portfolio/fills"),
     Endpoint("GET", "/portfolio/settlements"),
+    Endpoint("POST", "/portfolio/events/orders"),
+    Endpoint("DELETE", "/portfolio/events/orders/{order_id}"),
 ])
+_TIF = {
+    TimeInForce.IOC: "immediate_or_cancel",
+    TimeInForce.FOK: "fill_or_kill",
+    TimeInForce.GTC: "good_till_canceled",
+}
 WS_ALLOWLIST = Allowlist("kalshi-ws", [Endpoint("GET", "/trade-api/ws/v2")])
 
 _STATUS = {
@@ -108,6 +126,14 @@ def apply_ws_delta(book: OrderBook, msg: dict[str, Any]) -> None:
         book.apply_delta("bid", price, delta, exchange_ts=ts)
     else:
         book.apply_delta("ask", ONE - price, delta, exchange_ts=ts)
+
+
+def _json_or_text(resp: httpx.Response) -> Any:
+    """Returns a response's JSON body, or its text when it is not JSON."""
+    try:
+        return resp.json()
+    except ValueError:
+        return resp.text[:500]
 
 
 def _dec(v: Any) -> Decimal:
@@ -195,6 +221,51 @@ def parse_settlement(d: dict[str, Any]) -> Settlement:
         payout=Decimal(d.get("revenue") or 0) / 100,
         fees=_dec(d.get("fee_cost")),
         settled_at=_ts(d.get("settled_time")),
+        raw=d,
+    )
+
+
+def order_body(req: OrderRequest) -> dict[str, Any]:
+    """Returns the Create Order V2 body for req, which Kalshi quotes entirely in YES terms.
+
+    Buying YES or selling NO is a bid; buying NO or selling YES is an ask, both at the YES
+    price. IOC sells are reduce-only so an unwind can never open the opposite position.
+    """
+    bid = (req.side is Side.YES) == (req.action is Action.BUY)
+    body: dict[str, Any] = {
+        "ticker": req.market_id,
+        "side": "bid" if bid else "ask",
+        "count": f"{req.contracts:.2f}",
+        "price": f"{req.yes_price:.4f}",
+        "time_in_force": _TIF[req.tif],
+        "self_trade_prevention_type": "taker_at_cross",
+        "client_order_id": req.client_order_id,
+    }
+    if req.action is Action.SELL and req.tif is TimeInForce.IOC:
+        body["reduce_only"] = True
+    return body
+
+
+def parse_order_ack(req: OrderRequest, d: dict[str, Any]) -> OrderAck:
+    """Converts a Create Order V2 response to an OrderAck with own-side prices and total fee."""
+    filled = _dec(d.get("fill_count"))
+    remaining = _dec(d.get("remaining_count"))
+    avg_yes = d.get("average_fill_price")
+    avg = None
+    if avg_yes not in (None, ""):
+        avg = _dec(avg_yes) if req.side is Side.YES else 1 - _dec(avg_yes)
+    fee_each = d.get("average_fee_paid")
+    ts = d.get("ts_ms")
+    return OrderAck(
+        venue=Venue.KALSHI,
+        order_id=d["order_id"],
+        client_order_id=d.get("client_order_id") or req.client_order_id,
+        status=ack_status(req.tif, req.contracts, filled, remaining),
+        filled=filled,
+        remaining=remaining,
+        avg_price=avg,
+        fee=None if fee_each in (None, "") else _dec(fee_each) * filled,
+        exchange_ts=datetime.fromtimestamp(ts / 1000, UTC) if ts else None,
         raw=d,
     )
 
@@ -288,6 +359,52 @@ class KalshiClient:
             cursor = data.get("cursor")
             if not cursor:
                 return out
+
+    async def _send(
+        self, method: str, path: str, *, json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Sends one signed order write with no retries and returns the JSON body.
+
+        Raises OrderNotSent when trading is off, the path is not allowlisted or the connection
+        never opened; OrderRejected on 4xx, including 429; OrderUnknown on timeouts, dropped
+        connections and 5xx, where the venue may have acted on the request.
+        """
+        require_live(self.settings.live_trading, self.venue)
+        self._require_signer()
+        assert self.signer is not None
+        ALLOWLIST.check(method, path)
+        headers = self.signer.headers(method, self._rest_path + path)
+        await self._limiter.acquire()
+        try:
+            resp = await self._http.request(
+                method, path, json=json_body, params=params, headers=headers,
+                timeout=self.settings.order_timeout_s,
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise OrderNotSent(f"kalshi: could not connect: {exc!r}") from exc
+        except httpx.HTTPError as exc:
+            raise OrderUnknown(f"kalshi: no response to {method} {path}: {exc!r}") from exc
+        if resp.status_code >= 500:
+            raise OrderUnknown(f"kalshi: {resp.status_code} on {method} {path}")
+        if resp.status_code >= 400:
+            body = _json_or_text(resp)
+            raise OrderRejected(f"kalshi: {resp.status_code} {body}", status=resp.status_code,
+                                body=body)
+        return resp.json() if resp.content else {}
+
+    async def place_order(self, req: OrderRequest) -> OrderAck:
+        """Places a limit order and returns the venue's immediate answer."""
+        if req.venue is not Venue.KALSHI:
+            raise ValueError("not a Kalshi order")
+        data = await self._send("POST", "/portfolio/events/orders", json_body=order_body(req))
+        return parse_order_ack(req, data)
+
+    async def cancel_order(self, order_id: str, ticker: str) -> Decimal:
+        """Cancels a resting order and returns how many contracts were canceled."""
+        data = await self._send("DELETE", f"/portfolio/events/orders/{order_id}",
+                                params={"market_ticker": ticker})
+        return _dec(data.get("reduced_by"))
 
     async def get_balance(self) -> Balance:
         """Returns the account's available cash and portfolio value."""
