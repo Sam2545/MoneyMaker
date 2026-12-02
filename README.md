@@ -74,6 +74,10 @@ LIVE_TRADING=true uv run moneymaker test-order polymarket_us <slug> yes 0.05
   still cancels, or prints the order id to cancel by hand.
 - `take` sends an IOC that may fill and prints the fee coefficient implied by the fill, to
   compare with the fee model (Kalshi 0.07 x series multiplier, PM `feeCoefficient`).
+- Every run ends with a latency table: a first (cold, with connection setup) and a warm
+  balance read, then each order and cancel round trip. Kalshi orders also show the time to and
+  from the exchange's own timestamp (both include clock offset). `--repeat N` (rest mode, up to
+  10) places and cancels N orders one at a time for more samples at no cost.
 - `probe-pm-short` rests a 1-contract `BUY_SHORT` at a price that cannot fill whether PM reads it
   in YES or NO terms (needs a market whose best YES bid is below about 0.40), sees which book
   level it joins, and cancels it. PM NO-side orders are refused until `PM_SHORT_PRICE_VERIFIED=true`

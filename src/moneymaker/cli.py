@@ -128,45 +128,75 @@ def fmt_ack(ack) -> str:
 
 
 async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, mode: str,
-                         wait_s: float, assume_yes: bool) -> None:
-    """Places one 1-contract buy to check a venue: resting then canceled, or taken with IOC."""
+                         wait_s: float, repeat: int, assume_yes: bool) -> None:
+    """Places 1-contract buys to check a venue and times every request.
+
+    rest places repeat resting orders one at a time and cancels each; take sends one IOC that
+    may fill. Before ordering it times a first (cold) and a second (warm) balance read, 1.2 s
+    apart because Kalshi allows one balance read per second.
+    """
     from decimal import Decimal
 
     from moneymaker.orders import TimeInForce
-    from moneymaker.venue_checks import implied_fee_rate, is_marketable, one_contract, settle
+    from moneymaker.venue_checks import (
+        implied_fee_rate,
+        is_marketable,
+        latency_report,
+        one_contract,
+        settle,
+        timed,
+    )
 
+    if mode == "take":
+        repeat = 1
+    repeat = max(1, min(repeat, 10))
     client = KalshiClient() if venue is Venue.KALSHI else PolymarketUSClient()
+    samples = []
     try:
+        _, cold = await timed("read cold", client.get_balance)
+        await settle(1.2)
+        _, warm = await timed("read warm", client.get_balance)
+        samples += [cold, warm]
         book = await client.get_orderbook(market_id)
         limit = Decimal(price)
-        marketable = is_marketable(book, side, limit)
-        if mode == "rest" and marketable:
+        if mode == "rest" and is_marketable(book, side, limit):
             raise SystemExit(f"{side.value} at {limit} would trade now; pick a lower price")
         tif = TimeInForce.GTC if mode == "rest" else TimeInForce.IOC
-        req = one_contract(venue, market_id, side, limit, tif)
-        confirm(f"{venue.value}: buy 1 {side.value} of {market_id} at {limit} "
-                f"({tif.value}, max ${limit:.2f} plus fee)", market_id, assume_yes)
-        ack = await client.place_order(req)
-        print(fmt_ack(ack))
-        if mode == "take":
-            rate = implied_fee_rate(ack)
-            if rate is not None:
-                print(f"implied fee coefficient: {rate:.4f} "
-                      f"(model: Kalshi 0.07 x multiplier, PM feeCoefficient)")
-            return
-        try:
-            await settle(wait_s)
-            print("resting:", (await client.get_order(ack.order_id)).status)
-        finally:
+        what = f"{repeat} resting orders, one at a time" if mode == "rest" else "an IOC"
+        confirm(f"{venue.value}: buy 1 {side.value} of {market_id} at {limit} as {what} "
+                f"(max ${limit:.2f} plus fee each)", market_id, assume_yes)
+        for i in range(repeat):
+            req = one_contract(venue, market_id, side, limit, tif)
+            ack, sample = await timed("order", lambda r=req: client.place_order(r),
+                                      lambda a: a.exchange_ts)
+            samples.append(sample)
+            print(f"[{i + 1}/{repeat}] {fmt_ack(ack)}")
+            if mode == "take":
+                rate = implied_fee_rate(ack)
+                if rate is not None:
+                    print(f"implied fee coefficient: {rate:.4f} "
+                          f"(model: Kalshi 0.07 x multiplier, PM feeCoefficient)")
+                break
             try:
-                await client.cancel_order(ack.order_id, market_id)
-                await settle(1)
-                print("after cancel:", (await client.get_order(ack.order_id)).status)
-            except Exception as exc:
-                print(f"WARNING: could not cancel order {ack.order_id} on {market_id}: "
-                      f"{exc!r}; cancel it in the app")
+                await settle(wait_s)
+                print("  resting:", (await client.get_order(ack.order_id)).status)
+            finally:
+                try:
+                    _, c = await timed("cancel", lambda o=ack.order_id: client.cancel_order(
+                        o, market_id))
+                    samples.append(c)
+                    await settle(1)
+                    print("  after cancel:", (await client.get_order(ack.order_id)).status)
+                except Exception as exc:
+                    print(f"WARNING: could not cancel order {ack.order_id} on {market_id}: "
+                          f"{exc!r}; cancel it in the app")
+                    raise
     finally:
         await client.aclose()
+        if samples:
+            print("latency (this machine to the venue API):")
+            for line in latency_report(samples):
+                print(line)
 
 
 async def cmd_probe_pm_short(slug: str, wait_s: float, assume_yes: bool) -> None:
@@ -327,6 +357,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--mode", choices=("rest", "take"), default="rest",
                    help="rest: resting order then cancel; take: IOC that may fill")
     p.add_argument("--wait", type=float, default=5.0, help="seconds to leave a resting order")
+    p.add_argument("--repeat", type=int, default=1,
+                   help="rest mode: place and cancel this many orders for timing (max 10)")
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
 
     p = sub.add_parser("probe-pm-short", help="check how PM US prices short-intent orders")
@@ -408,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             asyncio.run(cmd_stream(args.venue, args.market_ids))
         elif args.cmd == "test-order":
             asyncio.run(cmd_test_order(args.venue, args.market_id, args.side, args.price,
-                                       args.mode, args.wait, args.yes))
+                                       args.mode, args.wait, args.repeat, args.yes))
         elif args.cmd == "probe-pm-short":
             asyncio.run(cmd_probe_pm_short(args.slug, args.wait, args.yes))
         elif args.cmd == "trade-pair":

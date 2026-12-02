@@ -425,6 +425,13 @@ in the background. Measured on a laptop (2026-12-01): pricing a pair over 10-lev
 ~85–100 ms of feed delay from California and an estimated ~70–100 ms order round trip. The
 budget is therefore network, and the rules are:
 
+**Kalshi rate limits (docs, 2026-12-02).** Basic tier: 200 read and 100 write tokens per
+second, 10 tokens per request (about 20 reads and 10 orders per second), and
+`GET /portfolio/balance` has its own bucket of 1 per second with no burst. Back-to-back balance
+reads return 429, so balances are refreshed in the background and never read on the trade
+path. The Advanced tier (300 / 300) is one API call away once 1 of the last 100 orders came
+through the API.
+
 1. **No I/O before the first order.** Balances, positions and reservations come from the
    Treasury's in-memory state, refreshed in the background every 30 s and from the account's
    own fills; §7.1 step 1 reads that state, never a REST endpoint.
