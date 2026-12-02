@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_FLOOR, Decimal
+from typing import Any, Protocol
+
+import structlog
+
+from moneymaker.execution.risk import RiskManager
+from moneymaker.fees import FeeModel
+from moneymaker.models import Market, Side, Venue
+from moneymaker.orderbook import OrderBook
+from moneymaker.orders import (
+    Action,
+    OrderAck,
+    OrderNotSent,
+    OrderRejected,
+    OrderRequest,
+    OrderUnknown,
+    TimeInForce,
+)
+from moneymaker.portfolio import Fill, Order
+from moneymaker.treasury import Treasury
+
+log = structlog.get_logger(__name__)
+
+ZERO = Decimal(0)
+ONE = Decimal(1)
+PM_STOPGAP_S = 6.0
+KALSHI_LOOKUPS = 3
+
+
+class OrderVenue(Protocol):
+    """The order and account calls the executor needs from a venue client."""
+
+    venue: Venue
+
+    async def place_order(self, req: OrderRequest) -> OrderAck: ...
+    async def get_orderbook(self, venue_market_id: str) -> OrderBook: ...
+    async def list_fills(self, *, since: datetime | None = None) -> list[Fill]: ...
+    async def list_orders(self, **filters: Any) -> list[Order]: ...
+
+
+@dataclass(frozen=True)
+class LegPlan:
+    """One leg to buy: market, side, and the worst own-side price the signal allowed."""
+
+    market: Market
+    side: Side
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class PairPlan:
+    """A sized two-leg buy that pays $1 per pair, with the signal that produced it."""
+
+    kalshi: LegPlan
+    pm: LegPlan
+    label: str
+    contracts: Decimal
+    expected_net: Decimal
+    status: str
+    signal_age_s: float
+    detected_at: datetime
+
+    def leg(self, venue: Venue) -> LegPlan:
+        """Returns the plan's leg on venue."""
+        return self.kalshi if venue is Venue.KALSHI else self.pm
+
+
+@dataclass
+class LegFills:
+    """What one leg actually bought or sold across its orders."""
+
+    contracts: Decimal = ZERO
+    cost: Decimal = ZERO
+    fees: Decimal = ZERO
+    orders: list[str] = field(default_factory=list)
+
+    def add(self, contracts: Decimal, price: Decimal | None, fee: Decimal | None,
+            order_id: str | None) -> None:
+        """Adds one order's fill to the leg."""
+        if contracts > 0 and price is not None:
+            self.contracts += contracts
+            self.cost += contracts * price
+        self.fees += fee or ZERO
+        if order_id:
+            self.orders.append(order_id)
+
+    @property
+    def per_contract(self) -> Decimal:
+        """Returns cash paid per contract including fees, or 0 when nothing filled."""
+        return (self.cost + self.fees) / self.contracts if self.contracts else ZERO
+
+
+@dataclass
+class TradeResult:
+    """The outcome of one pair trade, its money and its stage timestamps."""
+
+    status: str
+    reason: str = ""
+    first: Venue | None = None
+    leg1: LegFills = field(default_factory=LegFills)
+    leg2: LegFills = field(default_factory=LegFills)
+    unwound: LegFills = field(default_factory=LegFills)
+    unhedged: Decimal = ZERO
+    locked_net: Decimal = ZERO
+    realized_loss: Decimal = ZERO
+    timings: dict[str, float] = field(default_factory=dict)
+
+    def summary(self) -> dict[str, Any]:
+        """Returns the result as plain values for the journal and logs."""
+        def leg(f: LegFills) -> dict[str, str]:
+            return {"contracts": str(f.contracts), "cost": str(f.cost), "fees": str(f.fees),
+                    "orders": ",".join(f.orders)}
+        return {
+            "status": self.status, "reason": self.reason,
+            "first": self.first.value if self.first else None,
+            "leg1": leg(self.leg1), "leg2": leg(self.leg2), "unwound": leg(self.unwound),
+            "unhedged": str(self.unhedged), "locked_net": str(self.locked_net),
+            "realized_loss": str(self.realized_loss), "timings": self.timings,
+        }
+
+
+def floor_tick(price: Decimal, tick: Decimal) -> Decimal:
+    """Rounds price down to the market's tick."""
+    return (price / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
+
+
+def max_buy_price(market: Market, fees: FeeModel, budget: Decimal) -> Decimal | None:
+    """Returns the highest tick price p with p plus its per-contract fee within budget.
+
+    p + fee(p) rises with p, so the search walks down from budget. Returns None when even
+    one tick exceeds budget.
+    """
+    tick = market.tick_size or Decimal("0.01")
+    p = min(floor_tick(budget, tick), ONE - tick)
+    while p >= tick:
+        if p + fees.unrounded(market, p, ONE) <= budget:
+            return p
+        p -= tick
+    return None
+
+
+def own_bid(book: OrderBook, side: Side) -> Decimal | None:
+    """Returns the best price a holder of side can sell at now, or None."""
+    if side is Side.YES:
+        bid = book.best_bid()
+        return bid[0] if bid else None
+    ask = book.best_ask()
+    return ONE - ask[0] if ask else None
+
+
+@dataclass
+class Executor:
+    """Buys both legs of a pair, hedges or unwinds a stuck leg, and enforces risk limits.
+
+    The first leg is sent as an IOC at the plan's worst price. The second is sized to the first
+    leg's actual fill and priced at break-even, then retried up to hedge_retries times allowing
+    hedge_max_loss_per_contract. Whatever stays unhedged is sold back with a reduce-only IOC.
+    Any order whose outcome cannot be resolved halts trading.
+    """
+
+    venues: dict[Venue, OrderVenue]
+    fees: FeeModel
+    treasury: Treasury
+    risk: RiskManager
+    first_venue: Venue = Venue.POLYMARKET_US
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    sleep: Callable[[float], Any] = asyncio.sleep
+    journal: Callable[[PairPlan, TradeResult], None] | None = None
+
+    async def execute(self, plan: PairPlan) -> TradeResult:
+        """Runs one pair trade end to end and returns what happened."""
+        t0 = time.monotonic()
+        stamp: dict[str, float] = {}
+
+        def mark(name: str) -> None:
+            stamp[name] = round((time.monotonic() - t0) * 1000, 1)
+
+        result = await self._execute(plan, mark)
+        result.timings = stamp
+        if self.journal is not None:
+            self.journal(plan, result)
+        log.info("executor.trade", pair=f"{plan.kalshi.market.venue_market_id} / "
+                 f"{plan.pm.market.venue_market_id}", **result.summary())
+        return result
+
+    async def _execute(self, plan: PairPlan, mark: Callable[[str], None]) -> TradeResult:
+        """Runs the trade; execute adds timings and journals the result."""
+        now = self.clock()
+        first_leg = plan.leg(self.first_venue)
+        notional = plan.contracts * (plan.kalshi.price + plan.pm.price)
+        edge_pc = plan.expected_net / plan.contracts if plan.contracts else ZERO
+        refused = self.risk.check(status=plan.status, signal_age_s=plan.signal_age_s,
+                                  contracts=plan.contracts, notional=notional,
+                                  first_leg_notional=plan.contracts * first_leg.price,
+                                  edge_per_contract=edge_pc, now=now)
+        if refused:
+            return TradeResult("refused", refused)
+        mark("checked")
+        second_venue = (Venue.KALSHI if self.first_venue is Venue.POLYMARKET_US
+                        else Venue.POLYMARKET_US)
+        second_leg = plan.leg(second_venue)
+        result = TradeResult("open", first=self.first_venue)
+
+        req1 = self._order(first_leg, Action.BUY, plan.contracts, first_leg.price)
+        self._reserve(req1, first_leg.market)
+        filled1 = await self._send(req1, result.leg1, mark, "leg1", result)
+        if filled1 is None:
+            result.status, result.reason = "unresolved", "first leg outcome unknown"
+            self.risk.set_unhedged(plan.contracts * first_leg.price)
+            self.risk.halt(f"unresolved first leg on {req1.market_id}")
+            return result
+        if result.leg1.contracts == 0:
+            self.treasury.release(req1.client_order_id)
+            result.status = "no_fill"
+            result.reason = result.reason or "first leg did not fill"
+            return result
+        self.risk.note_exposure(result.leg1.cost + result.leg1.fees)
+
+        remaining = result.leg1.contracts
+        budget = ONE - result.leg1.per_contract
+        for attempt in range(1 + self.risk.limits.hedge_retries):
+            allowance = ZERO if attempt == 0 else self.risk.limits.hedge_max_loss_per_contract
+            price = max_buy_price(second_leg.market, self.fees, budget + allowance)
+            if price is None:
+                break
+            req2 = self._order(second_leg, Action.BUY, remaining, price)
+            self._reserve(req2, second_leg.market)
+            got = await self._send(req2, result.leg2, mark, f"leg2_{attempt}", result)
+            if got is None:
+                result.status, result.reason = "unresolved", "second leg outcome unknown"
+                self.risk.halt(f"unresolved second leg on {req2.market_id}")
+                return result
+            remaining = result.leg1.contracts - result.leg2.contracts
+            if remaining <= 0:
+                break
+
+        if remaining > 0:
+            await self._unwind(first_leg, remaining, result, mark)
+        result.unhedged = result.leg1.contracts - result.leg2.contracts - result.unwound.contracts
+        self._settle_accounts(result, first_leg)
+        if result.unhedged > 0:
+            result.status = "unhedged"
+            market = first_leg.market.venue_market_id
+            self.risk.halt(f"{result.unhedged} contracts left unhedged on {market}")
+        elif result.unwound.contracts > 0:
+            result.status = "partial_unwound" if result.leg2.contracts > 0 else "unwound"
+        else:
+            result.status = "hedged"
+        return result
+
+    def _order(self, leg: LegPlan, action: Action, contracts: Decimal,
+               price: Decimal) -> OrderRequest:
+        """Returns an IOC order for leg."""
+        return OrderRequest(leg.market.venue, leg.market.venue_market_id, leg.side, action,
+                            contracts, price, TimeInForce.IOC)
+
+    def _reserve(self, req: OrderRequest, market: Market) -> None:
+        """Holds the order's worst-case cash in the treasury."""
+        fee = self.fees.unrounded(market, req.price, req.contracts)
+        self.treasury.reserve(req.client_order_id, req.venue, req.notional + fee, self.clock())
+
+    async def _send(self, req: OrderRequest, fills: LegFills, mark: Callable[[str], None],
+                    stage: str, result: TradeResult) -> Decimal | None:
+        """Sends req and adds its fill to fills; returns contracts filled or None if unknown.
+
+        A refused or rejected order fills nothing and its error becomes result.reason. An
+        unknown outcome is looked up before returning; None means the lookup could not settle it.
+        """
+        client = self.venues[req.venue]
+        mark(f"{stage}_send")
+        try:
+            ack = await client.place_order(req)
+        except (OrderNotSent, OrderRejected) as exc:
+            mark(f"{stage}_ack")
+            self.treasury.release(req.client_order_id)
+            log.warning("executor.order_failed", stage=stage, error=str(exc)[:300])
+            result.reason = f"{stage}: {str(exc)[:200]}"
+            return ZERO
+        except OrderUnknown as exc:
+            self.treasury.mark_unknown(req.client_order_id)
+            resolved = await self._resolve(req, exc)
+            mark(f"{stage}_resolved")
+            if resolved is None:
+                return None
+            filled, price, fee, order_id = resolved
+            fills.add(filled, price, fee, order_id)
+            return filled
+        mark(f"{stage}_ack")
+        fills.add(ack.filled or ZERO, ack.avg_price, ack.fee, ack.order_id)
+        return ack.filled or ZERO
+
+    async def _resolve(
+        self, req: OrderRequest, exc: OrderUnknown
+    ) -> tuple[Decimal, Decimal | None, Decimal | None, str | None] | None:
+        """Finds what an order with an unknown outcome did, from the venue's own records.
+
+        Kalshi orders are matched by client order id. PM US orders have none, so after PM's
+        5-second stopgap the market's trades since the send are matched by order id when known,
+        otherwise by side; any order still open on the market is reported as unresolved.
+        Returns (filled, own-side average price, fee, order id) or None.
+        """
+        client = self.venues[req.venue]
+        sent = self.clock()
+        try:
+            if req.venue is Venue.KALSHI:
+                for _ in range(KALSHI_LOOKUPS):
+                    await self.sleep(1.0)
+                    orders = await client.list_orders(status=None, ticker=req.market_id)
+                    match = next((o for o in orders if o.client_order_id == req.client_order_id),
+                                 None)
+                    if match is not None and match.status != "resting":
+                        fills = [f for f in await client.list_fills(
+                            since=sent - timedelta(seconds=30)) if f.order_id == match.order_id]
+                        return self._sum_fills(fills, match.order_id)
+                return None
+            await self.sleep(PM_STOPGAP_S)
+            open_here = [o for o in await client.list_orders() if o.market_id == req.market_id]
+            if open_here:
+                return None
+            fills = [f for f in await client.list_fills(since=sent - timedelta(seconds=15))
+                     if f.market_id == req.market_id and f.is_taker
+                     and (f.order_id == exc.order_id if exc.order_id else f.side is req.side)]
+            return self._sum_fills(fills, exc.order_id)
+        except Exception as err:
+            log.warning("executor.resolve_failed", order=req.client_order_id, error=repr(err))
+            return None
+
+    @staticmethod
+    def _sum_fills(
+        fills: list[Fill], order_id: str | None
+    ) -> tuple[Decimal, Decimal | None, Decimal | None, str | None]:
+        """Returns total contracts, average own-side price and fee across fills."""
+        n = sum((f.contracts for f in fills), ZERO)
+        avg = sum((f.contracts * f.price for f in fills), ZERO) / n if n else None
+        fee = sum((f.fee or ZERO for f in fills), ZERO)
+        return n, avg, fee, order_id
+
+    async def _unwind(self, leg: LegPlan, contracts: Decimal, result: TradeResult,
+                      mark: Callable[[str], None]) -> None:
+        """Sells back contracts of leg with a reduce-only IOC below the current bid."""
+        client = self.venues[leg.market.venue]
+        tick = leg.market.tick_size or Decimal("0.01")
+        try:
+            book = await client.get_orderbook(leg.market.venue_market_id)
+        except Exception as err:
+            log.warning("executor.unwind_book_failed", error=repr(err))
+            return
+        bid = own_bid(book, leg.side)
+        if bid is None:
+            return
+        price = max(floor_tick(bid - self.risk.limits.unwind_slippage, tick), tick)
+        req = self._order(leg, Action.SELL, contracts, price)
+        got = await self._send(req, result.unwound, mark, "unwind", result)
+        if got is None:
+            result.reason = "unwind outcome unknown"
+
+    def _settle_accounts(self, result: TradeResult, first_leg: LegPlan) -> None:
+        """Computes locked net on paired contracts and realized loss on unwound ones."""
+        paired = result.leg2.contracts
+        l1, l2, uw = result.leg1, result.leg2, result.unwound
+        if paired > 0:
+            result.locked_net = paired - paired * l1.per_contract - (l2.cost + l2.fees)
+        if uw.contracts > 0:
+            cost_back = uw.contracts * l1.per_contract
+            result.realized_loss = cost_back - (uw.cost - uw.fees)
+        loss = result.realized_loss + max(ZERO, -result.locked_net)
+        self.risk.record_loss(loss, self.clock())
+        self.risk.set_unhedged(result.unhedged * l1.per_contract
+                               if result.unhedged > 0 else ZERO)
+        self.treasury.record_spend({
+            first_leg.market.venue: l1.cost + l1.fees,
+            (Venue.KALSHI if first_leg.market.venue is Venue.POLYMARKET_US
+             else Venue.POLYMARKET_US): l2.cost + l2.fees,
+        })

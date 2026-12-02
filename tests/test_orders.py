@@ -209,3 +209,18 @@ async def test_pm_gtc_is_accepted_and_cancel_posts_slug():
     await client.cancel_order("p9", "M")
     assert b'"marketSlug":"M"' in cancel.calls[0].request.content.replace(b" ", b"")
     await client.aclose()
+
+
+@respx.mock
+async def test_cancels_work_even_with_live_trading_off():
+    """The kill switch must be able to cancel orders while LIVE_TRADING is off."""
+    k = kalshi_client(live=False)
+    respx.delete(f"{k.settings.kalshi_rest_url}/portfolio/events/orders/o1").mock(
+        return_value=httpx.Response(200, json={"order_id": "o1", "reduced_by": "1.00",
+                                               "ts_ms": 1}))
+    assert await k.cancel_order("o1", "M") == D(1)
+    p = pm_client(live=False)
+    respx.post(f"{PM_API}/v1/order/p1/cancel").mock(return_value=httpx.Response(200, json={}))
+    await p.cancel_order("p1", "M")
+    await k.aclose()
+    await p.aclose()

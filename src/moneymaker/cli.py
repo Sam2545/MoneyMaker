@@ -128,45 +128,75 @@ def fmt_ack(ack) -> str:
 
 
 async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, mode: str,
-                         wait_s: float, assume_yes: bool) -> None:
-    """Places one 1-contract buy to check a venue: resting then canceled, or taken with IOC."""
+                         wait_s: float, repeat: int, assume_yes: bool) -> None:
+    """Places 1-contract buys to check a venue and times every request.
+
+    rest places repeat resting orders one at a time and cancels each; take sends one IOC that
+    may fill. Before ordering it times a first (cold) and a second (warm) balance read, 1.2 s
+    apart because Kalshi allows one balance read per second.
+    """
     from decimal import Decimal
 
     from moneymaker.orders import TimeInForce
-    from moneymaker.venue_checks import implied_fee_rate, is_marketable, one_contract, settle
+    from moneymaker.venue_checks import (
+        implied_fee_rate,
+        is_marketable,
+        latency_report,
+        one_contract,
+        settle,
+        timed,
+    )
 
+    if mode == "take":
+        repeat = 1
+    repeat = max(1, min(repeat, 10))
     client = KalshiClient() if venue is Venue.KALSHI else PolymarketUSClient()
+    samples = []
     try:
+        _, cold = await timed("read cold", client.get_balance)
+        await settle(1.2)
+        _, warm = await timed("read warm", client.get_balance)
+        samples += [cold, warm]
         book = await client.get_orderbook(market_id)
         limit = Decimal(price)
-        marketable = is_marketable(book, side, limit)
-        if mode == "rest" and marketable:
+        if mode == "rest" and is_marketable(book, side, limit):
             raise SystemExit(f"{side.value} at {limit} would trade now; pick a lower price")
         tif = TimeInForce.GTC if mode == "rest" else TimeInForce.IOC
-        req = one_contract(venue, market_id, side, limit, tif)
-        confirm(f"{venue.value}: buy 1 {side.value} of {market_id} at {limit} "
-                f"({tif.value}, max ${limit:.2f} plus fee)", market_id, assume_yes)
-        ack = await client.place_order(req)
-        print(fmt_ack(ack))
-        if mode == "take":
-            rate = implied_fee_rate(ack)
-            if rate is not None:
-                print(f"implied fee coefficient: {rate:.4f} "
-                      f"(model: Kalshi 0.07 x multiplier, PM feeCoefficient)")
-            return
-        try:
-            await settle(wait_s)
-            print("resting:", (await client.get_order(ack.order_id)).status)
-        finally:
+        what = f"{repeat} resting orders, one at a time" if mode == "rest" else "an IOC"
+        confirm(f"{venue.value}: buy 1 {side.value} of {market_id} at {limit} as {what} "
+                f"(max ${limit:.2f} plus fee each)", market_id, assume_yes)
+        for i in range(repeat):
+            req = one_contract(venue, market_id, side, limit, tif)
+            ack, sample = await timed("order", lambda r=req: client.place_order(r),
+                                      lambda a: a.exchange_ts)
+            samples.append(sample)
+            print(f"[{i + 1}/{repeat}] {fmt_ack(ack)}")
+            if mode == "take":
+                rate = implied_fee_rate(ack)
+                if rate is not None:
+                    print(f"implied fee coefficient: {rate:.4f} "
+                          f"(model: Kalshi 0.07 x multiplier, PM feeCoefficient)")
+                break
             try:
-                await client.cancel_order(ack.order_id, market_id)
-                await settle(1)
-                print("after cancel:", (await client.get_order(ack.order_id)).status)
-            except Exception as exc:
-                print(f"WARNING: could not cancel order {ack.order_id} on {market_id}: "
-                      f"{exc!r}; cancel it in the app")
+                await settle(wait_s)
+                print("  resting:", (await client.get_order(ack.order_id)).status)
+            finally:
+                try:
+                    _, c = await timed("cancel", lambda o=ack.order_id: client.cancel_order(
+                        o, market_id))
+                    samples.append(c)
+                    await settle(1)
+                    print("  after cancel:", (await client.get_order(ack.order_id)).status)
+                except Exception as exc:
+                    print(f"WARNING: could not cancel order {ack.order_id} on {market_id}: "
+                          f"{exc!r}; cancel it in the app")
+                    raise
     finally:
         await client.aclose()
+        if samples:
+            print("latency (this machine to the venue API):")
+            for line in latency_report(samples):
+                print(line)
 
 
 async def cmd_probe_pm_short(slug: str, wait_s: float, assume_yes: bool) -> None:
@@ -214,6 +244,59 @@ async def cmd_probe_pm_short(slug: str, wait_s: float, assume_yes: bool) -> None
                 print(f"WARNING: could not cancel order {order_id} on {slug}: {exc!r}; "
                       "cancel it in the app")
         await client.aclose()
+
+
+async def cmd_trade_pair(kalshi_id: str, pm_id: str, contracts: str, assume_yes: bool) -> None:
+    """Trades one stored pair once if its edge holds, under the pilot risk limits."""
+    from decimal import Decimal
+
+    from moneymaker.config import get_settings
+    from moneymaker.execution.manual import trade_pair
+    from moneymaker.execution.risk import RiskLimits
+    from moneymaker.matching.store import MatchStore
+
+    def ask(summary: str) -> bool:
+        if assume_yes:
+            return True
+        print(summary)
+        return input(f"Type {kalshi_id!r} to send both legs: ").strip() == kalshi_id
+
+    kalshi, pm = KalshiClient(), PolymarketUSClient()
+    store = MatchStore(get_settings().match_db_path)
+    try:
+        out = await trade_pair(kalshi, pm, store, kalshi_id, pm_id,
+                               max_contracts=Decimal(contracts), limits=RiskLimits(),
+                               confirm=ask)
+    finally:
+        await kalshi.aclose()
+        await pm.aclose()
+    if isinstance(out, str):
+        print(out)
+        return
+    s = out.summary()
+    print(f"{s['status']}: {s['reason'] or 'ok'}")
+    print(f"  leg 1 ({s['first']}): {out.leg1.contracts} for ${out.leg1.cost:.4f} "
+          f"+ ${out.leg1.fees:.4f} fees")
+    print(f"  leg 2: {out.leg2.contracts} for ${out.leg2.cost:.4f} + ${out.leg2.fees:.4f} fees")
+    if out.unwound.contracts:
+        print(f"  unwound {out.unwound.contracts} for ${out.unwound.cost:.4f}")
+    print(f"  locked net ${out.locked_net:.4f} · realized loss ${out.realized_loss:.4f} · "
+          f"unhedged {out.unhedged} · timings ms {out.timings}")
+
+
+async def cmd_halt(reason: str) -> None:
+    """Writes the HALT file and cancels every resting order on both venues."""
+    from moneymaker.execution.manual import halt_all
+    from moneymaker.execution.risk import RiskManager
+
+    kalshi, pm = KalshiClient(), PolymarketUSClient()
+    try:
+        for line in await halt_all(kalshi, pm, RiskManager(), reason):
+            print(line)
+    finally:
+        await kalshi.aclose()
+        await pm.aclose()
+    print("halted: no new trades until `moneymaker resume`")
 
 
 def print_match_summary(run) -> None:
@@ -274,12 +357,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--mode", choices=("rest", "take"), default="rest",
                    help="rest: resting order then cancel; take: IOC that may fill")
     p.add_argument("--wait", type=float, default=5.0, help="seconds to leave a resting order")
+    p.add_argument("--repeat", type=int, default=1,
+                   help="rest mode: place and cancel this many orders for timing (max 10)")
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
 
     p = sub.add_parser("probe-pm-short", help="check how PM US prices short-intent orders")
     p.add_argument("slug")
     p.add_argument("--wait", type=float, default=3.0)
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
+    p = sub.add_parser("trade-pair", help="trade one stored pair once if its edge holds")
+    p.add_argument("kalshi_id")
+    p.add_argument("pm_id")
+    p.add_argument("--contracts", default="5", help="at most this many (pilot cap 5)")
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
+    p = sub.add_parser("halt", help="stop all trading and cancel resting orders")
+    p.add_argument("--reason", default="manual halt")
+
+    sub.add_parser("resume", help="remove the HALT file so trading can start again")
 
     p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
     p.add_argument("venue", type=Venue)
@@ -344,9 +440,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             asyncio.run(cmd_stream(args.venue, args.market_ids))
         elif args.cmd == "test-order":
             asyncio.run(cmd_test_order(args.venue, args.market_id, args.side, args.price,
-                                       args.mode, args.wait, args.yes))
+                                       args.mode, args.wait, args.repeat, args.yes))
         elif args.cmd == "probe-pm-short":
             asyncio.run(cmd_probe_pm_short(args.slug, args.wait, args.yes))
+        elif args.cmd == "trade-pair":
+            asyncio.run(cmd_trade_pair(args.kalshi_id, args.pm_id, args.contracts, args.yes))
+        elif args.cmd == "halt":
+            asyncio.run(cmd_halt(args.reason))
+        elif args.cmd == "resume":
+            from moneymaker.execution.risk import HALT_PATH
+
+            HALT_PATH.unlink(missing_ok=True)
+            print("HALT removed; trading may start again")
         elif args.cmd == "portfolio":
             asyncio.run(cmd_portfolio(args.venue, args.days))
         elif args.cmd == "match":

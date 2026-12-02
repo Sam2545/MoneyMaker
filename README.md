@@ -74,12 +74,38 @@ LIVE_TRADING=true uv run moneymaker test-order polymarket_us <slug> yes 0.05
   still cancels, or prints the order id to cancel by hand.
 - `take` sends an IOC that may fill and prints the fee coefficient implied by the fill, to
   compare with the fee model (Kalshi 0.07 x series multiplier, PM `feeCoefficient`).
+- Every run ends with a latency table: a first (cold, with connection setup) and a warm
+  balance read, then each order and cancel round trip. Kalshi orders also show the time to and
+  from the exchange's own timestamp (both include clock offset). `--repeat N` (rest mode, up to
+  10) places and cancels N orders one at a time for more samples at no cost.
 - `probe-pm-short` rests a 1-contract `BUY_SHORT` at a price that cannot fill whether PM reads it
   in YES or NO terms (needs a market whose best YES bid is below about 0.40), sees which book
   level it joins, and cancels it. PM NO-side orders are refused until `PM_SHORT_PRICE_VERIFIED=true`
   is set, which you should do only after a `yes_terms` verdict.
 - After a filled `take` on a 15-minute market, `moneymaker portfolio <venue>` after it settles
   shows how long the payout took to become spendable.
+
+## Pilot trading (both legs, hand-triggered)
+
+```bash
+LIVE_TRADING=true uv run moneymaker trade-pair <kalshi_ticker> <pm_slug> [--contracts 5]
+uv run moneymaker halt [--reason "..."]     # HALT file + cancel every resting order
+uv run moneymaker resume                    # remove the HALT file
+```
+
+`trade-pair` prices the stored pair from fresh books, waits 2 s and prices it again, and only
+continues if the same direction is still profitable. It sizes to the smallest of book depth,
+`--contracts`, the pilot limits and each venue's free cash, shows the plan and asks you to type
+the Kalshi ticker. The executor then buys the PM US leg first with an IOC, sizes the Kalshi leg
+to what actually filled at the break-even price, retries it twice allowing up to 3¢/contract
+loss, and sells back whatever is still unhedged. Every trade goes to the `trades` table.
+
+Pilot limits (`execution/risk.py`): hand-approved pairs (`approved_equivalent`) only, at most
+5 contracts and $10 per trade, a first leg no larger than the $5 unhedged cap, edges of at least
+1¢/contract, and a $10 daily loss limit. Reaching the loss limit, leaving contracts unhedged, or
+any order whose outcome cannot be confirmed writes `data/HALT`, which blocks new trades until
+you check `moneymaker portfolio` on both venues and run `resume`. Cancels work even with
+`LIVE_TRADING` off, so `halt` always works.
 
 ## Running on a Mac mini
 

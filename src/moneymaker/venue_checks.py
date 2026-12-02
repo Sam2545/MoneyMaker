@@ -97,3 +97,57 @@ def one_contract(venue: Venue, market_id: str, side: Side, price: Decimal,
 async def settle(seconds: float) -> None:
     """Waits for the venue to reflect an order in its book and order state."""
     await asyncio.sleep(seconds)
+
+
+@dataclass(frozen=True)
+class LatencySample:
+    """One timed request: local round trip, and its split around the venue's own timestamp.
+
+    to_exchange_ms is the venue timestamp minus the local send time and from_exchange_ms the
+    local receive time minus the venue timestamp; both include the clock offset between this
+    machine and the venue.
+    """
+
+    kind: str
+    rtt_ms: float
+    to_exchange_ms: float | None = None
+    from_exchange_ms: float | None = None
+
+
+async def timed(kind: str, call, exchange_ts=None):
+    """Awaits call() and returns (result, LatencySample).
+
+    exchange_ts, when given, maps the result to the venue's timestamp for the request.
+    """
+    import time
+    from datetime import UTC, datetime
+
+    sent = datetime.now(UTC)
+    t0 = time.perf_counter()
+    result = await call()
+    rtt = (time.perf_counter() - t0) * 1000
+    received = datetime.now(UTC)
+    ts = exchange_ts(result) if exchange_ts else None
+    if ts is None:
+        return result, LatencySample(kind, rtt)
+    return result, LatencySample(kind, rtt, (ts - sent).total_seconds() * 1000,
+                                 (received - ts).total_seconds() * 1000)
+
+
+def latency_report(samples: list[LatencySample]) -> list[str]:
+    """Returns one line per request kind with min / median / max round trip and the split."""
+    import statistics
+
+    lines = []
+    for kind in dict.fromkeys(s.kind for s in samples):
+        rows = [s for s in samples if s.kind == kind]
+        rtts = [s.rtt_ms for s in rows]
+        line = (f"  {kind:<12} n={len(rows):<3} round trip ms: min {min(rtts):7.1f}  median "
+                f"{statistics.median(rtts):7.1f}  max {max(rtts):7.1f}")
+        tos = [s.to_exchange_ms for s in rows if s.to_exchange_ms is not None]
+        backs = [s.from_exchange_ms for s in rows if s.from_exchange_ms is not None]
+        if tos:
+            line += (f"  |  to exchange {statistics.median(tos):6.1f}, back "
+                     f"{statistics.median(backs):6.1f} (medians, include clock offset)")
+        lines.append(line)
+    return lines

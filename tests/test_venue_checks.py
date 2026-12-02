@@ -59,3 +59,25 @@ def test_implied_fee_rate_from_a_fill():
     ack = OrderAck(Venue.POLYMARKET_US, "o", None, "filled", D("26.08"), D(0), D("0.345"),
                    D("0.65"), None)
     assert D("0.1095") < implied_fee_rate(ack) < D("0.1112")
+
+
+async def test_timed_splits_round_trip_around_the_exchange_time():
+    """A timed call should report its round trip and, with a venue time, both halves."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.venue_checks import latency_report, timed
+
+    stamp = {}
+
+    async def call():
+        stamp["t"] = datetime.now(UTC) + timedelta(milliseconds=5)
+        return "ok"
+
+    result, s = await timed("order", call, lambda _r: stamp["t"])
+    assert result == "ok" and s.rtt_ms >= 0
+    assert s.to_exchange_ms is not None and s.from_exchange_ms is not None
+    _, plain = await timed("read warm", call)
+    assert plain.to_exchange_ms is None
+    lines = latency_report([s, plain, plain])
+    assert lines[0].lstrip().startswith("order") and "to exchange" in lines[0]
+    assert "n=2" in lines[1]

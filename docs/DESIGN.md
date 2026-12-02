@@ -425,6 +425,13 @@ in the background. Measured on a laptop (2026-12-01): pricing a pair over 10-lev
 ~85–100 ms of feed delay from California and an estimated ~70–100 ms order round trip. The
 budget is therefore network, and the rules are:
 
+**Kalshi rate limits (docs, 2026-12-02).** Basic tier: 200 read and 100 write tokens per
+second, 10 tokens per request (about 20 reads and 10 orders per second), and
+`GET /portfolio/balance` has its own bucket of 1 per second with no burst. Back-to-back balance
+reads return 429, so balances are refreshed in the background and never read on the trade
+path. The Advanced tier (300 / 300) is one API call away once 1 of the last 100 orders came
+through the API.
+
 1. **No I/O before the first order.** Balances, positions and reservations come from the
    Treasury's in-memory state, refreshed in the background every 30 s and from the account's
    own fills; §7.1 step 1 reads that state, never a REST endpoint.
@@ -444,6 +451,15 @@ leg whenever only one fills, and sizing neither to the other. The paper trader r
 policies on the same recorded books and latency samples and compares net P&L after hedge and
 unwind costs; the live executor uses whichever wins, and the choice is revisited once real
 fill data exists.
+
+**Implemented (`execution/`, 2026-12-02).** `Executor` runs §7.1 with the PM US leg first,
+the second leg sized to the first's fill at break-even then retried `hedge_retries` (2) times
+within `hedge_max_loss_per_contract` (3¢), and a reduce-only IOC unwind at the bid minus
+`unwind_slippage` (5¢). Unknown orders are resolved from Kalshi orders by client order id, or
+from PM US open orders and trades after its stopgap; an unresolved order halts. `RiskManager`
+holds the pilot limits below and the `data/HALT` file, `TradeJournal` the `trades` table, and
+`moneymaker trade-pair` is the hand-triggered stage-1 entry point. Not yet built: automatic
+entries from the monitor, the latency breaker, and 30 s reconciliation.
 
 ### 7.2 Risk controls (all enforced in `RiskManager`, outside the strategy)
 

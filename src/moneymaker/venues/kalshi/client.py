@@ -362,15 +362,16 @@ class KalshiClient:
 
     async def _send(
         self, method: str, path: str, *, json_body: dict[str, Any] | None = None,
-        params: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None, cancel: bool = False,
     ) -> dict[str, Any]:
         """Sends one signed order write with no retries and returns the JSON body.
 
-        Raises OrderNotSent when trading is off, the path is not allowlisted or the connection
-        never opened; OrderRejected on 4xx, including 429; OrderUnknown on timeouts, dropped
-        connections and 5xx, where the venue may have acted on the request.
+        Raises OrderNotSent when trading is off (except for cancels), the path is not
+        allowlisted or the connection never opened; OrderRejected on 4xx, including 429;
+        OrderUnknown on timeouts, dropped connections and 5xx, where the venue may have acted.
         """
-        require_live(self.settings.live_trading, self.venue)
+        if not cancel:
+            require_live(self.settings.live_trading, self.venue)
         self._require_signer()
         assert self.signer is not None
         ALLOWLIST.check(method, path)
@@ -403,7 +404,7 @@ class KalshiClient:
     async def cancel_order(self, order_id: str, ticker: str) -> Decimal:
         """Cancels a resting order and returns how many contracts were canceled."""
         data = await self._send("DELETE", f"/portfolio/events/orders/{order_id}",
-                                params={"market_ticker": ticker})
+                                params={"market_ticker": ticker}, cancel=True)
         return _dec(data.get("reduced_by"))
 
     async def get_balance(self) -> Balance:
