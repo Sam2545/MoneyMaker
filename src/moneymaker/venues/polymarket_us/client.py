@@ -416,14 +416,16 @@ class PolymarketUSClient:
             return resp.json()
         raise AssertionError("unreachable")
 
-    async def _send(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _send(self, path: str, body: dict[str, Any], *, cancel: bool = False
+                    ) -> dict[str, Any]:
         """Sends one signed order write with no retries and returns the JSON body.
 
-        Raises OrderNotSent when trading is off, keys are missing, the path is not allowlisted
-        or the connection never opened; OrderRejected on 4xx; OrderUnknown on timeouts, dropped
-        connections and 5xx.
+        Raises OrderNotSent when trading is off (except for cancels), keys are missing, the path
+        is not allowlisted or the connection never opened; OrderRejected on 4xx; OrderUnknown on
+        timeouts, dropped connections and 5xx.
         """
-        require_live(self.settings.live_trading, self.venue)
+        if not cancel:
+            require_live(self.settings.live_trading, self.venue)
         if self.signer is None:
             raise OrderNotSent("polymarket_us: order writes require API keys")
         ALLOWLIST.check("POST", path)
@@ -466,7 +468,7 @@ class PolymarketUSClient:
 
     async def cancel_order(self, order_id: str, slug: str) -> None:
         """Cancels a resting order."""
-        await self._send(f"/v1/order/{order_id}/cancel", {"marketSlug": slug})
+        await self._send(f"/v1/order/{order_id}/cancel", {"marketSlug": slug}, cancel=True)
 
     async def _cursor_pages(
         self, path: str, params: dict[str, Any] | None = None

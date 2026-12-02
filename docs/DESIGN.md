@@ -445,6 +445,15 @@ policies on the same recorded books and latency samples and compares net P&L aft
 unwind costs; the live executor uses whichever wins, and the choice is revisited once real
 fill data exists.
 
+**Implemented (`execution/`, 2026-12-02).** `Executor` runs §7.1 with the PM US leg first,
+the second leg sized to the first's fill at break-even then retried `hedge_retries` (2) times
+within `hedge_max_loss_per_contract` (3¢), and a reduce-only IOC unwind at the bid minus
+`unwind_slippage` (5¢). Unknown orders are resolved from Kalshi orders by client order id, or
+from PM US open orders and trades after its stopgap; an unresolved order halts. `RiskManager`
+holds the pilot limits below and the `data/HALT` file, `TradeJournal` the `trades` table, and
+`moneymaker trade-pair` is the hand-triggered stage-1 entry point. Not yet built: automatic
+entries from the monitor, the latency breaker, and 30 s reconciliation.
+
 ### 7.2 Risk controls (all enforced in `RiskManager`, outside the strategy)
 
 | Control | Default (start small) |

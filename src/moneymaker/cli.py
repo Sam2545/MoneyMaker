@@ -216,6 +216,59 @@ async def cmd_probe_pm_short(slug: str, wait_s: float, assume_yes: bool) -> None
         await client.aclose()
 
 
+async def cmd_trade_pair(kalshi_id: str, pm_id: str, contracts: str, assume_yes: bool) -> None:
+    """Trades one stored pair once if its edge holds, under the pilot risk limits."""
+    from decimal import Decimal
+
+    from moneymaker.config import get_settings
+    from moneymaker.execution.manual import trade_pair
+    from moneymaker.execution.risk import RiskLimits
+    from moneymaker.matching.store import MatchStore
+
+    def ask(summary: str) -> bool:
+        if assume_yes:
+            return True
+        print(summary)
+        return input(f"Type {kalshi_id!r} to send both legs: ").strip() == kalshi_id
+
+    kalshi, pm = KalshiClient(), PolymarketUSClient()
+    store = MatchStore(get_settings().match_db_path)
+    try:
+        out = await trade_pair(kalshi, pm, store, kalshi_id, pm_id,
+                               max_contracts=Decimal(contracts), limits=RiskLimits(),
+                               confirm=ask)
+    finally:
+        await kalshi.aclose()
+        await pm.aclose()
+    if isinstance(out, str):
+        print(out)
+        return
+    s = out.summary()
+    print(f"{s['status']}: {s['reason'] or 'ok'}")
+    print(f"  leg 1 ({s['first']}): {out.leg1.contracts} for ${out.leg1.cost:.4f} "
+          f"+ ${out.leg1.fees:.4f} fees")
+    print(f"  leg 2: {out.leg2.contracts} for ${out.leg2.cost:.4f} + ${out.leg2.fees:.4f} fees")
+    if out.unwound.contracts:
+        print(f"  unwound {out.unwound.contracts} for ${out.unwound.cost:.4f}")
+    print(f"  locked net ${out.locked_net:.4f} · realized loss ${out.realized_loss:.4f} · "
+          f"unhedged {out.unhedged} · timings ms {out.timings}")
+
+
+async def cmd_halt(reason: str) -> None:
+    """Writes the HALT file and cancels every resting order on both venues."""
+    from moneymaker.execution.manual import halt_all
+    from moneymaker.execution.risk import RiskManager
+
+    kalshi, pm = KalshiClient(), PolymarketUSClient()
+    try:
+        for line in await halt_all(kalshi, pm, RiskManager(), reason):
+            print(line)
+    finally:
+        await kalshi.aclose()
+        await pm.aclose()
+    print("halted: no new trades until `moneymaker resume`")
+
+
 def print_match_summary(run) -> None:
     """Prints counts, the best-priced pairs, and the report path for a match run."""
     st = run.stats
@@ -280,6 +333,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("slug")
     p.add_argument("--wait", type=float, default=3.0)
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
+    p = sub.add_parser("trade-pair", help="trade one stored pair once if its edge holds")
+    p.add_argument("kalshi_id")
+    p.add_argument("pm_id")
+    p.add_argument("--contracts", default="5", help="at most this many (pilot cap 5)")
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
+    p = sub.add_parser("halt", help="stop all trading and cancel resting orders")
+    p.add_argument("--reason", default="manual halt")
+
+    sub.add_parser("resume", help="remove the HALT file so trading can start again")
 
     p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
     p.add_argument("venue", type=Venue)
@@ -347,6 +411,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                                        args.mode, args.wait, args.yes))
         elif args.cmd == "probe-pm-short":
             asyncio.run(cmd_probe_pm_short(args.slug, args.wait, args.yes))
+        elif args.cmd == "trade-pair":
+            asyncio.run(cmd_trade_pair(args.kalshi_id, args.pm_id, args.contracts, args.yes))
+        elif args.cmd == "halt":
+            asyncio.run(cmd_halt(args.reason))
+        elif args.cmd == "resume":
+            from moneymaker.execution.risk import HALT_PATH
+
+            HALT_PATH.unlink(missing_ok=True)
+            print("HALT removed; trading may start again")
         elif args.cmd == "portfolio":
             asyncio.run(cmd_portfolio(args.venue, args.days))
         elif args.cmd == "match":
