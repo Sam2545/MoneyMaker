@@ -1,40 +1,40 @@
 #!/bin/bash
-# Manages the com.moneymaker.monitor LaunchAgent: install, uninstall, status, or render DIR.
+# Manages the MoneyMaker LaunchAgents: the monitor, a nightly database snapshot and a
+# once-a-minute heartbeat check. Commands: install, uninstall, status, render DIR.
 # The AI discovery pipeline (moneymaker match) is not scheduled; run it manually.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LABEL="com.moneymaker.monitor"
+PREFIX="com.moneymaker"
+JOBS=(monitor backup healthcheck)
 AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 MATCH="btc|bitcoin|eth|sol|xrp"
+BACKUP_HOUR=3
+BACKUP_MINUTE=17
 
+# Prints $1 with XML special characters escaped.
 xml_escape() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
-render_plist() {
-    local repo
-    repo="$(xml_escape "$REPO")"
-    cat <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${LABEL}</string>
+# Prints a <string> element per argument, XML-escaped.
+strings() {
+    local arg
+    for arg in "$@"; do
+        printf '        <string>%s</string>\n' "$(xml_escape "$arg")"
+    done
+}
+
+# Prints the ProgramArguments array and schedule keys of job $1.
+job_keys() {
+    case "$1" in
+        monitor)
+            cat <<EOF
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/bash</string>
-        <string>${repo}/scripts/run_job.sh</string>
-        <string>monitor</string>
-        <string>--scope</string>
-        <string>crypto</string>
-        <string>--match</string>
-        <string>$(xml_escape "$MATCH")</string>
+$(strings /bin/bash "$REPO/scripts/run_job.sh" monitor --scope crypto --match "$MATCH")
     </array>
-    <key>WorkingDirectory</key>
-    <string>${repo}</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -43,53 +43,120 @@ render_plist() {
     <integer>30</integer>
     <key>ExitTimeOut</key>
     <integer>30</integer>
+EOF
+            ;;
+        backup)
+            cat <<EOF
+    <key>ProgramArguments</key>
+    <array>
+$(strings /bin/bash "$REPO/scripts/backup_db.sh" --db "$REPO/data/matches.db" \
+    --dest "$REPO/data/backups")
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>${BACKUP_HOUR}</integer>
+        <key>Minute</key>
+        <integer>${BACKUP_MINUTE}</integer>
+    </dict>
+EOF
+            ;;
+        healthcheck)
+            cat <<EOF
+    <key>ProgramArguments</key>
+    <array>
+$(strings /bin/bash "$REPO/scripts/healthcheck.sh" --quiet)
+    </array>
+    <key>StartInterval</key>
+    <integer>60</integer>
+EOF
+            ;;
+        *) echo "unknown job $1" >&2; exit 2 ;;
+    esac
+}
+
+# Prints the LaunchAgent plist of job $1.
+render_plist() {
+    local job="$1" repo log
+    repo="$(xml_escape "$REPO")"
+    log="$repo/data/logs/launchd-$job.log"
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${PREFIX}.${job}</string>
+$(job_keys "$job")
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>${repo}</string>
     <key>ProcessType</key>
     <string>Standard</string>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>StandardOutPath</key>
-    <string>${repo}/data/logs/launchd-monitor.log</string>
+    <string>${log}</string>
     <key>StandardErrorPath</key>
-    <string>${repo}/data/logs/launchd-monitor.log</string>
+    <string>${log}</string>
 </dict>
 </plist>
 EOF
 }
 
+# Writes and lints every job's plist in DIR, printing each path.
 render() {
-    local dir="$1"
+    local dir="$1" job path
     mkdir -p "$dir"
-    render_plist > "$dir/$LABEL.plist"
-    plutil -lint "$dir/$LABEL.plist" >/dev/null
-    echo "$dir/$LABEL.plist"
+    for job in "${JOBS[@]}"; do
+        path="$dir/$PREFIX.$job.plist"
+        render_plist "$job" > "$path"
+        plutil -lint "$path" >/dev/null
+        echo "$path"
+    done
 }
 
+# Writes every plist to ~/Library/LaunchAgents and (re)starts each agent.
 install() {
+    local job path
     mkdir -p "$REPO/data/logs"
-    chmod +x "$REPO/scripts/run_job.sh"
-    local plist
-    plist="$(render "$AGENTS")"
-    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-    launchctl bootstrap "$DOMAIN" "$plist"
-    echo "installed and started $LABEL ($plist)"
+    chmod 700 "$REPO/data"
+    chmod +x "$REPO"/scripts/{run_job,backup_db,healthcheck}.sh
+    while IFS= read -r path; do
+        job="$(basename "$path" .plist)"
+        launchctl bootout "$DOMAIN/$job" 2>/dev/null || true
+        launchctl bootstrap "$DOMAIN" "$path"
+        echo "installed and started $job"
+    done < <(render "$AGENTS")
 }
 
+# Stops and removes every agent, leaving the repo and data in place.
 uninstall() {
-    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-    rm -f "$AGENTS/$LABEL.plist"
-    echo "uninstalled $LABEL"
+    local job
+    for job in "${JOBS[@]}"; do
+        launchctl bootout "$DOMAIN/$PREFIX.$job" 2>/dev/null || true
+        rm -f "$AGENTS/$PREFIX.$job.plist"
+        echo "uninstalled $PREFIX.$job"
+    done
 }
 
+# Shows each agent's state, the heartbeat check and the newest snapshots.
 status() {
-    if launchctl print "$DOMAIN/$LABEL" 2>/dev/null \
-        | grep -E '^[[:space:]]*(state|pid|last exit code|runs) ='; then
-        :
-    else
-        echo "$LABEL is not loaded"
-    fi
-    local log="$REPO/data/logs/monitor-$(date +%F).log"
-    if [ -f "$log" ]; then
-        echo "--- last heartbeat in $log"
-        grep 'monitor.heartbeat' "$log" | tail -n 1 || true
-    fi
+    local job
+    for job in "${JOBS[@]}"; do
+        echo "--- $PREFIX.$job"
+        launchctl print "$DOMAIN/$PREFIX.$job" 2>/dev/null \
+            | grep -E '^[[:space:]]*(state|pid|last exit code|runs) =' \
+            || echo "not loaded"
+    done
+    echo "--- heartbeat"
+    "$REPO/scripts/healthcheck.sh" || true
+    echo "--- snapshots"
+    ls -lh "$REPO/data/backups" 2>/dev/null | tail -n 5 || echo "none yet"
 }
 
 case "${1:-}" in
