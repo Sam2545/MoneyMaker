@@ -35,9 +35,11 @@ def test_kalshi_allows_reads_and_matches_one_segment_per_placeholder():
     assert not KALSHI.allows("GET", "/markets/a/b/orderbook")
 
 
-def test_kalshi_allowlist_is_read_only_until_order_writes_are_added():
-    """While only the read client exists, every allowed Kalshi endpoint should be a GET."""
-    assert {e.method for e in KALSHI.endpoints} == {"GET"}
+def test_kalshi_writes_are_only_order_create_and_cancel():
+    """Every non-GET Kalshi endpoint should be order create or cancel, nothing else."""
+    writes = {(e.method, e.template) for e in KALSHI.endpoints if e.method != "GET"}
+    assert writes == {("POST", "/portfolio/events/orders"),
+                      ("DELETE", "/portfolio/events/orders/{order_id}")}
 
 
 @pytest.mark.parametrize(
@@ -53,22 +55,23 @@ PM_MONEY_MOVEMENT = [
     ("POST", "/v1/aeropay/deposits"),
     ("POST", "/v1/checkout/deposits"),
     ("POST", "/polymarket.us.cashmovement.v1.CashMovementService/CreateCashMovement"),
-    ("POST", "/v1/orders"),
-    ("POST", "/v1/order/abc/cancel"),
+    ("POST", "/v1/order/abc/modify"),
+    ("POST", "/v1/orders/close-position"),
 ]
 
 
 @pytest.mark.parametrize(("method", "path"), PM_MONEY_MOVEMENT)
 def test_pm_refuses_money_movement_and_order_writes(method, path):
-    """When asked for a deposit, cash movement or (for now) order write, it should refuse."""
+    """When asked for a deposit, cash movement or an unlisted order write, it should refuse."""
     from moneymaker.venues.polymarket_us.client import ALLOWLIST as PM
 
     assert not PM.allows(method, path)
 
 
-def test_pm_allowlist_is_read_only_until_order_writes_are_added():
-    """While only the read client exists, every allowed PM endpoint should be a GET."""
+def test_pm_writes_are_only_order_create_and_cancel():
+    """Every non-GET PM endpoint should be order create or cancel, nothing else."""
     from moneymaker.venues.polymarket_us.client import ALLOWLIST as PM
 
-    assert {e.method for e in PM.endpoints} == {"GET"}
+    writes = {(e.method, e.template) for e in PM.endpoints if e.method != "GET"}
+    assert writes == {("POST", "/v1/orders"), ("POST", "/v1/order/{order_id}/cancel")}
     assert PM.allows("GET", "/v1/order/E16HN8JG15P1")

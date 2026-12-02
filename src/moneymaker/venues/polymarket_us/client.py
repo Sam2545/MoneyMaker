@@ -16,6 +16,17 @@ from moneymaker.backoff import backoff_delay
 from moneymaker.config import Settings, get_settings
 from moneymaker.models import Market, MarketStatus, Side, Venue
 from moneymaker.orderbook import OrderBook
+from moneymaker.orders import (
+    Action,
+    OrderAck,
+    OrderNotSent,
+    OrderRejected,
+    OrderRequest,
+    OrderUnknown,
+    TimeInForce,
+    ack_status,
+    require_live,
+)
 from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
@@ -40,7 +51,24 @@ ALLOWLIST = Allowlist("polymarket_us", [
     Endpoint("GET", "/v1/portfolio/activities"),
     Endpoint("GET", "/v1/orders/open"),
     Endpoint("GET", "/v1/order/{order_id}"),
+    Endpoint("POST", "/v1/orders"),
+    Endpoint("POST", "/v1/order/{order_id}/cancel"),
 ])
+MAX_BLOCK_S = 4
+_TIF = {
+    TimeInForce.IOC: "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+    TimeInForce.FOK: "TIME_IN_FORCE_FILL_OR_KILL",
+    TimeInForce.GTC: "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+}
+_INTENT = {
+    (Side.YES, Action.BUY): "ORDER_INTENT_BUY_LONG",
+    (Side.YES, Action.SELL): "ORDER_INTENT_SELL_LONG",
+    (Side.NO, Action.BUY): "ORDER_INTENT_BUY_SHORT",
+    (Side.NO, Action.SELL): "ORDER_INTENT_SELL_SHORT",
+}
+FILL_TYPES = ("EXECUTION_TYPE_FILL", "EXECUTION_TYPE_PARTIAL_FILL")
+TERMINAL_TYPES = (*FILL_TYPES, "EXECUTION_TYPE_CANCELED", "EXECUTION_TYPE_REJECTED",
+                  "EXECUTION_TYPE_EXPIRED")
 ACTIVITY_TYPES = ("ACTIVITY_TYPE_TRADE", "ACTIVITY_TYPE_POSITION_RESOLUTION")
 _ORDER_STATE = {
     "ORDER_STATE_NEW": "resting",
@@ -266,6 +294,71 @@ def parse_resolution(d: dict[str, Any]) -> Settlement:
     )
 
 
+def order_body(req: OrderRequest, *, price_value: Decimal | None = None) -> dict[str, Any]:
+    """Returns the POST /v1/orders body for req with the price sent in YES terms.
+
+    price_value overrides the sent price, for probing how PM US reads short-intent prices.
+    IOC and FOK orders block for up to MAX_BLOCK_S seconds for their executions, under PM's
+    5-second stopgap.
+    """
+    sent = req.yes_price if price_value is None else price_value
+    body: dict[str, Any] = {
+        "marketSlug": req.market_id,
+        "type": "ORDER_TYPE_LIMIT",
+        "price": {"value": f"{sent:.4f}", "currency": "USD"},
+        "quantity": float(req.contracts),
+        "tif": _TIF[req.tif],
+        "intent": _INTENT[(req.side, req.action)],
+        "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+    }
+    if req.tif is not TimeInForce.GTC:
+        body["synchronousExecution"] = True
+        body["maxBlockTime"] = str(MAX_BLOCK_S)
+    return body
+
+
+def parse_order_ack(req: OrderRequest, d: dict[str, Any]) -> OrderAck:
+    """Converts a create-order response to an OrderAck from its execution reports.
+
+    Raises OrderRejected when an execution reports a rejection, and OrderUnknown when a
+    blocking order returned no terminal execution.
+    """
+    order_id = d.get("id") or ""
+    execs = d.get("executions") or []
+    for e in execs:
+        if e.get("type") == "EXECUTION_TYPE_REJECTED":
+            raise OrderRejected(f"polymarket_us: rejected {e.get('orderRejectReason')}: "
+                                f"{e.get('text', '')}", body=d)
+    if req.tif is TimeInForce.GTC and not execs:
+        return OrderAck(Venue.POLYMARKET_US, order_id, None, "accepted", None, None, None,
+                        None, None, raw=d)
+    if not any(e.get("type") in TERMINAL_TYPES for e in execs):
+        raise OrderUnknown("polymarket_us: no terminal execution within the block time",
+                           order_id=order_id or None)
+    fills = [e for e in execs if e.get("type") in FILL_TYPES]
+    filled = sum((_amount(e.get("lastShares")) for e in fills), Decimal(0))
+    notional = sum((_amount(e.get("lastShares")) * _amount(e.get("lastPx")) for e in fills),
+                   Decimal(0))
+    avg_yes = notional / filled if filled else None
+    avg = None if avg_yes is None else avg_yes if req.side is Side.YES else 1 - avg_yes
+    fee = sum((_amount(e.get("commissionNotionalCollected")) for e in fills), Decimal(0))
+    last = execs[-1]
+    resting = req.tif is TimeInForce.GTC and last.get("type") not in TERMINAL_TYPES[2:]
+    remaining = max(req.contracts - filled, Decimal(0)) if resting else Decimal(0)
+    return OrderAck(
+        venue=Venue.POLYMARKET_US,
+        order_id=order_id,
+        client_order_id=None,
+        status=ack_status(req.tif, req.contracts, filled, remaining),
+        filled=filled,
+        remaining=remaining,
+        avg_price=avg,
+        fee=fee if fills else None,
+        exchange_ts=_ts(last.get("transactTime")),
+        raw=d,
+    )
+
+
 class PolymarketUSClient:
     venue = Venue.POLYMARKET_US
 
@@ -322,6 +415,58 @@ class PolymarketUSClient:
             resp.raise_for_status()
             return resp.json()
         raise AssertionError("unreachable")
+
+    async def _send(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Sends one signed order write with no retries and returns the JSON body.
+
+        Raises OrderNotSent when trading is off, keys are missing, the path is not allowlisted
+        or the connection never opened; OrderRejected on 4xx; OrderUnknown on timeouts, dropped
+        connections and 5xx.
+        """
+        require_live(self.settings.live_trading, self.venue)
+        if self.signer is None:
+            raise OrderNotSent("polymarket_us: order writes require API keys")
+        ALLOWLIST.check("POST", path)
+        headers = self.signer.headers("POST", path)
+        await self._limiter.acquire()
+        try:
+            resp = await self._api.post(path, json=body, headers=headers,
+                                        timeout=self.settings.order_timeout_s + MAX_BLOCK_S)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise OrderNotSent(f"polymarket_us: could not connect: {exc!r}") from exc
+        except httpx.HTTPError as exc:
+            raise OrderUnknown(f"polymarket_us: no response to POST {path}: {exc!r}") from exc
+        if resp.status_code >= 500:
+            raise OrderUnknown(f"polymarket_us: {resp.status_code} on POST {path}")
+        if resp.status_code >= 400:
+            try:
+                err: Any = resp.json()
+            except ValueError:
+                err = resp.text[:500]
+            raise OrderRejected(f"polymarket_us: {resp.status_code} {err}",
+                                status=resp.status_code, body=err)
+        return resp.json() if resp.content else {}
+
+    async def place_order(
+        self, req: OrderRequest, *, price_value: Decimal | None = None
+    ) -> OrderAck:
+        """Places a limit order and returns the venue's answer.
+
+        NO-side orders are refused until PM_SHORT_PRICE_VERIFIED is set, unless price_value
+        is given by the price probe.
+        """
+        if req.venue is not Venue.POLYMARKET_US:
+            raise ValueError("not a Polymarket US order")
+        verified = self.settings.pm_short_price_verified
+        if req.side is Side.NO and price_value is None and not verified:
+            raise OrderNotSent("polymarket_us: NO-side orders need PM_SHORT_PRICE_VERIFIED=true; "
+                               "run `moneymaker probe-pm-short` first")
+        data = await self._send("/v1/orders", order_body(req, price_value=price_value))
+        return parse_order_ack(req, data)
+
+    async def cancel_order(self, order_id: str, slug: str) -> None:
+        """Cancels a resting order."""
+        await self._send(f"/v1/order/{order_id}/cancel", {"marketSlug": slug})
 
     async def _cursor_pages(
         self, path: str, params: dict[str, Any] | None = None
