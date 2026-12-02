@@ -153,3 +153,145 @@ async def test_stream_shards_markets_across_connections():
     await client.aclose()
     assert [len(s) for s in shards] == [500, 500, 200]
     assert sorted(books) == ["m0000", "m0500", "m1000"]
+
+
+def pm_signed_client() -> PolymarketUSClient:
+    """Returns a client with a throwaway Ed25519 signer."""
+    from moneymaker.venues.polymarket_us.client import PolymarketUSClient
+
+    client = PolymarketUSClient(Settings(_env_file=None))
+    seed = Ed25519PrivateKey.generate().private_bytes(
+        Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+    client.signer = PolymarketUSSigner("kid", base64.b64encode(seed).decode())
+    return client
+
+
+API = "https://api.polymarket.us"
+AMT = lambda v: {"value": v, "currency": "USD"}  # noqa: E731
+BUY_NO_ORDER = {
+    "id": "ORD1", "marketSlug": "m1", "side": "ORDER_SIDE_SELL", "type": "ORDER_TYPE_LIMIT",
+    "price": AMT("0.555"), "quantity": 26.08, "cumQuantity": 0, "leavesQuantity": 26.08,
+    "intent": "ORDER_INTENT_BUY_SHORT", "outcomeSide": "OUTCOME_SIDE_NO",
+    "action": "ORDER_ACTION_BUY", "state": "ORDER_STATE_NEW",
+    "commissionNotionalTotalCollected": AMT("0"), "createTime": "2026-11-29T19:34:01.0377Z",
+}
+TRADE = {
+    "id": "T1", "marketSlug": "m1", "isAggressor": True, "price": AMT("0.6550"),
+    "qtyDecimal": "26.0800", "createTime": "2026-11-29T19:34:01.037731868Z",
+    "aggressorExecution": {"lastShares": "26.0800", "lastPx": AMT("0.6550"),
+                           "commissionNotionalCollected": AMT("0.6500"),
+                           "order": {**BUY_NO_ORDER, "state": "ORDER_STATE_FILLED"}},
+    "passiveExecution": {"lastShares": "26.0800", "lastPx": AMT("0.6550"),
+                         "commissionNotionalCollected": AMT("-0.0600"),
+                         "order": {"id": "OTHER", "side": "ORDER_SIDE_BUY",
+                                   "intent": "ORDER_INTENT_UNDEFINED",
+                                   "outcomeSide": "OUTCOME_SIDE_UNSPECIFIED"}},
+}
+RESOLUTION = {
+    "marketSlug": "m1", "side": "POSITION_RESOLUTION_SIDE_LONG", "tradeId": "",
+    "updateTime": "2026-11-30T00:39:42.951418036Z",
+    "beforePosition": {"netPositionDecimal": "-26.0800", "cost": AMT("9.6476"),
+                       "baseCost": AMT("8.9976"), "fees": AMT("0.6500"),
+                       "realized": AMT("0.0000")},
+}
+
+
+@respx.mock
+async def test_pm_balance_uses_buying_power_and_signs_account_api():
+    """When reading balances, it should take USD buying power and sign the account API call."""
+    client = pm_signed_client()
+    route = respx.get(f"{API}/v1/account/balances").mock(return_value=httpx.Response(200, json={
+        "balances": [{"currency": "USD", "currentBalance": 10.5, "buyingPower": 7.25,
+                      "assetNotional": 3, "openOrders": 3.25,
+                      "lastUpdated": "2026-11-30T00:00:00Z"}]}))
+    bal = await client.get_balance()
+    assert (bal.spendable, bal.portfolio_value) == (D("7.25"), D("3"))
+    assert route.calls[0].request.headers["X-PM-Access-Key"] == "kid"
+    await client.aclose()
+
+
+@respx.mock
+async def test_pm_positions_follow_cursor_and_drop_flat_markets():
+    """When positions span pages, it should follow nextCursor until eof and skip flat ones."""
+    client = pm_signed_client()
+    route = respx.get(f"{API}/v1/portfolio/positions")
+    route.side_effect = [
+        httpx.Response(200, json={"positions": {"m1": RESOLUTION["beforePosition"]},
+                                  "nextCursor": "n", "eof": False}),
+        httpx.Response(200, json={"positions": {"m2": {"netPositionDecimal": "0"}},
+                                  "nextCursor": "", "eof": True}),
+    ]
+    [pos] = await client.list_positions()
+    assert (pos.market_id, pos.contracts, pos.side) == ("m1", D("-26.08"), Side.NO)
+    assert (pos.exposure, pos.fees_paid) == (D("8.9976"), D("0.65"))
+    assert route.calls[1].request.url.params["cursor"] == "n"
+    await client.aclose()
+
+
+@respx.mock
+async def test_pm_buy_no_order_is_a_buy_priced_in_yes_terms():
+    """When an open order buys NO (a YES sell on PM), it should be a NO buy holding NO cash."""
+    client = pm_signed_client()
+    respx.get(f"{API}/v1/orders/open").mock(
+        return_value=httpx.Response(200, json={"orders": [BUY_NO_ORDER]}))
+    [o] = await client.list_orders()
+    assert (o.side, o.buy, o.status) == (Side.NO, True, "resting")
+    assert (o.yes_price, o.price, o.remaining) == (D("0.555"), D("0.445"), D("26.08"))
+    assert o.reserved == D("26.08") * D("0.445")
+    await client.aclose()
+
+
+@respx.mock
+async def test_pm_activities_give_own_execution_and_resolution_payout():
+    """When reading activity, it should use the account's own execution and pay winners only."""
+    client = pm_signed_client()
+    route = respx.get(f"{API}/v1/portfolio/activities").mock(return_value=httpx.Response(
+        200, json={"activities": [
+            {"type": "ACTIVITY_TYPE_POSITION_RESOLUTION", "positionResolution": RESOLUTION},
+            {"type": "ACTIVITY_TYPE_TRADE", "trade": TRADE},
+        ], "nextCursor": "", "eof": True}))
+    [f] = await client.list_fills()
+    assert (f.order_id, f.side, f.is_taker) == ("ORD1", Side.NO, True)
+    assert (f.contracts, f.yes_price, f.price, f.fee) == (D("26.08"), D("0.655"), D("0.345"),
+                                                          D("0.65"))
+    [st] = await client.list_settlements()
+    assert (st.result, st.no_contracts, st.payout) == ("yes", D("26.08"), D("0"))
+    sent = route.calls[0].request.url.params
+    assert sent.get_list("types") == ["ACTIVITY_TYPE_TRADE", "ACTIVITY_TYPE_POSITION_RESOLUTION"]
+    await client.aclose()
+
+
+def test_pm_resolution_pays_the_winning_side():
+    """When NO wins a resolution of a NO position, it should pay $1 per contract."""
+    from moneymaker.venues.polymarket_us.client import parse_resolution
+
+    st = parse_resolution({**RESOLUTION, "side": "POSITION_RESOLUTION_SIDE_SHORT"})
+    assert (st.result, st.payout) == ("no", D("26.08"))
+
+
+def test_pm_passive_trade_uses_passive_execution():
+    """When the account was the maker, it should read its passive execution and rebate."""
+    from moneymaker.venues.polymarket_us.client import parse_trade
+
+    passive = {**TRADE, "isAggressor": False, "passiveExecution": {
+        **TRADE["passiveExecution"], "order": {"id": "MINE", "outcomeSide": "OUTCOME_SIDE_YES"}}}
+    f = parse_trade(passive)
+    assert (f.order_id, f.side, f.fee, f.is_taker) == ("MINE", Side.YES, D("-0.06"), False)
+
+
+async def test_pm_account_reads_need_keys_and_allowlist():
+    """Without keys it should refuse; with keys it should refuse non-allowlisted paths."""
+    import pytest
+
+    from moneymaker.venues.allowlist import ForbiddenEndpoint
+    from moneymaker.venues.polymarket_us.client import PolymarketUSClient
+
+    bare = PolymarketUSClient(Settings(_env_file=None))
+    bare.signer = None
+    with pytest.raises(RuntimeError):
+        await bare.get_balance()
+    await bare.aclose()
+    client = pm_signed_client()
+    with pytest.raises(ForbiddenEndpoint):
+        await client._signed_get("/v1/aeropay/deposits")
+    await client.aclose()

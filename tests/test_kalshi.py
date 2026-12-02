@@ -105,3 +105,107 @@ async def test_list_markets_follows_cursor_and_filters_non_binary():
     assert book.best_bid() == (D("0.30"), D("5.00"))
     assert book.best_ask() is None
     await client.aclose()
+
+
+def signed_client() -> tuple[KalshiClient, str]:
+    """Returns a client with a throwaway Ed25519 signer and its REST base URL."""
+    settings = Settings(_env_file=None)
+    client = KalshiClient(settings)
+    client.signer = KalshiSigner("kid", Ed25519PrivateKey.generate())
+    return client, settings.kalshi_rest_url
+
+
+ORDER = {
+    "order_id": "o1", "user_id": "u", "client_order_id": "c1", "ticker": "KXBTC-T1",
+    "outcome_side": "no", "book_side": "ask", "type": "limit", "status": "resting",
+    "yes_price_dollars": "0.5600", "no_price_dollars": "0.4400", "fill_count_fp": "2.00",
+    "remaining_count_fp": "8.00", "initial_count_fp": "10.00",
+    "taker_fill_cost_dollars": "0.88", "maker_fill_cost_dollars": "0",
+    "taker_fees_dollars": "0.04", "maker_fees_dollars": "0.00",
+    "created_time": "2026-11-30T12:00:00Z",
+}
+
+
+@respx.mock
+async def test_balance_converts_cents_to_dollars_and_signs_request():
+    """When reading the balance, it should convert cents to dollars and send signed headers."""
+    client, base = signed_client()
+    route = respx.get(f"{base}/portfolio/balance").mock(return_value=httpx.Response(
+        200, json={"balance": 12345, "portfolio_value": 20000, "updated_ts": 1796040000}))
+    bal = await client.get_balance()
+    assert (bal.spendable, bal.portfolio_value) == (D("123.45"), D("200"))
+    assert bal.venue is Venue.KALSHI and bal.updated_at.year == 2026
+    assert "KALSHI-ACCESS-SIGNATURE" in route.calls[0].request.headers
+    await client.aclose()
+
+
+@respx.mock
+async def test_positions_page_and_keep_signed_counts():
+    """When positions span pages, it should follow the cursor and keep NO as negative."""
+    client, base = signed_client()
+    pos = {"ticker": "A", "exchange_index": 0, "total_traded_dollars": "5", "position_fp": "-3.00",
+           "market_exposure_dollars": "1.32", "realized_pnl_dollars": "0",
+           "fees_paid_dollars": "0.05", "last_updated_ts": "2026-11-30T12:00:00Z",
+           "netting_enabled": False}
+    route = respx.get(f"{base}/portfolio/positions")
+    route.side_effect = [
+        httpx.Response(200, json={"market_positions": [pos], "event_positions": [],
+                                  "cursor": "n"}),
+        httpx.Response(200, json={"market_positions": [{**pos, "ticker": "B",
+                                                        "position_fp": "4.00"}],
+                                  "event_positions": [], "cursor": ""}),
+    ]
+    a, b = await client.list_positions()
+    assert (a.market_id, a.contracts, a.side) == ("A", D("-3.00"), Side.NO)
+    assert (b.contracts, b.side) == (D("4.00"), Side.YES)
+    assert route.calls[0].request.url.params["settlement_status"] == "unsettled"
+    assert route.calls[1].request.url.params["cursor"] == "n"
+    await client.aclose()
+
+
+@respx.mock
+async def test_orders_report_side_price_and_reserved_cash():
+    """When reading a resting NO order, it should price it in NO terms and reserve its remainder."""
+    client, base = signed_client()
+    respx.get(f"{base}/portfolio/orders").mock(
+        return_value=httpx.Response(200, json={"orders": [ORDER], "cursor": ""}))
+    respx.get(f"{base}/portfolio/orders/o1").mock(
+        return_value=httpx.Response(200, json={"order": {**ORDER, "status": "executed"}}))
+    [o] = await client.list_orders()
+    assert (o.side, o.yes_price, o.price) == (Side.NO, D("0.5600"), D("0.4400"))
+    assert (o.filled, o.remaining, o.fees, o.reserved) == (D("2"), D("8"), D("0.04"),
+                                                          D("3.52"))
+    assert (await client.get_order("o1")).reserved == 0
+    await client.aclose()
+
+
+@respx.mock
+async def test_fills_and_settlements_parse_fees_and_payout():
+    """When reading fills and settlements, it should parse fees and convert revenue cents."""
+    client, base = signed_client()
+    respx.get(f"{base}/portfolio/fills").mock(return_value=httpx.Response(200, json={
+        "fills": [{"fill_id": "f1", "trade_id": "f1", "order_id": "o1", "ticker": "A",
+                   "market_ticker": "A", "outcome_side": "yes", "book_side": "bid",
+                   "count_fp": "5.00", "yes_price_dollars": "0.4500",
+                   "no_price_dollars": "0.5500", "is_taker": True, "fee_cost": "0.0900",
+                   "exchange_index": 0}], "cursor": ""}))
+    respx.get(f"{base}/portfolio/settlements").mock(return_value=httpx.Response(200, json={
+        "settlements": [{"ticker": "A", "event_ticker": "E", "exchange_index": 0,
+                         "market_result": "yes", "yes_count_fp": "5.00",
+                         "yes_total_cost_dollars": "2.25", "no_count_fp": "0.00",
+                         "no_total_cost_dollars": "0", "revenue": 500,
+                         "settled_time": "2026-11-30T12:15:00Z", "fee_cost": "0.0900"}]}))
+    [f] = await client.list_fills()
+    assert (f.contracts, f.price, f.is_taker, f.fee) == (D("5"), D("0.45"), True, D("0.09"))
+    [st] = await client.list_settlements()
+    assert (st.result, st.payout, st.yes_contracts) == ("yes", D("5"), D("5"))
+    await client.aclose()
+
+
+async def test_portfolio_reads_need_keys():
+    """When no Kalshi keys are configured, portfolio reads should fail before any request."""
+    client = KalshiClient(Settings(_env_file=None))
+    client.signer = None
+    with pytest.raises(RuntimeError):
+        await client.get_balance()
+    await client.aclose()

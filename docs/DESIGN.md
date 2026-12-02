@@ -396,6 +396,55 @@ whose close times have not passed. Implications are priced only in their safe di
    within `hedge_max_loss_per_contract`. If that fails, unwind the first leg. Every naked contract
    counts against `max_unhedged_notional`.
 
+**Slow or rejected orders.** PM US rejects any order it has received but not processed within
+5 s during periods of high latency ("a 5-second stopgap to inbound orders"). Kalshi documents
+no equivalent. The executor treats every order as one of four outcomes: filled, partly filled,
+rejected, or unknown (our request timed out, or the connection dropped before a response).
+
+- **Unknown is never assumed unfilled.** On a timeout the executor resolves the order before
+  doing anything else, and counts its full size as unhedged until it does. Kalshi orders carry
+  our `client_order_id`, so it looks that up. PM US orders have no client order id, so it reads
+  the market's open orders, then its recent trade activity (each trade's own execution carries
+  the order id) and the position change, and also watches the private WebSocket. Only one
+  order per PM market may be in flight at a time, so the match is unambiguous.
+- **First leg rejected or unfilled:** no position exists, so the trade is dropped. This is the
+  cheap failure, which is why the leg more likely to be rejected goes first: PM US while its
+  stopgap is in play, otherwise the less liquid leg.
+- **Second leg rejected after the first filled:** the first leg is naked. The hedge loop
+  retries the second leg at the break-even price while the book still allows it, within
+  `hedge_max_loss_per_contract`, and otherwise unwinds the first leg with an IOC sell. Each
+  retry re-reads the book; none waits longer than PM's 5 s window.
+- **PM `synchronousExecution`** is used with `maxBlockTime` ≤ 4 s, so our own wait ends before
+  PM's stopgap and a missing response means "unknown", not "rejected".
+
+### 7.1a Fast path from edge to order
+
+Everything between a book update and the first order byte stays in memory; network calls run
+in the background. Measured on a laptop (2026-12-01): pricing a pair over 10-level books takes
+14 µs, Treasury sizing 7 µs and an Ed25519 request signature 29 µs (RSA-2048: 551 µs), against
+~85–100 ms of feed delay from California and an estimated ~70–100 ms order round trip. The
+budget is therefore network, and the rules are:
+
+1. **No I/O before the first order.** Balances, positions and reservations come from the
+   Treasury's in-memory state, refreshed in the background every 30 s and from the account's
+   own fills; §7.1 step 1 reads that state, never a REST endpoint.
+2. **Warm connections.** One persistent HTTPS connection per venue order API, kept open with
+   periodic lightweight authenticated reads, so no order pays a TCP + TLS handshake.
+3. **Ed25519 keys** on both venues (PM US keys are Ed25519; the Kalshi key must be created as
+   Ed25519, not RSA).
+4. **Prebuilt orders.** Each monitored pair keeps its order bodies ready; at send time only
+   price, size, timestamp and signature are filled in.
+5. **Stage timestamps.** Every decision records detect, decide, send, ack and fill times
+   (monotonic clock plus wall clock), so latency is measured per stage rather than guessed.
+
+**Open experiment: sequential vs simultaneous legs.** Sequential (§7.1) sizes the second leg to
+the first leg's actual fill, at the cost of one round trip (~100 ms) in which the second book
+can move. Simultaneous sends both IOC legs at once, saving that round trip but leaving a naked
+leg whenever only one fills, and sizing neither to the other. The paper trader replays both
+policies on the same recorded books and latency samples and compares net P&L after hedge and
+unwind costs; the live executor uses whichever wins, and the choice is revisited once real
+fill data exists.
+
 ### 7.2 Risk controls (all enforced in `RiskManager`, outside the strategy)
 
 | Control | Default (start small) |
@@ -405,6 +454,7 @@ whose close times have not passed. Implications are priced only in their safe di
 | Max unhedged notional (global) | $25. Any breach halts new entries |
 | Max daily realized loss | $25. Kill switch: halt and cancel all open orders |
 | Stale data | No entries if either book's age > 1.5 s or its WS is reconnecting |
+| Venue latency | No entries on a venue while its order acknowledgement p90 over the last 5 min exceeds 1 s, its feed delay (§5.4 leg timing) p90 exceeds 1 s, or it rejected an order for latency in the last 5 min; resumes after 5 min clear |
 | Clock skew | Halt if local clock vs exchange > 5 s (PM US rejects at 30 s) |
 | Rules drift | Suspend a pair whenever either market's rules hash changes |
 | Reconciliation | Every 30 s, compare the internal positions/balances with each venue's portfolio API; any mismatch halts |
@@ -414,6 +464,79 @@ whose close times have not passed. Implications are priced only in their safe di
 The order-placement code path is **disabled by default** (`LIVE_TRADING=false`). It is enabled per
 venue only after: eligibility is verified, PM `BUY_SHORT` price semantics are confirmed, Kalshi fees
 are reconciled, and the Phase 4 exit criterion is met.
+
+### 7.3 Capital across venues (`Treasury`)
+
+Every pair pays $1 on exactly one venue, so cash moves toward the venue whose leg won. Buying
+Kalshi YES at 0.45 and PM NO at 0.50 changes Kalshi cash by +0.55 and PM by −0.50 per contract
+on YES, or −0.45 and +0.50 on NO. Over many trades the split is a random walk of about ±$0.50
+per contract, and correlated outcomes (every BTC pair settling YES in the same rally) move a
+batch at once. The bot never moves money between venues; it sizes against both balances,
+steers toward the venue with more cash, and alerts when a manual transfer is due.
+
+**No withdrawals or transfers, ever.** The bot trades only with the cash already in each
+account and never moves money out of an account or between accounts. This is enforced three
+ways:
+
+1. **Keys.** The Kalshi trading key is created with `read` + `write::trade` only. The PM US key
+   is a developer-portal key, which the docs give no withdrawal endpoint; confirm with support
+   (§9 question 8).
+2. **Code.** Each venue client sends authenticated requests only to an explicit allowlist of
+   method + path pairs (market data, balance, positions, orders, fills, settlements, order
+   create/cancel). Anything else raises before signing. No transfer, withdrawal, deposit,
+   subaccount or API-key endpoint is on the list, and a test fails if one is added.
+3. **Balances.** Keep only the trading balance on each venue; that, not the code, is the real
+   cap on any loss.
+
+**Balances (verified against the docs, 2026-11-30).**
+
+| | Kalshi | PM US |
+|---|---|---|
+| Spendable cash | `GET /portfolio/balance` → `balance` (cents, "available"); confirm whether it already excludes resting orders, otherwise subtract the cost of this account's resting orders from `GET /portfolio/orders` (`/portfolio/summary/total_resting_order_value` is for FCM members only) | `GET /v1/account/balances` → `buyingPower` (after open orders); `unsettledFunds` is "not yet available to trade" |
+| Positions | `GET /portfolio/positions` | `GET /v1/portfolio/positions` |
+| Payouts | `GET /portfolio/settlements` | `GET /v1/portfolio/activities` with `ACTIVITY_TYPE_POSITION_RESOLUTION`: `side` LONG means YES won and SHORT means NO won, and the payout is $1 per winning contract in `beforePosition` (checked on a real resolution, 2026-11-30) |
+| Fills | `GET /portfolio/fills` (`fee_cost`) | Trade activities: the account's own `aggressorExecution` or `passiveExecution` (by `isAggressor`) has the order id, side, `lastPx` in YES terms and `commissionNotionalCollected`, negative for maker rebates; none of this is in the documented schema |
+| Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys |
+| Withdrawal APIs | Only `POST /margin/settlement_balance_withdrawal` on the separate Klear clearing API, with an admin bearer token and an MFA code; trade-API keys cannot call it | Only the partner `CashMovementService/CreateCashMovement`, firm-scoped and needing `write:cash-movements`; retail withdrawals go to the original payment method |
+
+**Sizing (`treasury.py`).** For each venue, `free = spendable − reserved − buffer`, where
+`reserved` is the cost plus fees of this process's orders sent since the last balance read and
+`buffer` is 10% of the venue's equity, kept for hedge-loop retries and unwinds. Equity is
+spendable cash plus positions marked at the bid; reserved cash is still inside spendable until
+a balance read reflects the order. A balance read that began after a reservation was made
+clears it, except for orders whose outcome is unknown, which stay reserved until resolved.
+
+A trade's size is the largest whole number of contracts within every cap: book depth (§5.1),
+each venue's `(free − $0.01) / cost_per_contract` (the cent covers per-order fee rounding), the
+$50 per-pair notional and each venue's remaining room under its $500 notional (open exposure
+plus reservations). Each leg's cost per contract is its average fill price plus its unrounded
+fee. Every decision records the caps and which one bound (`depth`, `pair_limit`,
+`cash_<venue>`, `venue_limit_<venue>`), so adding capital is justified only when `cash_*` binds
+often.
+
+**Target split.** Each venue's target share of total equity is an exponential average of its
+share of spending per executed trade over about 50 trades, starting at 50/50 and clamped to
+20–80%, so a strategy that habitually holds the expensive leg on one venue does not keep
+flagging that venue as short.
+
+**Transfers.** When a venue's equity share falls below 60% of its target (30% at a 50/50
+target), the bot raises a `capital.rebalance` alert with the transfer that would bring it back
+to target. Transfers are manual (withdraw to bank, deposit to the other venue) and slow: PM US
+deposits take 3–4 business days to clear for withdrawal by ACH or debit card and 1 business day
+by wire, withdrawals follow deposits first-in-first-out back to the original method, and ACH
+deposits give instant buying power for part of the amount. Kalshi's transfer timing is not in
+its API docs. The buffer and thresholds must therefore absorb several days of drift.
+
+**Steering and hard stop (under revision).** The earlier draft penalized directions that spend
+on the venue below target and stopped trades that spend on a venue under 15%. Both are on
+hold: every pair spends on both venues, so the stop would halt all trading, and with fair
+prices the expected payout on each venue equals what it spends, so steering changes where cash
+is locked until settlement but not where equity drifts. See §9 question 11.
+
+**Settlement latency.** Neither venue documents how long after resolution a payout becomes
+spendable ("typically shortly after expiration" on Kalshi; PM `unsettledFunds` until then).
+Measure it on the 1-contract test trades, which on 15-minute markets settle within the hour;
+cash counts as spendable only once the venue reports it so.
 
 ## 8. Storage and services
 
@@ -444,10 +567,29 @@ are reconciled, and the Phase 4 exit criterion is met.
 | 6 | Speed (snapshot resync, colocated region), capital recycling, maker-side quoting | — |
 
 Open questions:
-1. PM US `BUY_SHORT` price quoting: YES or NO terms? Test with 1 contract.
+1. PM US `BUY_SHORT` price quoting: YES or NO terms? Evidence so far says YES. The concepts page
+   says "the price always refers to the YES side"; a real buy-NO order was recorded as intent
+   `BUY_SHORT`, side `SELL`, action `BUY`, filled at `avgPx` 0.655 while the position's average
+   was 0.345 (= 1 − 0.655), and its limit was 0.555, which is a sensible slippage limit only in
+   YES terms. Confirm with a 1-contract non-marketable limit and see which side of the book it
+   rests on.
 2. Kalshi fee schedule details: exact per-series multipliers and rounding. Get the PDF and reconcile.
 3. PM US WS connection and subscription limits are undocumented. Measure them.
 4. PM US `/v1/markets` has no event linkage field in practice (`eventSlug` absent). Event
    grouping may need `/v1/events` with nested markets.
 5. Account-level terms: confirm that automated API trading and the planned volume are permitted
    under each venue's member agreement, and check any position limits on the target contracts.
+6. Kalshi `balance`: does "available" already exclude cash held by resting orders? Check with
+   one resting order.
+7. PM US `buyingPower`: does it also exclude `unsettledFunds`, `marginRequirement` and
+   `balanceReservation`? Check after the first settlement.
+8. Can PM US developer-portal keys withdraw or transfer funds? Ask support; until answered,
+   treat the PM key as able to do anything the account can.
+9. Payout latency on each venue, from market close to spendable cash (§7.3).
+10. PM US fee reconciliation: one real taker fill of 26.08 contracts at 0.655 was charged $0.65,
+    implying Θ ≈ 0.110 for that sports market (0.1095–0.1112 under cent rounding), and the maker
+    was paid a $0.06 rebate. Compare against each market's `feeCoefficient` on the test trades;
+    the fee model does not yet credit maker rebates.
+11. Capital steering: should ranking prefer directions that lock less cash on the venue with less
+    free cash (which keeps it trading longer before a transfer), and should a venue with
+    exhausted free cash halt all new entries or only shrink them through the `cash_*` cap?
