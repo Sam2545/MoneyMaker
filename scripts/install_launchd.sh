@@ -120,6 +120,20 @@ render() {
     done
 }
 
+# Stops agent $1 and waits until launchd has removed it. bootout returns while the job is
+# still exiting (the monitor may take up to its 30 s ExitTimeOut), and a bootstrap in that
+# window fails with "Input/output error".
+stop_agent() {
+    local label="$1" i
+    launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
+    for ((i = 0; i < 45; i++)); do
+        launchctl print "$DOMAIN/$label" >/dev/null 2>&1 || return 0
+        sleep 1
+    done
+    echo "$label did not stop within 45 s" >&2
+    return 1
+}
+
 # Writes every plist to ~/Library/LaunchAgents and (re)starts each agent.
 install() {
     local job path
@@ -128,7 +142,7 @@ install() {
     chmod +x "$REPO"/scripts/{run_job,backup_db,healthcheck}.sh
     while IFS= read -r path; do
         job="$(basename "$path" .plist)"
-        launchctl bootout "$DOMAIN/$job" 2>/dev/null || true
+        stop_agent "$job"
         launchctl bootstrap "$DOMAIN" "$path"
         echo "installed and started $job"
     done < <(render "$AGENTS")
@@ -138,7 +152,7 @@ install() {
 uninstall() {
     local job
     for job in "${JOBS[@]}"; do
-        launchctl bootout "$DOMAIN/$PREFIX.$job" 2>/dev/null || true
+        stop_agent "$PREFIX.$job"
         rm -f "$AGENTS/$PREFIX.$job.plist"
         echo "uninstalled $PREFIX.$job"
     done
