@@ -417,6 +417,34 @@ rejected, or unknown (our request timed out, or the connection dropped before a 
 - **PM `synchronousExecution`** is used with `maxBlockTime` ≤ 4 s, so our own wait ends before
   PM's stopgap and a missing response means "unknown", not "rejected".
 
+### 7.1a Fast path from edge to order
+
+Everything between a book update and the first order byte stays in memory; network calls run
+in the background. Measured on a laptop (2026-12-01): pricing a pair over 10-level books takes
+14 µs, Treasury sizing 7 µs and an Ed25519 request signature 29 µs (RSA-2048: 551 µs), against
+~85–100 ms of feed delay from California and an estimated ~70–100 ms order round trip. The
+budget is therefore network, and the rules are:
+
+1. **No I/O before the first order.** Balances, positions and reservations come from the
+   Treasury's in-memory state, refreshed in the background every 30 s and from the account's
+   own fills; §7.1 step 1 reads that state, never a REST endpoint.
+2. **Warm connections.** One persistent HTTPS connection per venue order API, kept open with
+   periodic lightweight authenticated reads, so no order pays a TCP + TLS handshake.
+3. **Ed25519 keys** on both venues (PM US keys are Ed25519; the Kalshi key must be created as
+   Ed25519, not RSA).
+4. **Prebuilt orders.** Each monitored pair keeps its order bodies ready; at send time only
+   price, size, timestamp and signature are filled in.
+5. **Stage timestamps.** Every decision records detect, decide, send, ack and fill times
+   (monotonic clock plus wall clock), so latency is measured per stage rather than guessed.
+
+**Open experiment: sequential vs simultaneous legs.** Sequential (§7.1) sizes the second leg to
+the first leg's actual fill, at the cost of one round trip (~100 ms) in which the second book
+can move. Simultaneous sends both IOC legs at once, saving that round trip but leaving a naked
+leg whenever only one fills, and sizing neither to the other. The paper trader replays both
+policies on the same recorded books and latency samples and compares net P&L after hedge and
+unwind costs; the live executor uses whichever wins, and the choice is revisited once real
+fill data exists.
+
 ### 7.2 Risk controls (all enforced in `RiskManager`, outside the strategy)
 
 | Control | Default (start small) |
