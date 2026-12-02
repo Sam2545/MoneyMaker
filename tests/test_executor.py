@@ -1,0 +1,259 @@
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+
+import pytest
+
+from moneymaker.execution.executor import Executor, LegPlan, PairPlan, max_buy_price
+from moneymaker.execution.journal import TradeJournal
+from moneymaker.execution.risk import RiskLimits, RiskManager
+from moneymaker.fees import FeeModel
+from moneymaker.models import Market, MarketStatus, Side, Venue
+from moneymaker.orderbook import OrderBook
+from moneymaker.orders import (
+    Action,
+    OrderAck,
+    OrderRejected,
+    OrderRequest,
+    OrderUnknown,
+)
+from moneymaker.portfolio import Fill, Order
+from moneymaker.treasury import Treasury
+
+K, P = Venue.KALSHI, Venue.POLYMARKET_US
+T0 = datetime(2026, 12, 2, 12, tzinfo=UTC)
+
+
+def market(venue, mid, theta=None):
+    """Returns an open market with a cent tick."""
+    return Market(venue=venue, venue_market_id=mid, event_id=None, title="t", yes_label=None,
+                  rules="", close_time=None, expiration_time=None, status=MarketStatus.OPEN,
+                  tick_size=D("0.01"), fee_coefficient=theta, url="")
+
+
+KM, PM = market(K, "KX"), market(P, "pm-slug", D("0.095"))
+
+
+def ack(venue, filled, price, fee="0.01", oid="o"):
+    """Returns an IOC acknowledgement for filled contracts at an own-side price."""
+    f = D(filled)
+    return OrderAck(venue, oid, None, "filled" if f else "canceled", f, D(0),
+                    D(price) if f else None, D(fee) if f else None, None)
+
+
+class FakeVenue:
+    """A venue whose order outcomes are scripted: OrderAcks, exceptions or callables."""
+
+    def __init__(self, venue, script, book=None, orders=(), fills=()):
+        """Stores the script and what account reads return."""
+        self.venue, self.script = venue, list(script)
+        self.book = book
+        self.orders, self.fills = list(orders), list(fills)
+        self.sent: list[OrderRequest] = []
+
+    async def place_order(self, req):
+        """Returns or raises the next scripted outcome."""
+        self.sent.append(req)
+        out = self.script.pop(0)
+        if callable(out):
+            out = out(req)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    async def get_orderbook(self, mid):
+        """Returns the configured book."""
+        return self.book
+
+    async def list_orders(self, **filters):
+        """Returns the configured orders."""
+        return self.orders
+
+    async def list_fills(self, *, since=None):
+        """Returns the configured fills."""
+        return self.fills
+
+
+def plan(contracts="4", k_price="0.45", p_price="0.50", status="approved_equivalent", age=5.0):
+    """Returns a plan buying Kalshi YES and PM NO."""
+    return PairPlan(LegPlan(KM, Side.YES, D(k_price)), LegPlan(PM, Side.NO, D(p_price)),
+                    "K-YES + PM-NO", D(contracts), D("0.12"), status, age, T0)
+
+
+def executor(kalshi, pm, tmp_path, **limits):
+    """Returns an executor over fake venues with funded treasury and no-op sleep."""
+    t = Treasury()
+    for v in (K, P):
+        t.snapshot(v, spendable=D(100), positions_value=D(0), exposure=D(0), started_at=T0)
+
+    async def no_sleep(_s):
+        return None
+
+    risk = RiskManager(RiskLimits(**limits), halt_path=tmp_path / "HALT")
+    return Executor({K: kalshi, P: pm}, FeeModel(), t, risk, clock=lambda: T0, sleep=no_sleep)
+
+
+async def test_both_legs_fill_and_lock_the_edge(tmp_path):
+    """When both legs fill, the trade should be hedged with the second leg sized to the first."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10")])
+    kalshi = FakeVenue(K, [ack(K, "4", "0.45", "0.07")])
+    ex = executor(kalshi, pm, tmp_path)
+    r = await ex.execute(plan())
+    assert (r.status, r.first) == ("hedged", P)
+    assert pm.sent[0].side is Side.NO and pm.sent[0].contracts == D(4)
+    assert kalshi.sent[0].contracts == D(4)
+    assert r.locked_net == D(4) - D("2.10") - D("1.87")
+    assert r.unhedged == 0 and ex.risk.halted() is None
+    assert {"leg1_send", "leg1_ack", "leg2_0_send", "leg2_0_ack"} <= set(r.timings)
+
+
+async def test_second_leg_is_capped_at_break_even(tmp_path):
+    """The second leg's limit should be the highest price that still nets zero after fees."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10")])
+    kalshi = FakeVenue(K, [ack(K, "4", "0.45")])
+    await executor(kalshi, pm, tmp_path).execute(plan())
+    limit = kalshi.sent[0].price
+    assert limit + FeeModel().unrounded(KM, limit, D(1)) <= D(1) - D("0.525")
+    nxt = limit + D("0.01")
+    assert nxt + FeeModel().unrounded(KM, nxt, D(1)) > D(1) - D("0.525")
+
+
+async def test_second_leg_sized_to_partial_first_fill(tmp_path):
+    """When the first leg fills 2 of 4, the second leg should ask for exactly 2."""
+    pm = FakeVenue(P, [ack(P, "2", "0.50")])
+    kalshi = FakeVenue(K, [ack(K, "2", "0.45")])
+    r = await executor(kalshi, pm, tmp_path).execute(plan())
+    assert kalshi.sent[0].contracts == D(2) and r.status == "hedged"
+
+
+@pytest.mark.parametrize(("kw", "why"), [
+    ({"status": "auto_approved"}, "status"),
+    ({"age": 0.5}, "signal"),
+    ({"contracts": "9"}, "exceeds 5"),
+])
+async def test_risk_limits_refuse_before_any_order(tmp_path, kw, why):
+    """A trade outside the limits should be refused without sending anything."""
+    pm, kalshi = FakeVenue(P, []), FakeVenue(K, [])
+    r = await executor(kalshi, pm, tmp_path).execute(plan(**kw))
+    assert r.status == "refused" and why in r.reason
+    assert pm.sent == [] and kalshi.sent == []
+
+
+async def test_first_leg_larger_than_unhedged_cap_is_refused(tmp_path):
+    """A trade whose first leg alone could exceed the unhedged cap should not start."""
+    pm, kalshi = FakeVenue(P, []), FakeVenue(K, [])
+    ex = executor(kalshi, pm, tmp_path, max_unhedged_notional=D("1.50"))
+    r = await ex.execute(plan())
+    assert r.status == "refused" and "first leg" in r.reason and pm.sent == []
+
+
+async def test_rejected_first_leg_leaves_no_exposure(tmp_path):
+    """When the first leg is rejected, nothing is held and its reservation is released."""
+    pm = FakeVenue(P, [OrderRejected("stopgap")])
+    ex = executor(FakeVenue(K, []), pm, tmp_path)
+    r = await ex.execute(plan())
+    assert (r.status, r.unhedged) == ("no_fill", 0)
+    assert "stopgap" in r.reason and ex.treasury.reserved(P) == 0
+
+
+async def test_failed_hedge_retries_then_unwinds(tmp_path):
+    """When the second leg never fills, it should retry with a looser limit, then sell back."""
+    book = OrderBook(P, "pm-slug")
+    book.replace([(D("0.40"), D(50))], [(D("0.48"), D(50))])
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.47", "0.08")], book=book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0"), ack(K, "0", "0"), ack(K, "0", "0")])
+    ex = executor(kalshi, pm, tmp_path)
+    r = await ex.execute(plan())
+    assert len(kalshi.sent) == 3
+    assert kalshi.sent[1].price > kalshi.sent[0].price
+    unwind = pm.sent[1]
+    assert (unwind.action, unwind.side, unwind.contracts) == (Action.SELL, Side.NO, D(4))
+    assert unwind.price == D("0.47")
+    assert r.status == "unwound" and r.unhedged == 0
+    assert r.realized_loss == D("2.10") - (D("1.88") - D("0.08"))
+    assert ex.risk.daily_loss == r.realized_loss
+
+
+async def test_unwind_failure_halts_with_unhedged_contracts(tmp_path):
+    """When the unwind also fails, trading should halt and record the naked contracts."""
+    book = OrderBook(P, "pm-slug")
+    book.replace([(D("0.40"), D(50))], [(D("0.48"), D(50))])
+    pm = FakeVenue(P, [ack(P, "4", "0.50"), OrderRejected("no")], book=book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
+    ex = executor(kalshi, pm, tmp_path)
+    r = await ex.execute(plan())
+    assert (r.status, r.unhedged) == ("unhedged", D(4))
+    assert "unhedged" in ex.risk.halted()
+    assert (tmp_path / "HALT").exists()
+    assert (await ex.execute(plan())).status == "refused"
+
+
+async def test_unknown_kalshi_leg_is_resolved_by_client_order_id(tmp_path):
+    """A timed-out Kalshi order should be found by client order id and its fills counted."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50")])
+    kalshi = FakeVenue(K, [OrderUnknown("timeout")])
+
+    def found(_):
+        req = kalshi.sent[0]
+        kalshi.orders = [Order(K, "ko1", req.client_order_id, "KX", Side.YES, "executed",
+                               D("0.45"), D(4), D(4), D(0), D("0.07"), None)]
+        kalshi.fills = [Fill(K, "f1", "ko1", "KX", Side.YES, D(4), D("0.45"), True,
+                             D("0.07"), T0)]
+
+    kalshi.script.insert(0, lambda req: (found(req), OrderUnknown("timeout"))[1])
+    kalshi.script.pop()
+    r = await executor(kalshi, pm, tmp_path).execute(plan())
+    assert r.status == "hedged" and r.leg2.contracts == D(4)
+
+
+async def test_unresolvable_first_leg_halts(tmp_path):
+    """When a first-leg outcome cannot be found, it should halt rather than guess."""
+    pm = FakeVenue(P, [OrderUnknown("timeout")],
+                   orders=[Order(P, "x", None, "pm-slug", Side.NO, "resting", D("0.5"), D(4),
+                                 D(0), D(4), D(0), None)])
+    ex = executor(FakeVenue(K, []), pm, tmp_path)
+    r = await ex.execute(plan())
+    assert r.status == "unresolved" and "unresolved" in ex.risk.halted()
+
+
+async def test_daily_loss_cap_halts_trading(tmp_path):
+    """Once realized losses reach the daily cap, new trades should be refused."""
+    ex = executor(FakeVenue(K, []), FakeVenue(P, []), tmp_path, max_daily_loss=D(1))
+    ex.risk.record_loss(D("1.20"), T0)
+    r = await ex.execute(plan())
+    assert r.status == "refused" and "daily loss" in r.reason
+
+
+def test_halt_file_halts_until_removed_and_resumed(tmp_path):
+    """A HALT file written by hand should stop trading until it is removed and resumed."""
+    risk = RiskManager(halt_path=tmp_path / "HALT")
+    (tmp_path / "HALT").write_text("manual\n")
+    assert risk.halted() == "manual"
+    (tmp_path / "HALT").unlink()
+    assert risk.halted() is None
+    risk.halt("x")
+    (tmp_path / "HALT").unlink()
+    risk.resume()
+    assert risk.halted() is None
+
+
+def test_max_buy_price_includes_fees():
+    """The break-even price should leave room for the fee at that price."""
+    p = max_buy_price(KM, FeeModel(), D("0.5"))
+    assert p == D("0.48")
+    assert max_buy_price(KM, FeeModel(), D("0.005")) is None
+
+
+async def test_journal_records_trades_and_sums_losses(tmp_path):
+    """Each trade should be journaled, and losses summed for the daily limit."""
+    db = sqlite3.connect(":memory:")
+    journal = TradeJournal(db)
+    book = OrderBook(P, "pm-slug")
+    book.replace([(D("0.40"), D(50))], [(D("0.48"), D(50))])
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.47", "0.08")], book=book)
+    ex = executor(FakeVenue(K, [ack(K, "0", "0")] * 3), pm, tmp_path)
+    ex.journal = journal.record
+    r = await ex.execute(plan())
+    [(status, loss)] = db.execute("SELECT status, realized_loss FROM trades").fetchall()
+    assert status == "unwound" and D(str(loss)) == r.realized_loss
+    assert journal.loss_since(T0 - timedelta(hours=1)) == r.realized_loss
