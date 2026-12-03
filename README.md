@@ -236,7 +236,8 @@ pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing
    grace) so you are emailed when pings stop, whether the monitor wedged, crashed, or the mini
    lost power or network. Each ping is a `POST` carrying `data/status.txt`, which the monitor
    rewrites every 5 minutes: today's opportunity episodes and, with `AUTO_TRADING=paper`, the
-   last 24 hours of paper trades (count by status, net vs expected, second-leg completion).
+   last 24 hours of paper trades (count by status, net vs expected, second-leg completion, and
+   one line per capital class).
    Open the check on healthchecks.io and click an entry under **Events** to read it.
    **Phone updates.** Install the free [ntfy](https://ntfy.sh) app, make up a long random topic
    (e.g. from `python3 -c "import secrets; print('mm-' + secrets.token_urlsafe(18))"`), subscribe

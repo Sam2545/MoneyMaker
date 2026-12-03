@@ -429,7 +429,8 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     """Returns the short status text sent with each liveness ping.
 
     It holds today's opportunity counts and, when paper trading, the last 24 hours of paper
-    trades: count by status, net against expected, and second-leg completion.
+    trades: count by status, net against expected, second-leg completion, and one line per
+    capital class with trades, net, and what refusals were expected to make.
     """
     from moneymaker.execution.journal import summarize_trades
 
@@ -445,6 +446,9 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
         counts = ", ".join(f"{k} {v}" for k, v in sorted(p["by_status"].items())) or "none"
         lines.append(f"paper 24h: {p['trades']} trades ({counts}) · net ${p['net']:,.2f} vs "
                      f"expected ${p['expected_net']:,.2f} · completion {comp}")
+        for name, h in p["by_horizon"].items():
+            lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
+                         f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
     return lines
 
 

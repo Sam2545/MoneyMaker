@@ -449,7 +449,15 @@ def test_status_lines_include_paper_results(tmp_path):
     TradeJournal(store.db, "paper_trades")
     mon.paper_active = True
     lines = status_lines(mon, summary, T0)
-    assert lines[2].startswith("paper 24h: 0 trades")
+    assert lines[2].startswith("paper 24h: 0 trades") and len(lines) == 3
+    store.db.execute(
+        "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
+        "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, 'k', 'p', 'L', "
+        "'hedged', '', 5, 0.2, 0.15, 0, 0, ?)",
+        ((T0 - timedelta(minutes=5)).isoformat(), '{"plan": {"horizon": "15min"}, '
+         '"leg1": {"contracts": "5"}, "leg2": {"contracts": "5"}, "timings": {}}'))
+    lines = status_lines(mon, summary, T0)
+    assert lines[3] == "  15min: 1 traded, net $0.15 · 0 refused ($0.00 expected)"
     path = tmp_path / "status.txt"
     write_status(path, lines)
     assert path.read_text().splitlines() == lines
