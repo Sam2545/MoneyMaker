@@ -157,8 +157,10 @@ per episode and one trade at a time per market. Orders go to simulated venues th
 using at most half of each level, with fees from the same model as the monitor. Hand-approved
 and auto-approved pairs trade, under the pilot limits otherwise. Nothing is sent to either
 exchange. Trades go to the `paper_trades` table, and paper halts write `data/HALT.paper`, which
-never blocks live trading. Simulated cash starts at `PAPER_CASH` ($1,000 per venue) and is not
-credited at settlement, so long runs measure profit per trade, not capital turnover.
+never blocks live trading. Simulated cash starts at `PAPER_CASH` ($1,000 per venue). When a
+market closes, its simulated position is released and its cost credited back, so cash and the
+$25-per-venue open-position limit only reflect markets still trading; profit is measured from
+the journal (locked net and unwind losses), not from simulated settlement.
 
 `trades --paper` prints trades by status, net profit (locked on hedged contracts minus unwind
 losses) against what the signals expected, second-leg completion (the go-live bar is 90%) and
@@ -223,7 +225,10 @@ pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing
    under 3 minutes old. Point it at a dead-man's-switch check (for example a free
    [healthchecks.io](https://healthchecks.io) check with a 1-minute period and a few minutes'
    grace) so you are emailed when pings stop, whether the monitor wedged, crashed, or the mini
-   lost power or network.
+   lost power or network. Each ping is a `POST` carrying `data/status.txt`, which the monitor
+   rewrites every 5 minutes: today's opportunity episodes and, with `AUTO_TRADING=paper`, the
+   last 24 hours of paper trades (count by status, net vs expected, second-leg completion).
+   Open the check on healthchecks.io and click an entry under **Events** to read it.
 9. **Check.** `scripts/install_launchd.sh status` shows each agent's state, the heartbeat age
    and the newest snapshots. Logs go to `data/logs/monitor-YYYY-MM-DD.log` and
    `data/logs/launchd-<job>.log`, daily summaries to

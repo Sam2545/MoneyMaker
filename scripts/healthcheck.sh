@@ -1,10 +1,12 @@
 #!/bin/bash
-# Checks the monitor's heartbeat and pings MONITOR_PING_URL only while it is fresh.
+# Checks the monitor's heartbeat and pings MONITOR_PING_URL only while it is fresh, sending
+# data/status.txt (opportunity and paper-trade summary) as the ping body when it exists.
 # Exits non-zero when the heartbeat is missing or stale, leaving the ping unsent.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HEARTBEAT="${MONEYMAKER_HEARTBEAT:-$REPO/data/monitor.heartbeat}"
+STATUS="${MONEYMAKER_STATUS:-$REPO/data/status.txt}"
 ENV_FILE="${MONEYMAKER_ENV:-$REPO/.env}"
 STALE_AFTER="${MONEYMAKER_STALE_AFTER:-180}"
 SERVICE="moneymaker-monitor"
@@ -56,5 +58,10 @@ if [ -z "$url" ]; then
     say "no MONITOR_PING_URL set; not pinging"
     exit 0
 fi
-curl -fsS -m 10 --retry 2 -o /dev/null -- "$url" || unhealthy "ping to MONITOR_PING_URL failed"
+if [ -s "$STATUS" ]; then
+    curl -fsS -m 10 --retry 2 -o /dev/null --data-binary "@$STATUS" -- "$url" \
+        || unhealthy "ping to MONITOR_PING_URL failed"
+else
+    curl -fsS -m 10 --retry 2 -o /dev/null -- "$url" || unhealthy "ping to MONITOR_PING_URL failed"
+fi
 say "pinged MONITOR_PING_URL"

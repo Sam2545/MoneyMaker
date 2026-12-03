@@ -431,4 +431,26 @@ async def test_lag_probe_catches_a_short_stall():
     await asyncio.sleep(0.05)
     task.cancel()
     assert probe.max_ms > 100
-    assert probe.p99() <= probe.max_ms
+    assert probe.p99() <= round(probe.max_ms, 1)
+
+
+def test_status_lines_include_paper_results(tmp_path):
+    """The ping status should hold today's episodes and, when paper trading, paper results."""
+    import sqlite3
+
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.monitor import status_lines, write_status
+
+    mon, _, store = setup()
+    summary = {"episodes": 12, "filtered_episodes": 3, "min_seconds": 2.0,
+               "filtered_total_net": 4.5}
+    lines = status_lines(mon, summary, T0)
+    assert len(lines) == 2 and "12 episodes" in lines[1]
+    TradeJournal(store.db, "paper_trades")
+    mon.paper_active = True
+    lines = status_lines(mon, summary, T0)
+    assert lines[2].startswith("paper 24h: 0 trades")
+    path = tmp_path / "status.txt"
+    write_status(path, lines)
+    assert path.read_text().splitlines() == lines
+    assert isinstance(store.db, sqlite3.Connection)

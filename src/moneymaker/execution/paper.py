@@ -60,6 +60,7 @@ class SimulatedVenue:
     positions: dict[tuple[str, Side], Decimal] = field(default_factory=dict)
     costs: dict[tuple[str, Side], Decimal] = field(default_factory=dict)
     fills: list[Fill] = field(default_factory=list)
+    closes: dict[str, datetime | None] = field(default_factory=dict)
     seq: int = 0
 
     async def place_order(self, req: OrderRequest) -> OrderAck:
@@ -90,6 +91,7 @@ class SimulatedVenue:
             pieces, filled = [], ZERO
         self.seq += 1
         order_id = f"sim-{self.venue.value}-{self.seq}"
+        self.closes.setdefault(req.market_id, market.close_time)
         fee = self.fees().order_fee(market, pieces) if pieces else ZERO
         notional = sum((p * c for p, c in pieces), ZERO)
         self._book_fill(req, filled, notional, fee, order_id)
@@ -146,6 +148,22 @@ class SimulatedVenue:
 
     async def cancel_order(self, order_id: str, market_id: str) -> None:
         """Does nothing; simulated orders never rest."""
+
+    def release_closed(self, now: datetime) -> Decimal:
+        """Releases positions in markets closed by now, crediting their cost back to cash.
+
+        Returns the cash released. Profit is measured from the trade journal, so simulated
+        settlement only needs to free the capital and the open-position limit.
+        """
+        released = ZERO
+        for key, n in list(self.positions.items()):
+            close = self.closes.get(key[0])
+            if n > 0 and close is not None and close <= now:
+                released += self.costs.get(key, ZERO)
+                self.positions[key] = ZERO
+                self.costs[key] = ZERO
+        self.cash += released
+        return released
 
     def exposure(self) -> Decimal:
         """Returns the cost of open simulated positions."""
@@ -212,6 +230,7 @@ class AutoTrader:
     def refresh_treasury(self, now: datetime) -> None:
         """Loads the simulated balances into the treasury, which clears its reservations."""
         for venue, s in self.sim.items():
+            s.release_closed(now)
             self.executor.treasury.snapshot(venue, spendable=s.cash,
                                             positions_value=s.exposure(),
                                             exposure=s.exposure(), started_at=now)
