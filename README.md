@@ -107,6 +107,21 @@ any order whose outcome cannot be confirmed writes `data/HALT`, which blocks new
 you check `moneymaker portfolio` on both venues and run `resume`. Cancels work even with
 `LIVE_TRADING` off, so `halt` always works.
 
+## Kalshi shards
+
+Kalshi splits markets across exchange shards with separate cash; crypto trades on shard 2.
+`uv run moneymaker portfolio kalshi` shows cash per shard.
+
+```bash
+uv run moneymaker kalshi-transfer 9.93                 # shard 0 -> shard 2 (crypto)
+uv run moneymaker kalshi-transfer 5 --from 2 --to 0    # and back
+```
+
+It moves cash only between shards of your own Kalshi account, refuses more than the source
+shard holds, asks you to type the amount, and waits for the transfer to complete. The trading
+bot cannot call it. It needs a Kalshi key with transfer permission; a key restricted to
+`read` + `write::trade` will be refused, so keep using the website if you switch to one.
+
 ## Running on a Mac mini
 
 The Mac mini is the main host. It runs three LaunchAgents, started at login:

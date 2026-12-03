@@ -491,7 +491,12 @@ batch at once. The bot never moves money between venues; it sizes against both b
 steers toward the venue with more cash, and alerts when a manual transfer is due.
 
 **No withdrawals or transfers, ever.** The bot trades only with the cash already in each
-account and never moves money out of an account or between accounts. This is enforced three
+account and never moves money out of an account or between accounts. One owner-run exception:
+`moneymaker kalshi-transfer` moves cash between shards of the owner's own Kalshi event-contract
+account (§7.3 shards), through `venues/kalshi/transfer.py`, which accepts only that endpoint and
+its status read. Only `cli.py` imports it, enforced by a test, and the trading allowlists still
+refuse it; it needs a key with transfer scope, which a trading key restricted to
+`read` + `write::trade` will not have. This is enforced three
 ways:
 
 1. **Keys.** The Kalshi trading key is created with `read` + `write::trade` only. The PM US key
@@ -519,7 +524,7 @@ ways:
 ("exchange indexes"): 0 is the catch-all, 1 combos, 2 crypto and commodities, 3 some sports.
 An order can only use cash on its market's shard, and Kalshi does not move cash for API orders.
 Its automatic rebalancing only moves $100 or more. The bot never transfers between shards: the
-owner keeps trading cash on shard 2 via kalshi.com/account/exchange-indexes. Markets carry
+owner keeps trading cash on shard 2, with `moneymaker kalshi-transfer` or the website. Markets carry
 `exchange_index`, sizing reads that shard's balance (`GET /portfolio/balance?exchange_index=`),
 and cancels always send `market_ticker` so they reach the right shard.
 
