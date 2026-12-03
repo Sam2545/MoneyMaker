@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     paper_latency_ms: float = 300.0
     paper_cash: Decimal = Decimal(1000)
     paper_min_signal_age_s: float = 2.0
+    ntfy_topic: SecretStr | None = None
+    ntfy_server: str = "https://ntfy.sh"
+    notify_every_hours: float = 2.0
     pm_fee_theta: Decimal | None = None
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0
