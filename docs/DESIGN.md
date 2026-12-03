@@ -515,6 +515,14 @@ ways:
 | Key permissions | Scoped at creation: trading key gets `read` + `write::trade` only, never `write::transfer` or `write` | No scoping documented for developer-portal keys |
 | Withdrawal APIs | Only `POST /margin/settlement_balance_withdrawal` on the separate Klear clearing API, with an admin bearer token and an MFA code; trade-API keys cannot call it | Only the partner `CashMovementService/CreateCashMovement`, firm-scoped and needing `write:cash-movements`; retail withdrawals go to the original payment method |
 
+**Kalshi exchange shards (docs, 2026-12-02).** Kalshi runs separate matching engines
+("exchange indexes"): 0 is the catch-all, 1 combos, 2 crypto and commodities, 3 some sports.
+An order can only use cash on its market's shard, and Kalshi does not move cash for API orders.
+Its automatic rebalancing only moves $100 or more. The bot never transfers between shards: the
+owner keeps trading cash on shard 2 via kalshi.com/account/exchange-indexes. Markets carry
+`exchange_index`, sizing reads that shard's balance (`GET /portfolio/balance?exchange_index=`),
+and cancels always send `market_ticker` so they reach the right shard.
+
 **Sizing (`treasury.py`).** For each venue, `free = spendable − reserved − buffer`, where
 `reserved` is the cost plus fees of this process's orders sent since the last balance read and
 `buffer` is 10% of the venue's equity, kept for hedge-loop retries and unwinds. Equity is

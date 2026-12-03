@@ -87,6 +87,14 @@ async def cmd_portfolio(venue: Venue, days: float) -> None:
     value = "-" if bal.portfolio_value is None else f"${bal.portfolio_value:,.2f}"
     print(f"{venue.value}: spendable ${bal.spendable:,.2f} · portfolio value {value} · "
           f"resting orders hold ${reserved:,.2f}")
+    if venue is Venue.KALSHI:
+        from moneymaker.venues.kalshi.client import shard_balances
+
+        shards = shard_balances(bal.raw)
+        if shards:
+            print("  by exchange shard: " + " · ".join(
+                f"{i}: ${v:,.2f}" for i, v in sorted(shards.items()))
+                  + "  (crypto trades on shard 2; orders use only their market's shard)")
     print(f"\npositions ({len(positions)})")
     for x in positions:
         side = x.side.value if x.side else "-"
@@ -127,6 +135,22 @@ def fmt_ack(ack) -> str:
             f"remaining {ack.remaining}")
 
 
+async def require_kalshi_shard_cash(client, ticker: str, cost) -> None:
+    """Exits before ordering when the market's Kalshi shard holds less than cost."""
+    from moneymaker.venue_checks import settle
+
+    market = await client.get_market(ticker)
+    if market is None or market.exchange_index is None:
+        raise SystemExit(f"cannot find {ticker} or its exchange shard on Kalshi")
+    await settle(1.2)
+    cash = (await client.get_balance(exchange_index=market.exchange_index)).spendable
+    if cash < cost:
+        raise SystemExit(
+            f"Kalshi shard {market.exchange_index} (where {ticker} trades) holds ${cash:.2f}, "
+            f"less than ${cost:.2f}. Move cash to it at kalshi.com/account/exchange-indexes; "
+            f"no order was sent.")
+
+
 async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, mode: str,
                          wait_s: float, repeat: int, assume_yes: bool) -> None:
     """Places 1-contract buys to check a venue and times every request.
@@ -159,6 +183,8 @@ async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, m
         samples += [cold, warm]
         book = await client.get_orderbook(market_id)
         limit = Decimal(price)
+        if venue is Venue.KALSHI:
+            await require_kalshi_shard_cash(client, market_id, limit)
         if mode == "rest" and is_marketable(book, side, limit):
             raise SystemExit(f"{side.value} at {limit} would trade now; pick a lower price")
         tif = TimeInForce.GTC if mode == "rest" else TimeInForce.IOC
