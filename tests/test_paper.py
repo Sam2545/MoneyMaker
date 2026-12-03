@@ -184,3 +184,20 @@ async def test_trades_summary_reports_net_and_completion(tmp_path):
     assert s["trades"] == 1 and s["by_status"] == {"hedged": 1}
     assert s["completion"] == 1.0 and s["net"] > 0
     assert "leg1_ack" in s["median_ack_ms"]
+
+
+async def test_closed_markets_release_simulated_capital():
+    """Once a market closes, its position should stop counting and its cost return to cash."""
+    closing = market(K, "KX").model_copy(update={"close_time": T0})
+    books = {"KX": book(K, "KX", "0.39", "0.40")}
+
+    async def no_sleep(_):
+        return None
+
+    v = SimulatedVenue(K, lambda vv, m: books.get(m), lambda vv, m: closing, lambda: FeeModel(),
+                       sleep=no_sleep)
+    await v.place_order(buy(K, "KX", Side.YES, 4, "0.40"))
+    assert v.exposure() > 0 and v.cash < D(1000)
+    assert v.release_closed(T0 - timedelta(seconds=1)) == 0
+    assert v.release_closed(T0) > 0
+    assert v.exposure() == 0 and v.cash == D(1000)

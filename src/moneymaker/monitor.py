@@ -45,6 +45,7 @@ MONITORED = ("approved_equivalent", "auto_approved", "approved_implication")
 HEARTBEAT_S = 60.0
 TICK_S = 1.0
 HEARTBEAT_PATH = Path("data/monitor.heartbeat")
+STATUS_PATH = Path("data/status.txt")
 
 
 def touch_heartbeat(path: Path, when: datetime) -> None:
@@ -139,6 +140,8 @@ class Monitor:
         self.on_edge: Callable[[MonitoredPair, Edge, datetime, datetime], None] | None = None
         self.book_s = 0.0
         self.book_max_s = 0.0
+        self.status_path = STATUS_PATH
+        self.paper_active = False
 
     def _store_episode(self, episode: Episode) -> None:
         """Writes a closed episode to the opportunities table and logs it."""
@@ -244,11 +247,14 @@ class Monitor:
         return sum(b.synced for b in self.books.values())
 
     def write_summary(self, at: datetime) -> tuple[Path, Path]:
-        """Writes the daily JSON and Markdown summary for at's local date."""
+        """Writes the daily JSON and Markdown summary for at's local date and the status file."""
         start, end = local_day_bounds(at)
         rows = self.store.opportunities_between(iso(start), iso(end))
         summary = summarize(rows, start=iso(start), end=iso(end))
-        return write_daily(summary, self.log_dir, start.astimezone().date().isoformat())
+        paths = write_daily(summary, self.log_dir, start.astimezone().date().isoformat())
+        with contextlib.suppress(OSError):
+            write_status(self.status_path, status_lines(self, summary, at))
+        return paths
 
 
 BookCallback = Callable[[str, OrderBook], None]
@@ -347,6 +353,37 @@ class LagProbe:
             self.record(max(0.0, (loop.time() - due) * 1000))
 
 
+def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
+    """Returns the short status text sent with each liveness ping.
+
+    It holds today's opportunity counts and, when paper trading, the last 24 hours of paper
+    trades: count by status, net against expected, and second-leg completion.
+    """
+    from moneymaker.execution.journal import summarize_trades
+
+    lines = [
+        f"{iso(at)} pairs {len(monitor.pairs)} · books {monitor.synced_books()}/"
+        f"{len(monitor.books)} synced",
+        f"today: {summary['episodes']} episodes, {summary['filtered_episodes']} lasting "
+        f">= {summary['min_seconds']:g} s, ${summary['filtered_total_net']:,.2f} max $",
+    ]
+    if monitor.paper_active:
+        p = summarize_trades(monitor.store.db, "paper_trades", at - timedelta(hours=24))
+        comp = "-" if p["completion"] is None else f"{p['completion'] * 100:.0f}%"
+        counts = ", ".join(f"{k} {v}" for k, v in sorted(p["by_status"].items())) or "none"
+        lines.append(f"paper 24h: {p['trades']} trades ({counts}) · net ${p['net']:,.2f} vs "
+                     f"expected ${p['expected_net']:,.2f} · completion {comp}")
+    return lines
+
+
+def write_status(path: Path, lines: list[str]) -> None:
+    """Writes the status text atomically so a ping never reads half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(path)
+
+
 def cost_fields(monitor: Monitor, updates: int, cpu_s: float) -> dict[str, float]:
     """Returns the heartbeat's processing cost fields for the last interval.
 
@@ -387,6 +424,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim)
     monitor.on_edge = trader.on_edge
+    monitor.paper_active = True
     log.info("monitor.paper_trading", latency_ms=settings.paper_latency_ms,
              cash=str(settings.paper_cash))
     return trader
