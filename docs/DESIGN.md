@@ -387,6 +387,21 @@ whose close times have not passed. Implications are priced only in their safe di
   slippage, capital-days used, and annualized return. **Exit criterion:** ≥ 2 weeks with positive
   net P&L after fees and ≥ 90% second-leg completion before any live trading.
 
+**Implemented (`execution/paper.py`, 2026-12-02).** `SimulatedVenue` sleeps `PAPER_LATENCY_MS`
+and fills IOCs against the live book at that moment, half of each visible level, so the same
+executor code runs paper and live. `AutoTrader` trades each opportunity episode at most once,
+after `PAPER_MIN_SIGNAL_AGE_S`, one trade at a time per market, because simulated fills do not
+consume real liquidity. A first 2-minute run with no minimum age on 830 crypto pairs: 32
+decisions, 25 refused for edges under 1¢, and of the 7 tradeable crosses 6 had vanished
+300 ms later and the seventh hedged at a 3¢/contract loss. The run also showed the event loop
+adding ~200 ms to orders while pricing ~2,700 book updates/s, and stalling 1.3 s while loading
+books, now reported as `loop_lag_ms_max` / `loop_lag_ms_p99` from a 10 ms probe. A
+laptop run (2026-12-02): ~5,000 book updates/s at ~50 µs each, the loop busy ~40% of the time,
+p99 delay ~10 ms and worst ~0.1 s in steady minutes; each 5-minute refresh blocks the loop
+1.1-1.5 s, mostly rule matching (0.8-1.1 s in one piece) and approvals (~0.27 s). Open: moving pricing or the 5-minute refresh off the
+event loop, simple sequential-vs-simultaneous leg comparison (§7.1a), and settlement credits for
+simulated cash.
+
 ## 7. Phase 5 — live execution and risk
 
 ### 7.1 Leg sequencing

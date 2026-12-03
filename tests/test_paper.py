@@ -1,0 +1,186 @@
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+
+import pytest
+
+from moneymaker.edge import Leg, price_pair
+from moneymaker.execution.executor import Executor
+from moneymaker.execution.journal import TradeJournal
+from moneymaker.execution.paper import AutoTrader, SimulatedVenue
+from moneymaker.execution.risk import RiskLimits, RiskManager
+from moneymaker.fees import FeeModel
+from moneymaker.matching.store import Routed
+from moneymaker.models import Market, MarketStatus, Side, Venue
+from moneymaker.monitor import MonitoredPair
+from moneymaker.orderbook import OrderBook
+from moneymaker.orders import Action, OrderRejected, OrderRequest, TimeInForce
+from moneymaker.treasury import Treasury
+
+K, P = Venue.KALSHI, Venue.POLYMARKET_US
+T0 = datetime(2026, 12, 2, 12, tzinfo=UTC)
+
+
+def market(venue, mid, theta=None):
+    """Returns an open market snapshot with a cent tick."""
+    return Market(venue=venue, venue_market_id=mid, event_id=None, title="t", yes_label=None,
+                  rules="", close_time=None, expiration_time=None, status=MarketStatus.OPEN,
+                  tick_size=D("0.01"), fee_coefficient=theta, url="")
+
+
+KM, PM = market(K, "KX"), market(P, "pm", D("0.0695"))
+
+
+def book(venue, mid, bid, ask, size=100):
+    """Returns a one-level synced YES book."""
+    b = OrderBook(venue, mid)
+    b.replace([(D(bid), D(size))], [(D(ask), D(size))])
+    return b
+
+
+def sim(venue, books, sleep=None, **kw):
+    """Returns a simulated venue over a dict of books keyed by market id."""
+    async def no_sleep(_):
+        return None
+    mk = {"KX": KM, "pm": PM}
+    return SimulatedVenue(venue, lambda v, m: books.get(m), lambda v, m: mk.get(m),
+                          lambda: FeeModel(), sleep=sleep or no_sleep, **kw)
+
+
+def buy(venue, mid, side, n, price):
+    """Returns an IOC buy request."""
+    return OrderRequest(venue, mid, side, Action.BUY, D(n), D(price), TimeInForce.IOC)
+
+
+async def test_fills_use_the_book_as_it_is_after_the_delay():
+    """A cross that disappears during the latency window should not fill."""
+    books = {"KX": book(K, "KX", "0.39", "0.40")}
+
+    async def book_moves(_):
+        books["KX"].replace([(D("0.44"), D(100))], [(D("0.45"), D(100))])
+
+    v = sim(K, books, sleep=book_moves)
+    ack = await v.place_order(buy(K, "KX", Side.YES, 5, "0.41"))
+    assert (ack.filled, ack.status) == (D(0), "canceled")
+
+
+async def test_fills_take_half_of_each_level_within_the_limit_and_charge_fees():
+    """Each level should fill at most half its size, never past the limit price."""
+    b = OrderBook(K, "KX")
+    b.replace([(D("0.30"), D(10))], [(D("0.40"), D(4)), (D("0.41"), D(4)), (D("0.43"), D(50))])
+    v = sim(K, {"KX": b})
+    ack = await v.place_order(buy(K, "KX", Side.YES, 10, "0.41"))
+    assert ack.filled == D(4) and ack.status == "partial"
+    assert ack.avg_price == (D("0.40") * 2 + D("0.41") * 2) / 4
+    assert ack.fee == FeeModel().order_fee(KM, [(D("0.40"), D(2)), (D("0.41"), D(2))])
+    assert v.cash == D(1000) - (D("0.80") + D("0.82") + ack.fee)
+
+
+async def test_sells_hit_bids_and_reduce_the_position():
+    """Selling a held NO should hit the YES asks as NO bids and reduce the position."""
+    v = sim(P, {"pm": book(P, "pm", "0.48", "0.50")})
+    await v.place_order(buy(P, "pm", Side.NO, 4, "0.53"))
+    assert v.positions[("pm", Side.NO)] == D(4)
+    sell = OrderRequest(P, "pm", Side.NO, Action.SELL, D(10), D("0.45"), TimeInForce.IOC)
+    ack = await v.place_order(sell)
+    assert ack.filled == D(4) and ack.avg_price == D("0.50")
+    assert v.positions[("pm", Side.NO)] == D(0)
+
+
+async def test_unsynced_book_and_resting_orders_are_rejected():
+    """Orders on an unsynced book, or resting orders, should be rejected."""
+    b = book(K, "KX", "0.39", "0.40")
+    b.invalidate()
+    with pytest.raises(OrderRejected):
+        await sim(K, {"KX": b}).place_order(buy(K, "KX", Side.YES, 1, "0.40"))
+    rest = OrderRequest(K, "KX", Side.YES, Action.BUY, D(1), D("0.40"), TimeInForce.GTC)
+    with pytest.raises(OrderRejected):
+        await sim(K, {"KX": book(K, "KX", "0.39", "0.40")}).place_order(rest)
+
+
+def pair(status="auto_approved"):
+    """Returns a monitored pair over KM and PM."""
+    return MonitoredPair(KM, PM, status, Routed(status, "equivalent", "same"), "btc", "t")
+
+
+def trader(books, tmp_path, **limits):
+    """Returns an AutoTrader over simulated venues sharing books, journaling to memory."""
+    venues = {K: sim(K, books), P: sim(P, books)}
+    lim = RiskLimits(allowed_statuses=frozenset({"auto_approved", "approved_equivalent"}),
+                     **limits)
+    db = sqlite3.connect(":memory:")
+    journal = TradeJournal(db, "paper_trades")
+    ex = Executor(dict(venues), FeeModel(), Treasury(), RiskManager(lim, tmp_path / "H"),
+                  journal=journal.record)
+    return AutoTrader(ex, lim, lambda: FeeModel(), venues), db
+
+
+def live_edge(books):
+    """Returns the edge buying Kalshi YES and PM NO on the given books."""
+    return price_pair(Leg(KM, books["KX"], Side.YES), Leg(PM, books["pm"], Side.NO),
+                      FeeModel(), label="K-YES + PM-NO")
+
+
+async def test_episode_trades_once_after_min_age_and_is_journaled(tmp_path):
+    """An episode should trade once after 2 s, hedge both legs, and land in paper_trades."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db = trader(books, tmp_path)
+    e = live_edge(books)
+    t.on_edge(pair(), e, T0, T0 + timedelta(seconds=1))
+    assert not t.tasks
+    t.on_edge(pair(), e, T0, T0 + timedelta(seconds=3))
+    t.on_edge(pair(), e, T0, T0 + timedelta(seconds=4))
+    await t.drain()
+    assert [r.status for r in t.results] == ["hedged"]
+    assert t.results[0].locked_net > 0
+    [(status, n)] = db.execute("SELECT status, planned FROM paper_trades").fetchall()
+    assert status == "hedged" and n == 5.0
+
+
+async def test_new_episode_trades_again_but_busy_markets_and_bad_status_do_not(tmp_path):
+    """A later episode may trade; a busy market or a disallowed status should not."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _ = trader(books, tmp_path)
+    e = live_edge(books)
+    t.busy.add((P, "pm"))
+    t.on_edge(pair(), e, T0, T0 + timedelta(seconds=3))
+    assert not t.tasks
+    t.busy.clear()
+    t.on_edge(pair("rejected"), e, T0, T0 + timedelta(seconds=3))
+    assert not t.tasks
+    t.on_edge(pair(), e, T0, T0 + timedelta(seconds=3))
+    later = T0 + timedelta(minutes=1)
+    await t.drain()
+    t.on_edge(pair(), e, later, later + timedelta(seconds=3))
+    await t.drain()
+    assert len(t.results) == 2
+
+
+async def test_vanishing_second_leg_is_unwound_in_paper(tmp_path):
+    """When the Kalshi cross is gone by the second leg, the PM leg should be sold back."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _ = trader(books, tmp_path)
+    e = live_edge(books)
+
+    async def kalshi_moves(_):
+        books["KX"].replace([(D("0.55"), D(100))], [(D("0.60"), D(100))])
+
+    t.sim[K].sleep = kalshi_moves
+    t.on_edge(pair(), e, T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    [r] = t.results
+    assert r.status == "unwound" and r.realized_loss > 0 and r.unhedged == 0
+
+
+async def test_trades_summary_reports_net_and_completion(tmp_path):
+    """The summary should count statuses and compute net and second-leg completion."""
+    from moneymaker.execution.journal import summarize_trades
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db = trader(books, tmp_path)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    s = summarize_trades(db, "paper_trades", T0 - timedelta(hours=1))
+    assert s["trades"] == 1 and s["by_status"] == {"hedged": 1}
+    assert s["completion"] == 1.0 and s["net"] > 0
+    assert "leg1_ack" in s["median_ack_ms"]

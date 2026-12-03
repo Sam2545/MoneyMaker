@@ -456,6 +456,26 @@ def shard_balances_of(balance):
     return shard_balances(balance.raw)
 
 
+def cmd_trades(paper: bool, hours: float) -> None:
+    """Prints trade counts, money and fill quality from the live or paper journal."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+    from moneymaker.execution.journal import summarize_trades
+    from moneymaker.matching.store import MatchStore
+
+    table = "paper_trades" if paper else "trades"
+    store = MatchStore(get_settings().match_db_path)
+    s = summarize_trades(store.db, table, datetime.now(UTC) - timedelta(hours=hours))
+    print(f"{table}, last {hours:g} h: {s['trades']} trades · "
+          + " · ".join(f"{k} {v}" for k, v in sorted(s["by_status"].items())))
+    print(f"  net ${s['net']:,.4f} = locked ${s['locked_net']:,.4f} - unwind losses "
+          f"${s['realized_loss']:,.4f}   (expected at signal ${s['expected_net']:,.4f})")
+    comp = "-" if s["completion"] is None else f"{s['completion'] * 100:.1f}%"
+    print(f"  second-leg completion {comp} (go-live bar: 90%) · median ack ms "
+          f"{s['median_ack_ms']}")
+
+
 async def cmd_halt(reason: str) -> None:
     """Writes the HALT file and cancels every resting order on both venues."""
     from moneymaker.execution.manual import halt_all
@@ -568,6 +588,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sub.add_parser("resume", help="remove the HALT file so trading can start again")
 
+    p = sub.add_parser("trades", help="summarize live or paper trades")
+    p.add_argument("--paper", action="store_true", help="read the paper_trades table")
+    p.add_argument("--hours", type=float, default=24)
+
     p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
     p.add_argument("venue", type=Venue)
     p.add_argument("--days", type=float, default=7, help="fill and settlement lookback")
@@ -642,6 +666,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "kalshi-transfer":
             asyncio.run(cmd_kalshi_transfer(args.amount, args.source, args.destination,
                                             args.yes))
+        elif args.cmd == "trades":
+            cmd_trades(args.paper, args.hours)
         elif args.cmd == "halt":
             asyncio.run(cmd_halt(args.reason))
         elif args.cmd == "resume":

@@ -415,3 +415,20 @@ def test_report_shows_timing_only_when_episodes_are_timed():
     assert "never live on both at once" in render_text(timed)
     untimed = summarize([], start=T0.isoformat(), end=(T0 + timedelta(days=1)).isoformat())
     assert "Timing" not in render_text(untimed)
+
+
+async def test_lag_probe_catches_a_short_stall():
+    """A 150 ms block on the event loop should show up in the probe's maximum."""
+    import asyncio
+    import time
+
+    from moneymaker.monitor import LagProbe
+
+    probe = LagProbe()
+    task = asyncio.create_task(probe.run())
+    await asyncio.sleep(0.05)
+    time.sleep(0.15)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    assert probe.max_ms > 100
+    assert probe.p99() <= probe.max_ms

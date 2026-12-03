@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import signal
+import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from moneymaker.matching.autoapprove import rules_assets
 from moneymaker.matching.review import template as series_template
 from moneymaker.matching.store import MatchStore, Routed
 from moneymaker.matching.templates import TemplateMatcher, TemplateRun, price_edge
-from moneymaker.models import Market
+from moneymaker.models import Market, Venue
 from moneymaker.opportunities import (
     MERGE_GAP_S,
     MIN_SECONDS,
@@ -34,6 +35,7 @@ from moneymaker.opportunities import (
     write_daily,
 )
 from moneymaker.orderbook import OrderBook
+from moneymaker.timing import Stopwatch
 from moneymaker.venues.kalshi.client import KalshiClient
 from moneymaker.venues.polymarket_us.client import PolymarketUSClient
 
@@ -134,6 +136,9 @@ class Monitor:
         self.updates = 0
         self.evaluations = 0
         self.errors = 0
+        self.on_edge: Callable[[MonitoredPair, Edge, datetime, datetime], None] | None = None
+        self.book_s = 0.0
+        self.book_max_s = 0.0
 
     def _store_episode(self, episode: Episode) -> None:
         """Writes a closed episode to the opportunities table and logs it."""
@@ -163,12 +168,19 @@ class Monitor:
         return ({p.kalshi.venue_market_id for p in pairs}, {p.pm.venue_market_id for p in pairs})
 
     def on_book(self, venue: str, book: OrderBook) -> None:
-        """Records a book update and re-evaluates every pair that uses the book."""
+        """Records a book update and re-evaluates every pair that uses the book.
+
+        Adds the time spent to book_s and keeps the slowest single update in book_max_s.
+        """
+        t0 = time.perf_counter()
         key = (venue, book.venue_market_id)
         self.updates += 1
         self.books[key] = book
         for pair in self.by_book.get(key, ()):
             self.evaluate(pair, trigger=venue)
+        spent = time.perf_counter() - t0
+        self.book_s += spent
+        self.book_max_s = max(self.book_max_s, spent)
 
     def evaluate(self, pair: MonitoredPair, trigger: str | None = None) -> Edge | None:
         """Recomputes a pair's edge from its synced books and feeds it to the episode tracker.
@@ -195,7 +207,24 @@ class Monitor:
             pair.key, edge, now, asset=pair.asset, template=pair.template,
             trigger=legs.get(trigger or ""), other=legs.get(other or ""),
         )
+        episode = self.tracker.open.get(pair.key)
+        if self.on_edge is not None and episode is not None and edge is not None:
+            try:
+                self.on_edge(pair, edge, episode.started_at, now)
+            except Exception as exc:
+                log.warning("monitor.on_edge_failed", pair=pair.key, error=repr(exc)[:200])
         return edge
+
+    def book_for(self, venue: Venue, market_id: str) -> OrderBook | None:
+        """Returns the live book of a venue market."""
+        return self.books.get(("kalshi" if venue is Venue.KALSHI else "pm", market_id))
+
+    def market_for(self, venue: Venue, market_id: str) -> Market | None:
+        """Returns the market of a watched pair leg."""
+        pairs = self.by_book.get(("kalshi" if venue is Venue.KALSHI else "pm", market_id))
+        if not pairs:
+            return None
+        return pairs[0].kalshi if venue is Venue.KALSHI else pairs[0].pm
 
     def sweep(self) -> None:
         """Closes open episodes whose pair is gone, has closed, or lost a synced book."""
@@ -281,6 +310,88 @@ class Streams:
             await self.stop(venue)
 
 
+class LagProbe:
+    """Measures how late the event loop runs a task that asks to wake every interval_s.
+
+    A 10 ms interval catches any stall longer than that, which a slower tick would miss.
+    """
+
+    def __init__(self, interval_s: float = 0.01) -> None:
+        """Sets the probe interval."""
+        self.interval_s = interval_s
+        self.reset()
+
+    def reset(self) -> None:
+        """Starts a new measurement interval."""
+        self.max_ms = 0.0
+        self.samples: list[float] = []
+
+    def record(self, lag_ms: float) -> None:
+        """Adds one wake-up delay."""
+        self.max_ms = max(self.max_ms, lag_ms)
+        self.samples.append(lag_ms)
+
+    def p99(self) -> float:
+        """Returns the 99th-percentile delay in the interval."""
+        if not self.samples:
+            return 0.0
+        ordered = sorted(self.samples)
+        return round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))], 1)
+
+    async def run(self) -> None:
+        """Wakes every interval_s and records how late each wake-up was."""
+        loop = asyncio.get_running_loop()
+        while True:
+            due = loop.time() + self.interval_s
+            await asyncio.sleep(self.interval_s)
+            self.record(max(0.0, (loop.time() - due) * 1000))
+
+
+def cost_fields(monitor: Monitor, updates: int, cpu_s: float) -> dict[str, float]:
+    """Returns the heartbeat's processing cost fields for the last interval.
+
+    cpu_ms is all CPU the process used; book_ms is the part spent handling book updates
+    (pricing and episode tracking), so cpu_ms minus book_ms is mostly stream decoding.
+    """
+    return {
+        "cpu_ms": round(cpu_s * 1000, 1),
+        "book_ms": round(monitor.book_s * 1000, 1),
+        "book_us_avg": round(monitor.book_s / updates * 1e6, 1) if updates else 0.0,
+        "book_ms_max": round(monitor.book_max_s * 1000, 2),
+    }
+
+
+def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings):
+    """Connects a paper AutoTrader to the monitor's live edges and books.
+
+    Simulated fills use the monitor's books after paper_latency_ms, trades go to the
+    paper_trades table, and paper halts use data/HALT.paper so they never block live trading.
+    """
+    from moneymaker.execution.executor import Executor
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.execution.paper import AutoTrader, SimulatedVenue
+    from moneymaker.execution.risk import RiskLimits, RiskManager
+    from moneymaker.treasury import Treasury, TreasuryConfig
+
+    limits = RiskLimits(allowed_statuses=frozenset({"approved_equivalent", "auto_approved"}),
+                        min_signal_age_s=settings.paper_min_signal_age_s)
+    sim = {
+        v: SimulatedVenue(v, monitor.book_for, monitor.market_for, lambda: monitor.fee_model,
+                          latency_s=settings.paper_latency_ms / 1000, cash=settings.paper_cash)
+        for v in (Venue.KALSHI, Venue.POLYMARKET_US)
+    }
+    treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
+                                       max_venue_notional=limits.max_venue_notional))
+    risk = RiskManager(limits, halt_path=Path("data/HALT.paper"))
+    journal = TradeJournal(store.db, "paper_trades")
+    executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record)
+    trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim)
+    monitor.on_edge = trader.on_edge
+    log.info("monitor.paper_trading", latency_ms=settings.paper_latency_ms,
+             cash=str(settings.paper_cash))
+    return trader
+
+
 async def run_monitor(
     scope: str,
     *,
@@ -303,6 +414,8 @@ async def run_monitor(
         raise RuntimeError("monitor requires Kalshi keys for the WebSocket book stream")
     matcher = TemplateMatcher(store, scope, include=include)
     monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir)
+    paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
+        else None
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
@@ -313,19 +426,29 @@ async def run_monitor(
     started = loop.time()
     next_refresh = next_beat = started
     last_updates = 0
+    probe = LagProbe()
+    probe_task = asyncio.create_task(probe.run())
+    last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
     refreshing: asyncio.Task | None = None
 
     async def refresh() -> None:
         """Runs the template matcher, resubscribes changed streams and rewrites today's summary."""
+        watch = Stopwatch()
+        timings: dict[str, float] = {}
         try:
             run = await matcher.run(kalshi, pm, price=False,
                                     min_edge_per_contract=min_edge_per_contract)
+            watch.lap("matcher_ms")
+            timings.update(run.timings)
             monitor.fee_model = run.fee_model
             pairs = load_pairs(store, run, datetime.now(UTC))
+            watch.lap("load_pairs_ms")
             k_ids, p_ids = monitor.set_pairs(pairs)
+            watch.lap("set_pairs_ms")
             restarted = [v for v, ids in (("kalshi", k_ids), ("pm", p_ids))
                          if await streams.set(v, ids)]
+            watch.lap("resubscribe_ms")
             log.info("monitor.pairs", pairs=len(pairs), kalshi=len(k_ids), pm=len(p_ids),
                      resubscribed=restarted, matcher_s=round(run.elapsed_s, 1))
         except Exception as exc:
@@ -334,6 +457,12 @@ async def run_monitor(
             monitor.write_summary(datetime.now(UTC))
         except OSError as exc:
             log.warning("monitor.summary_failed", error=repr(exc))
+        watch.lap("summary_ms")
+        timings.update(watch.laps)
+        blocking = ("store_markets_ms", "index_ms", "match_ms", "approve_ms", "load_pairs_ms",
+                    "set_pairs_ms", "summary_ms")
+        log.info("monitor.refresh_timing", **timings,
+                 blocking_ms=round(sum(timings.get(k, 0.0) for k in blocking), 1))
 
     try:
         while not stop.is_set() and (duration_s is None or loop.time() - started < duration_s):
@@ -352,7 +481,14 @@ async def run_monitor(
                          books_synced=monitor.synced_books(), books=len(monitor.books),
                          open_episodes=len(monitor.tracker.open),
                          episodes_closed=monitor.tracker.closed,
-                         updates=monitor.updates - last_updates, errors=monitor.errors)
+                         updates=monitor.updates - last_updates, errors=monitor.errors,
+                         loop_lag_ms_max=round(probe.max_ms, 1),
+                         loop_lag_ms_p99=probe.p99(), **cost_fields(
+                             monitor, monitor.updates - last_updates,
+                             time.process_time() - last_cpu))
+                probe.reset()
+                last_cpu = time.process_time()
+                monitor.book_s = monitor.book_max_s = 0.0
                 if heartbeat_path is not None:
                     touch_heartbeat(heartbeat_path, tick)
                 last_updates = monitor.updates
@@ -365,7 +501,12 @@ async def run_monitor(
             refreshing.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await refreshing
+        probe_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await probe_task
         await streams.stop_all()
+        if paper is not None:
+            await paper.drain()
         monitor.tracker.close_all(datetime.now(UTC))
         with contextlib.suppress(OSError):
             monitor.write_summary(datetime.now(UTC))

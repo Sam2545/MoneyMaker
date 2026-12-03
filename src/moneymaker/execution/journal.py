@@ -8,7 +8,7 @@ from decimal import Decimal
 from moneymaker.execution.executor import PairPlan, TradeResult
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS trades (
+CREATE TABLE IF NOT EXISTS {table} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
     kalshi_id TEXT NOT NULL,
@@ -23,17 +23,20 @@ CREATE TABLE IF NOT EXISTS trades (
     unhedged REAL NOT NULL,
     detail TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS trades_started ON trades (started_at);
+CREATE INDEX IF NOT EXISTS {table}_started ON {table} (started_at);
 """
+TABLES = ("trades", "paper_trades")
 
 
 class TradeJournal:
-    """Stores every pair trade in the trades table of the match database."""
+    """Stores every pair trade in the trades (or paper_trades) table of the match database."""
 
-    def __init__(self, db: sqlite3.Connection) -> None:
-        """Creates the trades table on db if needed."""
-        self.db = db
-        self.db.executescript(SCHEMA)
+    def __init__(self, db: sqlite3.Connection, table: str = "trades") -> None:
+        """Creates table on db if needed; table is trades or paper_trades."""
+        if table not in TABLES:
+            raise ValueError(f"unknown trade table {table}")
+        self.db, self.table = db, table
+        self.db.executescript(SCHEMA.format(table=table))
 
     def record(self, plan: PairPlan, result: TradeResult) -> None:
         """Writes one trade and its result."""
@@ -43,8 +46,8 @@ class TradeJournal:
             "signal_age_s": plan.signal_age_s,
         }, **result.summary()}
         self.db.execute(
-            "INSERT INTO trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
-            "expected_net, locked_net, realized_loss, unhedged, detail) "
+            f"INSERT INTO {self.table} (started_at, kalshi_id, pm_id, label, status, reason, "
+            "planned, expected_net, locked_net, realized_loss, unhedged, detail) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (plan.detected_at.isoformat(timespec="milliseconds"),
              plan.kalshi.market.venue_market_id, plan.pm.market.venue_market_id, plan.label,
@@ -57,7 +60,45 @@ class TradeJournal:
     def loss_since(self, start: datetime) -> Decimal:
         """Returns realized losses plus negative locked nets of trades started at or after start."""
         row = self.db.execute(
-            "SELECT COALESCE(SUM(realized_loss + MAX(0, -locked_net)), 0) FROM trades "
+            "SELECT COALESCE(SUM(realized_loss + MAX(0, -locked_net)), 0) "
+            f"FROM {self.table} "
             "WHERE started_at >= ?", (start.isoformat(timespec="milliseconds"),),
         ).fetchone()
         return Decimal(str(row[0]))
+
+
+def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dict:
+    """Returns counts, money and fill-quality figures for trades started at or after start.
+
+    completion is second-leg contracts over first-leg contracts; net is locked net on hedged
+    contracts minus realized unwind losses.
+    """
+    import statistics
+
+    if table not in TABLES:
+        raise ValueError(f"unknown trade table {table}")
+    db.executescript(SCHEMA.format(table=table))
+    rows = db.execute(f"SELECT status, locked_net, realized_loss, unhedged, expected_net, "
+                      f"detail FROM {table} WHERE started_at >= ?",
+                      (start.isoformat(timespec="milliseconds"),)).fetchall()
+    by_status: dict[str, int] = {}
+    leg1 = leg2 = locked = loss = expected = 0.0
+    acks: dict[str, list[float]] = {"leg1_ack": [], "leg2_0_ack": []}
+    for status, ln, rl, _, exp, detail in rows:
+        by_status[status] = by_status.get(status, 0) + 1
+        locked, loss = locked + ln, loss + rl
+        d = json.loads(detail)
+        if status != "refused":
+            expected += exp
+        leg1 += float(d["leg1"]["contracts"])
+        leg2 += float(d["leg2"]["contracts"])
+        for k in acks:
+            if k in d.get("timings", {}):
+                acks[k].append(d["timings"][k])
+    return {
+        "trades": len(rows), "by_status": by_status,
+        "locked_net": round(locked, 4), "realized_loss": round(loss, 4),
+        "net": round(locked - loss, 4), "expected_net": round(expected, 4),
+        "completion": round(leg2 / leg1, 4) if leg1 else None,
+        "median_ack_ms": {k: round(statistics.median(v), 1) for k, v in acks.items() if v},
+    }
