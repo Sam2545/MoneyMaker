@@ -209,3 +209,25 @@ async def test_portfolio_reads_need_keys():
     with pytest.raises(RuntimeError):
         await client.get_balance()
     await client.aclose()
+
+
+def test_shard_balances_and_market_exchange_index():
+    """Balance breakdowns should map shards to dollars and markets should keep their shard."""
+    from moneymaker.venues.kalshi.client import shard_balances
+
+    raw = {"balance": 993, "balance_breakdown": [
+        {"exchange_index": 0, "balance": "9.9316"}, {"exchange_index": 2, "balance": "0.0000"}]}
+    assert shard_balances(raw) == {0: D("9.9316"), 2: D("0")}
+    assert parse_market({**MARKET, "exchange_index": 2}).exchange_index == 2
+    assert parse_market(MARKET).exchange_index is None
+
+
+@respx.mock
+async def test_balance_can_be_read_for_one_shard():
+    """Asking for one shard's balance should send exchange_index."""
+    client, base = signed_client()
+    route = respx.get(f"{base}/portfolio/balance").mock(
+        return_value=httpx.Response(200, json={"balance": 0}))
+    await client.get_balance(exchange_index=2)
+    assert route.calls[0].request.url.params["exchange_index"] == "2"
+    await client.aclose()

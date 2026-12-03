@@ -30,9 +30,11 @@ def book(venue, mid, bid, ask, size=100):
 class FakeClient:
     """A venue client returning fixed books, balances and acks."""
 
-    def __init__(self, venue, books, cash="100", acks=()):
-        """Stores the books to return in order, cash and order outcomes."""
+    def __init__(self, venue, books, cash="100", acks=(), shards=None):
+        """Stores the books to return in order, cash (per Kalshi shard when given) and acks."""
         self.venue, self.books, self.cash = venue, list(books), D(cash)
+        self.shards = {k: D(v) for k, v in (shards or {}).items()}
+        self.balance_calls: list = []
         self.acks, self.sent, self.canceled = list(acks), [], []
         self.orders: list[Order] = []
 
@@ -42,8 +44,15 @@ class FakeClient:
     async def list_series(self):
         return [{"ticker": "KX", "fee_multiplier": 1}]
 
-    async def get_balance(self):
+    async def get_balance(self, exchange_index=None):
+        self.balance_calls.append(exchange_index)
+        if exchange_index is not None and self.shards:
+            return Balance(self.venue, self.shards.get(exchange_index, D(0)), None, None)
         return Balance(self.venue, self.cash, None, None)
+
+    async def get_market(self, ticker):
+        m = market(self.venue, ticker)
+        return m.model_copy(update={"exchange_index": 2})
 
     async def list_positions(self):
         return []
@@ -159,3 +168,12 @@ async def test_halt_cancels_resting_orders_and_writes_halt(tmp_path):
     lines = await manual.halt_all(kalshi, pm, risk, "test")
     assert kalshi.canceled == ["k1"] and "canceled k1" in lines[0]
     assert (tmp_path / "H").read_text().strip() == "test"
+
+
+async def test_kalshi_cash_on_the_wrong_shard_sizes_to_zero(store, tmp_path):
+    """Kalshi cash on shard 0 should not fund a crypto market on shard 2."""
+    kb, pb = crossed()
+    kalshi = FakeClient(K, [kb], shards={0: "50", 2: "0"})
+    out = await run(kalshi, FakeClient(P, [pb]), store, tmp_path)
+    assert "cash_kalshi" in out and "shard 2" in out
+    assert kalshi.balance_calls == [2]

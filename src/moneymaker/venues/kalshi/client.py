@@ -102,6 +102,7 @@ def parse_market(m: dict[str, Any]) -> Market:
         expiration_time=_ts(m.get("latest_expiration_time") or m.get("expiration_time")),
         status=_STATUS.get(m.get("status", ""), MarketStatus.UNKNOWN),
         tick_size=min(steps) if steps else Decimal("0.01"),
+        exchange_index=m.get("exchange_index"),
         url=f"https://kalshi.com/markets/{m.get('event_ticker', m['ticker'])}",
         raw=m,
     )
@@ -157,6 +158,12 @@ def parse_balance(d: dict[str, Any]) -> Balance:
         updated_at=datetime.fromtimestamp(updated, UTC) if updated else None,
         raw=d,
     )
+
+
+def shard_balances(d: dict[str, Any]) -> dict[int, Decimal]:
+    """Returns cash per exchange shard from a /portfolio/balance balance_breakdown."""
+    return {int(b["exchange_index"]): _dec(b.get("balance"))
+            for b in d.get("balance_breakdown") or [] if b.get("exchange_index") is not None}
 
 
 def parse_position(d: dict[str, Any]) -> Position:
@@ -407,10 +414,21 @@ class KalshiClient:
                                 params={"market_ticker": ticker}, cancel=True)
         return _dec(data.get("reduced_by"))
 
-    async def get_balance(self) -> Balance:
-        """Returns the account's available cash and portfolio value."""
+    async def get_balance(self, exchange_index: int | None = None) -> Balance:
+        """Returns available cash and portfolio value, on one exchange shard when given.
+
+        Orders can only use cash on the shard where their market trades, so sizing must pass
+        the market's exchange_index. Without it the balance covers every shard.
+        """
         self._require_signer()
-        return parse_balance(await self._get("/portfolio/balance"))
+        params = {} if exchange_index is None else {"exchange_index": exchange_index}
+        return parse_balance(await self._get("/portfolio/balance", params))
+
+    async def get_market(self, ticker: str) -> Market | None:
+        """Returns one market by ticker, including its exchange shard, or None."""
+        data = await self._get("/markets", {"tickers": ticker})
+        found = [m for m in data.get("markets") or [] if m.get("ticker") == ticker]
+        return parse_market(found[0]) if found else None
 
     async def list_positions(self, *, settled: bool = False) -> list[Position]:
         """Returns market positions with non-zero contracts, unsettled unless settled is True."""

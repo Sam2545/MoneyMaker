@@ -87,6 +87,14 @@ async def cmd_portfolio(venue: Venue, days: float) -> None:
     value = "-" if bal.portfolio_value is None else f"${bal.portfolio_value:,.2f}"
     print(f"{venue.value}: spendable ${bal.spendable:,.2f} · portfolio value {value} · "
           f"resting orders hold ${reserved:,.2f}")
+    if venue is Venue.KALSHI:
+        from moneymaker.venues.kalshi.client import shard_balances
+
+        shards = shard_balances(bal.raw)
+        if shards:
+            print("  by exchange shard: " + " · ".join(
+                f"{i}: ${v:,.2f}" for i, v in sorted(shards.items()))
+                  + "  (crypto trades on shard 2; orders use only their market's shard)")
     print(f"\npositions ({len(positions)})")
     for x in positions:
         side = x.side.value if x.side else "-"
@@ -127,6 +135,22 @@ def fmt_ack(ack) -> str:
             f"remaining {ack.remaining}")
 
 
+async def require_kalshi_shard_cash(client, ticker: str, cost) -> None:
+    """Exits before ordering when the market's Kalshi shard holds less than cost."""
+    from moneymaker.venue_checks import settle
+
+    market = await client.get_market(ticker)
+    if market is None or market.exchange_index is None:
+        raise SystemExit(f"cannot find {ticker} or its exchange shard on Kalshi")
+    await settle(1.2)
+    cash = (await client.get_balance(exchange_index=market.exchange_index)).spendable
+    if cash < cost:
+        raise SystemExit(
+            f"Kalshi shard {market.exchange_index} (where {ticker} trades) holds ${cash:.2f}, "
+            f"less than ${cost:.2f}. Move cash to it at kalshi.com/account/exchange-indexes; "
+            f"no order was sent.")
+
+
 async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, mode: str,
                          wait_s: float, repeat: int, assume_yes: bool) -> None:
     """Places 1-contract buys to check a venue and times every request.
@@ -159,6 +183,8 @@ async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, m
         samples += [cold, warm]
         book = await client.get_orderbook(market_id)
         limit = Decimal(price)
+        if venue is Venue.KALSHI:
+            await require_kalshi_shard_cash(client, market_id, limit)
         if mode == "rest" and is_marketable(book, side, limit):
             raise SystemExit(f"{side.value} at {limit} would trade now; pick a lower price")
         tif = TimeInForce.GTC if mode == "rest" else TimeInForce.IOC
@@ -284,6 +310,61 @@ async def cmd_trade_pair(kalshi_id: str, pm_id: str, contracts: str, assume_yes:
           f"unhedged {out.unhedged} · timings ms {out.timings}")
 
 
+async def cmd_kalshi_transfer(amount: str, source: int, destination: int,
+                              assume_yes: bool) -> None:
+    """Moves cash between the account's own Kalshi shards and shows balances before and after."""
+    from decimal import Decimal, InvalidOperation
+
+    from moneymaker.venue_checks import settle
+    from moneymaker.venues.kalshi.transfer import ShardTransfers, TransferError, to_centicents
+
+    try:
+        dollars = Decimal(amount)
+        to_centicents(dollars)
+    except (InvalidOperation, ValueError) as exc:
+        raise SystemExit(f"invalid amount {amount!r}: {exc}") from None
+    reader = KalshiClient()
+    try:
+        before = await reader.get_balance()
+        shards = shard_balances_of(before)
+        have = shards.get(source, Decimal(0))
+        print(f"before: shard {source} ${have:,.2f} · shard {destination} "
+              f"${shards.get(destination, Decimal(0)):,.2f}")
+        if dollars > have:
+            raise SystemExit(f"shard {source} holds ${have:,.2f}, less than ${dollars:,.2f}; "
+                             "nothing was moved")
+        confirm(f"Move ${dollars:,.2f} from Kalshi shard {source} to shard {destination}, "
+                "inside your own account?", f"{dollars:.2f}", assume_yes)
+        mover = ShardTransfers()
+        try:
+            transfer_id = await mover.transfer(dollars, source, destination)
+            print(f"transfer {transfer_id} accepted")
+            state = "pending"
+            for _ in range(10):
+                state = (await mover.status(transfer_id))["status"]
+                if state != "pending":
+                    break
+                await settle(1)
+            print(f"status: {state}")
+        except TransferError as exc:
+            raise SystemExit(f"error: {exc}") from None
+        finally:
+            await mover.aclose()
+        await settle(1.2)
+        after = shard_balances_of(await reader.get_balance())
+        print(f"after:  shard {source} ${after.get(source, Decimal(0)):,.2f} · shard "
+              f"{destination} ${after.get(destination, Decimal(0)):,.2f}")
+    finally:
+        await reader.aclose()
+
+
+def shard_balances_of(balance):
+    """Returns a Kalshi balance's cash per shard."""
+    from moneymaker.venues.kalshi.client import shard_balances
+
+    return shard_balances(balance.raw)
+
+
 async def cmd_halt(reason: str) -> None:
     """Writes the HALT file and cancels every resting order on both venues."""
     from moneymaker.execution.manual import halt_all
@@ -372,6 +453,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--contracts", default="5", help="at most this many (pilot cap 5)")
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
 
+    p = sub.add_parser("kalshi-transfer",
+                       help="move cash between your own Kalshi exchange shards")
+    p.add_argument("amount", help="dollars to move, e.g. 9.93")
+    p.add_argument("--from", dest="source", type=int, default=0,
+                   help="source shard (default 0, the catch-all)")
+    p.add_argument("--to", dest="destination", type=int, default=2,
+                   help="destination shard (default 2, crypto)")
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
     p = sub.add_parser("halt", help="stop all trading and cancel resting orders")
     p.add_argument("--reason", default="manual halt")
 
@@ -445,6 +535,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             asyncio.run(cmd_probe_pm_short(args.slug, args.wait, args.yes))
         elif args.cmd == "trade-pair":
             asyncio.run(cmd_trade_pair(args.kalshi_id, args.pm_id, args.contracts, args.yes))
+        elif args.cmd == "kalshi-transfer":
+            asyncio.run(cmd_kalshi_transfer(args.amount, args.source, args.destination,
+                                            args.yes))
         elif args.cmd == "halt":
             asyncio.run(cmd_halt(args.reason))
         elif args.cmd == "resume":

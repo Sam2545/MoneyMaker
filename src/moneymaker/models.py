@@ -41,6 +41,7 @@ class Market(BaseModel):
     status: MarketStatus = MarketStatus.UNKNOWN
     tick_size: Decimal = Decimal("0.01")
     fee_coefficient: Decimal | None = None
+    exchange_index: int | None = None
     url: str | None = None
     raw: dict = Field(default_factory=dict, repr=False, exclude=True)
 

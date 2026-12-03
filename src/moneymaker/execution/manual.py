@@ -87,15 +87,29 @@ async def fee_model(kalshi) -> FeeModel:
                      for s in series if s.get("fee_multiplier") is not None})
 
 
-async def funded_treasury(kalshi, pm, limits: RiskLimits) -> Treasury:
-    """Returns a treasury loaded with both venues' current balances and positions."""
+async def kalshi_shard(kalshi, market: Market) -> int:
+    """Returns the exchange shard a Kalshi market trades on, asking Kalshi when not stored."""
+    if market.exchange_index is not None:
+        return market.exchange_index
+    live = await kalshi.get_market(market.venue_market_id)
+    if live is None or live.exchange_index is None:
+        raise ValueError(f"cannot find the exchange shard of {market.venue_market_id}")
+    return live.exchange_index
+
+
+async def funded_treasury(kalshi, pm, limits: RiskLimits, shard: int) -> Treasury:
+    """Returns a treasury loaded with both venues' current balances and positions.
+
+    The Kalshi balance is the cash on shard, the only cash an order on that shard can use.
+    """
     from moneymaker.treasury import TreasuryConfig
 
     t = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
                                 max_venue_notional=limits.max_venue_notional))
     for client in (kalshi, pm):
         started = datetime.now(UTC)
-        bal = await client.get_balance()
+        bal = (await client.get_balance(exchange_index=shard) if client is kalshi
+               else await client.get_balance())
         positions = await client.list_positions()
         exposure = sum((x.exposure for x in positions), ZERO)
         t.snapshot(client.venue, spendable=bal.spendable, positions_value=exposure,
@@ -129,11 +143,14 @@ async def trade_pair(
     edge = await price_now(kalshi, pm, ctx, fees, limits.min_edge_per_contract)
     if edge is None or edge.contracts < 1 or edge.label != first.label:
         return f"edge did not last {CONFIRM_WAIT_S:g} s"
-    treasury = await funded_treasury(kalshi, pm, limits)
+    shard = await kalshi_shard(kalshi, ctx.kalshi)
+    treasury = await funded_treasury(kalshi, pm, limits, shard)
     sizing = treasury.size(edge.contracts, leg_costs(edge, fees, ctx.kalshi, ctx.pm))
     contracts = min(sizing.contracts, max_contracts, limits.max_contracts)
     if contracts < 1:
-        return f"sized to 0 contracts (bound by {sizing.binding})"
+        hint = (f"; move cash to Kalshi shard {shard} at kalshi.com/account/exchange-indexes"
+                if sizing.binding == "cash_kalshi" else "")
+        return f"sized to 0 contracts (bound by {sizing.binding}){hint}"
     now = datetime.now(UTC)
     plan = trimmed_plan(ctx, edge, contracts, fees, CONFIRM_WAIT_S, now)
     if not confirm(
