@@ -477,6 +477,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     paper_trades table, and paper halts use data/HALT.paper so they never block live trading.
     """
     from moneymaker.execution.executor import Executor
+    from moneymaker.execution.horizons import HorizonBudgets
     from moneymaker.execution.journal import TradeJournal
     from moneymaker.execution.paper import AutoTrader, SimulatedVenue
     from moneymaker.execution.risk import RiskLimits, RiskManager
@@ -489,12 +490,13 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
                           latency_s=settings.paper_latency_ms / 1000, cash=settings.paper_cash)
         for v in (Venue.KALSHI, Venue.POLYMARKET_US)
     }
+    budgets = HorizonBudgets()
     treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
-                                       max_venue_notional=limits.max_venue_notional))
+                                       max_venue_notional=budgets.total_budget))
     risk = RiskManager(limits, halt_path=Path("data/HALT.paper"))
     journal = TradeJournal(store.db, "paper_trades")
     executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record)
-    trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim)
+    trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets)
     monitor.on_edge = trader.on_edge
     monitor.paper_active = True
     log.info("monitor.paper_trading", latency_ms=settings.paper_latency_ms,

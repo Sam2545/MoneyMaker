@@ -21,11 +21,11 @@ K, P = Venue.KALSHI, Venue.POLYMARKET_US
 T0 = datetime(2026, 12, 2, 12, tzinfo=UTC)
 
 
-def market(venue, mid, theta=None):
-    """Returns an open market snapshot with a cent tick."""
+def market(venue, mid, theta=None, close=timedelta(minutes=10)):
+    """Returns an open market snapshot with a cent tick, closing close after T0."""
     return Market(venue=venue, venue_market_id=mid, event_id=None, title="t", yes_label=None,
-                  rules="", close_time=None, expiration_time=None, status=MarketStatus.OPEN,
-                  tick_size=D("0.01"), fee_coefficient=theta, url="")
+                  rules="", close_time=T0 + close, expiration_time=None,
+                  status=MarketStatus.OPEN, tick_size=D("0.01"), fee_coefficient=theta, url="")
 
 
 KM, PM = market(K, "KX"), market(P, "pm", D("0.0695"))
@@ -201,3 +201,63 @@ async def test_closed_markets_release_simulated_capital():
     assert v.release_closed(T0 - timedelta(seconds=1)) == 0
     assert v.release_closed(T0) > 0
     assert v.exposure() == 0 and v.cash == D(1000)
+
+
+def test_classes_follow_time_left_until_the_earlier_close():
+    """Trades should be classed by time to the earlier close; unknown or far counts as long."""
+    from moneymaker.execution.horizons import classify, settles_at
+
+    assert classify(timedelta(minutes=12)).name == "15min"
+    assert classify(timedelta(minutes=90)).name == "hourly"
+    assert classify(timedelta(hours=20)).name == "daily"
+    assert classify(timedelta(days=5)).name == "weekly"
+    assert classify(timedelta(days=30)).name == "long"
+    assert classify(None).name == "long"
+    k = market(K, "KX", close=timedelta(minutes=15))
+    p = market(P, "pm", close=timedelta(minutes=45))
+    assert settles_at(k, p) == T0 + timedelta(minutes=15)
+
+
+def test_budgets_cap_each_market_and_each_class():
+    """Per-market trade count, cooldown, market notional and class budget should each bind."""
+    from moneymaker.execution.horizons import DEFAULT_HORIZONS, HorizonBudgets
+
+    fifteen = DEFAULT_HORIZONS[0]
+    b = HorizonBudgets()
+    cost = {K: D("0.47"), P: D("0.52")}
+    n, why = b.max_contracts(fifteen, ("a", "x"), cost, T0)
+    assert why is None and n == D(10)
+    b.record(fifteen, ("a", "x"), {K: D("2.35"), P: D("2.60")}, T0 + timedelta(minutes=5), T0)
+    assert "less than 60 s" in b.max_contracts(fifteen, ("a", "x"), cost,
+                                               T0 + timedelta(seconds=30))[1]
+    n, _ = b.max_contracts(fifteen, ("a", "x"), cost, T0 + timedelta(seconds=61))
+    assert n == D(5)
+    b.record(fifteen, ("a", "x"), {K: D("2.35"), P: D("2.60")}, T0 + timedelta(minutes=5), T0)
+    assert "already traded 2 times" in b.max_contracts(fifteen, ("a", "x"), cost,
+                                                       T0 + timedelta(minutes=2))[1]
+    for i in range(4):
+        b.record(fifteen, (f"m{i}", "y"), {K: D("4.70"), P: D("5.20")},
+                 T0 + timedelta(minutes=5), T0)
+    assert "budget is full" in b.max_contracts(fifteen, ("new", "z"), cost, T0)[1]
+    b.release(T0 + timedelta(minutes=6))
+    assert b.max_contracts(fifteen, ("new", "z"), cost, T0 + timedelta(minutes=6))[0] == D(10)
+    assert "not taken" in b.max_contracts(DEFAULT_HORIZONS[-1], ("l", "q"), cost, T0)[1]
+
+
+async def test_long_dated_pairs_are_journaled_as_refused_not_traded(tmp_path):
+    """A pair closing in weeks should be refused with its reason and expected profit kept."""
+    global KM, PM
+    saved = KM, PM
+    KM, PM = market(K, "KX", close=timedelta(days=30)), market(P, "pm", D("0.0695"),
+                                                               close=timedelta(days=30))
+    try:
+        books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+        t, db = trader(books, tmp_path)
+        t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+        await t.drain()
+        [(status, reason, exp)] = db.execute(
+            "SELECT status, reason, expected_net FROM paper_trades").fetchall()
+        assert status == "refused" and "long" in reason and exp > 0
+        assert t.sim[P].positions == {}
+    finally:
+        KM, PM = saved

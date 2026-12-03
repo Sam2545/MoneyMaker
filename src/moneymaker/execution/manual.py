@@ -53,7 +53,7 @@ def take(fills: tuple[tuple[Decimal, Decimal], ...], n: Decimal) -> list[tuple[D
 
 def trimmed_plan(
     ctx: PairContext, edge: Edge, contracts: Decimal, fees: FeeModel, age_s: float,
-    now: datetime,
+    now: datetime, horizon: str = "",
 ) -> PairPlan:
     """Returns a plan for the first contracts of edge, priced at each leg's worst level."""
     k_side, p_side = sides_from_label(edge.label)
@@ -63,7 +63,7 @@ def trimmed_plan(
     return PairPlan(
         LegPlan(ctx.kalshi, k_side, max(p for p, _ in ka)),
         LegPlan(ctx.pm, p_side, max(p for p, _ in pb)),
-        edge.label, contracts, contracts - cost - fee, ctx.status, age_s, now,
+        edge.label, contracts, contracts - cost - fee, ctx.status, age_s, now, horizon,
     )
 
 

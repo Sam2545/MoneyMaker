@@ -44,6 +44,7 @@ class TradeJournal:
             "kalshi": [plan.kalshi.side.value, str(plan.kalshi.price)],
             "pm": [plan.pm.side.value, str(plan.pm.price)],
             "signal_age_s": plan.signal_age_s,
+            "horizon": plan.horizon,
         }, **result.summary()}
         self.db.execute(
             f"INSERT INTO {self.table} (started_at, kalshi_id, pm_id, label, status, reason, "
@@ -84,10 +85,20 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
     by_status: dict[str, int] = {}
     leg1 = leg2 = locked = loss = expected = 0.0
     acks: dict[str, list[float]] = {"leg1_ack": [], "leg2_0_ack": []}
+    by_horizon: dict[str, dict[str, float]] = {}
     for status, ln, rl, _, exp, detail in rows:
         by_status[status] = by_status.get(status, 0) + 1
         locked, loss = locked + ln, loss + rl
         d = json.loads(detail)
+        h = by_horizon.setdefault(d.get("plan", {}).get("horizon") or "-",
+                                  {"traded": 0, "refused": 0, "net": 0.0,
+                                   "refused_expected": 0.0})
+        if status == "refused":
+            h["refused"] += 1
+            h["refused_expected"] = round(h["refused_expected"] + exp, 4)
+        else:
+            h["traded"] += 1
+            h["net"] = round(h["net"] + ln - rl, 4)
         if status != "refused":
             expected += exp
         leg1 += float(d["leg1"]["contracts"])
@@ -101,4 +112,5 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
         "net": round(locked - loss, 4), "expected_net": round(expected, 4),
         "completion": round(leg2 / leg1, 4) if leg1 else None,
         "median_ack_ms": {k: round(statistics.median(v), 1) for k, v in acks.items() if v},
+        "by_horizon": dict(sorted(by_horizon.items())),
     }

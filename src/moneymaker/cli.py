@@ -474,6 +474,11 @@ def cmd_trades(paper: bool, hours: float) -> None:
     comp = "-" if s["completion"] is None else f"{s['completion'] * 100:.1f}%"
     print(f"  second-leg completion {comp} (go-live bar: 90%) · median ack ms "
           f"{s['median_ack_ms']}")
+    if s["by_horizon"]:
+        print("  by class:  traded   net $   refused   refused expected $")
+        for name, h in s["by_horizon"].items():
+            print(f"    {name:<8} {h['traded']:>6.0f}  {h['net']:>6.2f}   {h['refused']:>7.0f}"
+                  f"   {h['refused_expected']:>9.2f}")
 
 
 async def cmd_notify_test() -> None:

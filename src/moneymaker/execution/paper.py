@@ -10,6 +10,7 @@ import structlog
 
 from moneymaker.edge import Edge
 from moneymaker.execution.executor import Executor, TradeResult
+from moneymaker.execution.horizons import HorizonBudgets, classify, settles_at
 from moneymaker.execution.manual import PairContext, trimmed_plan
 from moneymaker.execution.risk import RiskLimits
 from moneymaker.fees import FeeModel
@@ -187,6 +188,7 @@ class AutoTrader:
     traded: set[tuple[tuple[str, str], datetime]] = field(default_factory=set)
     tasks: set[asyncio.Task] = field(default_factory=set)
     results: list[TradeResult] = field(default_factory=list)
+    budgets: HorizonBudgets = field(default_factory=HorizonBudgets)
 
     def on_edge(self, pair, edge: Edge, started_at: datetime, now: datetime) -> None:
         """Starts a trade for a live edge whose episode is old enough and not yet traded."""
@@ -213,19 +215,50 @@ class AutoTrader:
             fees = self.fees()
             self.executor.fees = fees
             self.refresh_treasury(now)
-            sizing = self.executor.treasury.size(
-                edge.contracts, leg_costs(edge, fees, pair.kalshi, pair.pm))
-            contracts = min(sizing.contracts, self.limits.max_contracts)
-            if contracts < 1:
-                log.info("paper.skipped", pair=pair.key, binding=sizing.binding)
-                return
             ctx = PairContext(pair.kalshi, pair.pm, pair.status, pair.routed)
-            plan = trimmed_plan(ctx, edge, contracts, fees, age, now)
-            self.results.append(await self.executor.execute(plan))
+            costs = leg_costs(edge, fees, pair.kalshi, pair.pm)
+            settle = settles_at(pair.kalshi, pair.pm)
+            horizon = classify(None if settle is None else settle - now,
+                               self.budgets.horizons)
+            self.budgets.release(now)
+            allowed, why = self.budgets.max_contracts(
+                horizon, pair.key, {c.venue: c.per_contract for c in costs}, now)
+            if why:
+                self._refuse(ctx, edge, fees, age, now, f"{horizon.name}: {why}", horizon.name)
+                return
+            sizing = self.executor.treasury.size(edge.contracts, costs)
+            contracts = min(sizing.contracts, self.limits.max_contracts, allowed)
+            if contracts < 1:
+                self._refuse(ctx, edge, fees, age, now,
+                             f"{horizon.name}: sized to 0 (bound by {sizing.binding})",
+                             horizon.name)
+                return
+            plan = trimmed_plan(ctx, edge, contracts, fees, age, now, horizon.name)
+            result = await self.executor.execute(plan)
+            self.results.append(result)
+            if result.leg1.contracts > 0:
+                paired = result.leg2.contracts
+                first = result.first or Venue.POLYMARKET_US
+                second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
+                spend = {first: result.leg1.per_contract * paired,
+                         second: result.leg2.cost + result.leg2.fees}
+                self.budgets.record(horizon, pair.key, spend, settle, now)
         except Exception as exc:
             log.warning("paper.trade_failed", pair=pair.key, error=repr(exc)[:300])
         finally:
             self.busy -= markets
+
+    def _refuse(self, ctx: PairContext, edge: Edge, fees: FeeModel, age: float, now: datetime,
+                reason: str, horizon: str) -> None:
+        """Journals a trade the budgets or caps blocked, with what it was expected to make."""
+        n = min(edge.contracts, self.limits.max_contracts).to_integral_value(rounding="ROUND_FLOOR")
+        if n < 1 or self.executor.journal is None:
+            return
+        plan = trimmed_plan(ctx, edge, n, fees, age, now, horizon)
+        result = TradeResult("refused", reason)
+        self.results.append(result)
+        self.executor.journal(plan, result)
+        log.info("paper.refused", pair=ctx.kalshi.venue_market_id, reason=reason)
 
     def refresh_treasury(self, now: datetime) -> None:
         """Loads the simulated balances into the treasury, which clears its reservations."""
