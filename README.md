@@ -162,8 +162,14 @@ credited at settlement, so long runs measure profit per trade, not capital turno
 
 `trades --paper` prints trades by status, net profit (locked on hedged contracts minus unwind
 losses) against what the signals expected, second-leg completion (the go-live bar is 90%) and
-median acknowledgement times. The heartbeat's `loop_lag_ms_max` is the worst delay the event
-loop added in the last minute; it adds to every order's latency.
+median acknowledgement times.
+
+Each heartbeat also reports processing cost for the last minute: `loop_lag_ms_max` and
+`loop_lag_ms_p99` (how late a 10 ms probe woke up, which is delay added to any order sent then),
+`cpu_ms` (all CPU used), `book_ms` / `book_us_avg` / `book_ms_max` (time handling book updates,
+pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each 5-minute refresh logs
+`monitor.refresh_timing` with every step in milliseconds and `blocking_ms`, the steps that hold
+the event loop (`fetch_ms` is mostly network waiting and does not).
 
 ## Running on a Mac mini
 

@@ -30,6 +30,7 @@ from moneymaker.matching.routing import Thresholds
 from moneymaker.matching.store import APPROVED, MatchStore, Routed
 from moneymaker.models import Market, Venue
 from moneymaker.orderbook import OrderBook
+from moneymaker.timing import Stopwatch
 from moneymaker.venues.kalshi.client import KalshiClient
 from moneymaker.venues.polymarket_us.client import PolymarketUSClient
 
@@ -89,6 +90,7 @@ class TemplateRun:
     fee_model: FeeModel = field(default_factory=FeeModel)
     open_ids: set[tuple[str, str]] = field(default_factory=set)
     markets: dict[tuple[str, str], Market] = field(default_factory=dict)
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 def usable_fingerprints(approver: AutoApprover) -> tuple[set[str], set[str]]:
@@ -316,6 +318,7 @@ class TemplateMatcher:
         forced, or every full_refresh_s, when all scope series are fetched.
         """
         started = time.monotonic()
+        watch = Stopwatch()
         run_id = "tpl-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         approver = AutoApprover.from_store(self.store, self.thresholds)
         kalshi_fps, _ = usable_fingerprints(approver)
@@ -323,6 +326,7 @@ class TemplateMatcher:
             self.series = target_series(self.store, kalshi_fps)
         due = self.last_full is not None and started - self.last_full >= self.full_refresh_s
         full = force_full or not self.series or due
+        watch.lap("prepare_ms")
         log.info("templates.fetching", scope=self.scope, full=full,
                  series=None if full else len(self.series))
         k_markets, p_markets, fee_model = await fetch_markets(
@@ -334,9 +338,11 @@ class TemplateMatcher:
                      if rules_fingerprint(m.rules) in kalshi_fps}
             self.series = found | target_series(self.store, set())
         self.last_full = self.last_full or started
+        watch.lap("fetch_ms")
         k_markets = filter_markets(k_markets, self.include)
         p_markets = filter_markets(p_markets, self.include)
         self.store.put_markets(k_markets + p_markets)
+        watch.lap("store_markets_ms")
         run = TemplateRun(
             run_id, self.scope, full, sorted(self.series), len(k_markets), len(p_markets),
             fee_model=fee_model,
@@ -347,7 +353,9 @@ class TemplateMatcher:
             run.markets[key] = m
         log.info("templates.fetched", kalshi=len(k_markets), pm=len(p_markets),
                  elapsed_s=round(time.monotonic() - started, 1))
+        watch.lap("index_ms")
         matches, run.refused, run.pm_in_templates = find_matches(k_markets, p_markets, approver)
+        watch.lap("match_ms")
         for match in matches:
             pair, reason, new = merge(self.store, approver, match)
             if pair is None:
@@ -356,8 +364,10 @@ class TemplateMatcher:
             run.pairs.append(pair)
             run.new_auto += new
         self.store.db.commit()
+        watch.lap("approve_ms")
         if price:
             await self._price(run, kalshi, pm, min_edge_per_contract)
+        run.timings = watch.laps
         run.elapsed_s = time.monotonic() - started
         log.info("templates.done", pairs=len(run.pairs), new_auto=run.new_auto,
                  elapsed_s=round(run.elapsed_s, 1))
