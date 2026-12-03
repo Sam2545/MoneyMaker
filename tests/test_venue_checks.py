@@ -81,3 +81,37 @@ async def test_timed_splits_round_trip_around_the_exchange_time():
     lines = latency_report([s, plain, plain])
     assert lines[0].lstrip().startswith("order") and "to exchange" in lines[0]
     assert "n=2" in lines[1]
+
+
+def test_fee_candidates_follow_each_documented_rule():
+    """Each rule should give the documented fee, including cent rounding on small orders."""
+    from moneymaker.venue_checks import fee_candidates, matching_rules
+
+    k = fee_candidates(Venue.KALSHI, D("0.50"), D(1))
+    assert list(k.values()) == [D("0.0175"), D("0.02")]
+    pm = fee_candidates(Venue.POLYMARKET_US, D("0.50"), D(10), pm_market_theta=D("0.095"))
+    assert list(pm.values()) == [D("0.17"), D("0.28"), D("0.24")]
+    docs = fee_candidates(Venue.POLYMARKET_US, D("0.50"), D(100))
+    assert docs["API 0.0695"] == D("1.74")
+    tiny = fee_candidates(Venue.POLYMARKET_US, D("0.05"), D(1))
+    assert tiny["API 0.0695"] == D("0.00")
+    assert matching_rules(pm, D("0.17")) == ["API 0.0695"]
+
+
+def test_fee_model_settings_change_rate_and_rounding():
+    """pm_theta should replace the market coefficient and kalshi_quantum the cent rounding."""
+    from moneymaker.fees import FeeModel
+    from moneymaker.models import Market, MarketStatus
+
+    def mk(venue, theta=None):
+        return Market(venue=venue, venue_market_id="KXBTC15M-X", event_id=None, title="t",
+                      yes_label=None, rules="", close_time=None, expiration_time=None,
+                      status=MarketStatus.OPEN, fee_coefficient=theta, url="")
+
+    fills = [(D("0.50"), D(1))]
+    k, p = mk(Venue.KALSHI), mk(Venue.POLYMARKET_US, D("0.095"))
+    assert FeeModel().order_fee(k, fills) == D("0.02")
+    assert FeeModel(kalshi_quantum=D("0.0001")).order_fee(k, fills) == D("0.0175")
+    ten = [(D("0.50"), D(10))]
+    assert FeeModel().order_fee(p, ten) == D("0.24")
+    assert FeeModel(pm_theta=D("0.0695")).order_fee(p, ten) == D("0.17")

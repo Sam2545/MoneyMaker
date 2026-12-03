@@ -151,3 +151,42 @@ def latency_report(samples: list[LatencySample]) -> list[str]:
                      f"{statistics.median(backs):6.1f} (medians, include clock offset)")
         lines.append(line)
     return lines
+
+
+KALSHI_RATE = Decimal("0.07")
+PM_API_THETA = Decimal("0.0695")
+PM_APP_TIER1_THETA = Decimal("0.11")
+MAX_FEE_CHECK_CONTRACTS = Decimal(10)
+
+
+def fee_candidates(
+    venue: Venue, price: Decimal, contracts: Decimal, *, kalshi_multiplier: Decimal = Decimal(1),
+    pm_market_theta: Decimal | None = None,
+) -> dict[str, Decimal]:
+    """Returns the fee each documented rule would charge for one order, keyed by rule name.
+
+    Kalshi: 0.07 x series multiplier x C x p(1 - p), rounded up to $0.0001 for direct members
+    or to the cent otherwise. PM US: theta x C x p(1 - p) with banker's rounding to the cent,
+    for the API rate, the app tier-1 rate and the market's own feeCoefficient.
+    """
+    from decimal import ROUND_CEILING, ROUND_HALF_EVEN
+
+    base = contracts * price * (1 - price)
+    if venue is Venue.KALSHI:
+        exact = KALSHI_RATE * kalshi_multiplier * base
+        return {
+            f"0.07 x {kalshi_multiplier} to 0.01c": exact.quantize(Decimal("0.0001"),
+                                                                     rounding=ROUND_CEILING),
+            f"0.07 x {kalshi_multiplier} to the cent": exact.quantize(Decimal("0.01"),
+                                                                        rounding=ROUND_CEILING),
+        }
+    thetas = {"API 0.0695": PM_API_THETA, "app tier 1 0.11": PM_APP_TIER1_THETA}
+    if pm_market_theta is not None:
+        thetas[f"market feeCoefficient {pm_market_theta}"] = pm_market_theta
+    return {name: (t * base).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+            for name, t in thetas.items()}
+
+
+def matching_rules(candidates: dict[str, Decimal], charged: Decimal) -> list[str]:
+    """Returns the rules whose predicted fee equals the fee charged."""
+    return [name for name, fee in candidates.items() if fee == charged]

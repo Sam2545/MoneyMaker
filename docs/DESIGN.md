@@ -306,7 +306,11 @@ The fee model is a per-venue function `fee(venue, market, price, contracts, role
 
 - PM US: `Θ·C·p·(1−p)`, banker's-rounded to $0.01 per order, with Θ taken from `feeCoefficient`.
 - Kalshi: `mult·0.07·C·p·(1−p)`, using the series' `fee_type`/`fee_multiplier`, rounded up
-  (conservative). **Gate before Phase 5:** reconcile the modelled fees against the actual
+  (conservative). The docs (2026-12-02) say direct members are charged to $0.0001 with
+  overpayment rebated, not to the cent; `KALSHI_FEE_QUANTUM` selects it. PM US documents
+  Θ = 0.0695 flat for API orders (0.11 app tier 1), against the market `feeCoefficient` the
+  model used; `PM_FEE_THETA` selects it. `moneymaker fee-check` decides both, and `trade-pair`
+  refuses to run until `FEES_VERIFIED=true`. **Gate before Phase 5:** reconcile the modelled fees against the actual
   fills from paper or small live trades, to the cent.
 
 Fees are quadratic and peak at p = 0.5, which sets the bar for every trade. Near the midpoint

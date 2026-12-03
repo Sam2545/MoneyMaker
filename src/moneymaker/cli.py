@@ -225,6 +225,93 @@ async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, m
                 print(line)
 
 
+def print_fee_comparison(title, venue, ack, **kw) -> dict:
+    """Prints each documented fee rule's prediction for a fill next to the fee charged."""
+    from moneymaker.venue_checks import fee_candidates, matching_rules
+
+    if not ack.filled or ack.avg_price is None or ack.fee is None:
+        print(f"{title}: nothing filled, no fee to compare")
+        return {}
+    cands = fee_candidates(venue, ack.avg_price, ack.filled, **kw)
+    print(f"{title}: {ack.filled} @ {ack.avg_price:.4f}, charged ${ack.fee:.4f}")
+    for name, fee in cands.items():
+        mark = "  <- matches" if fee == ack.fee else ""
+        print(f"    {name:<36} predicts ${fee:.4f}{mark}")
+    found = matching_rules(cands, ack.fee)
+    if not found:
+        print("    no documented rule matches; send this output before trading")
+    return {"filled": str(ack.filled), "price": str(ack.avg_price), "fee": str(ack.fee),
+            "predicted": {k: str(v) for k, v in cands.items()}, "matches": found}
+
+
+async def cmd_fee_check(venue: Venue, market_id: str, side: Side, price: str, contracts: str,
+                        round_trip: bool, assume_yes: bool) -> None:
+    """Buys up to 10 contracts with an IOC, optionally sells them straight back, and compares
+    each fee charged with every documented fee rule."""
+    import json
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from moneymaker.config import get_settings
+    from moneymaker.execution.executor import floor_tick, own_bid
+    from moneymaker.fees import series_ticker
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.orders import Action, OrderRequest, TimeInForce
+    from moneymaker.venue_checks import MAX_FEE_CHECK_CONTRACTS
+
+    n, limit = Decimal(contracts), Decimal(price)
+    if not 0 < n <= MAX_FEE_CHECK_CONTRACTS or n * limit > Decimal(10):
+        raise SystemExit("fee-check is capped at 10 contracts and $10 per order")
+    client = KalshiClient() if venue is Venue.KALSHI else PolymarketUSClient()
+    record: dict = {"at": datetime.now(UTC).isoformat(), "venue": venue.value,
+                    "market": market_id, "side": side.value}
+    try:
+        kw: dict = {}
+        tick = Decimal("0.01")
+        if venue is Venue.KALSHI:
+            await require_kalshi_shard_cash(client, market_id, n * limit)
+            series = series_ticker(market_id)
+            mult = next((Decimal(str(x["fee_multiplier"])) for x in await client.list_series()
+                         if x.get("ticker") == series and x.get("fee_multiplier") is not None),
+                        Decimal(1))
+            kw["kalshi_multiplier"] = mult
+        else:
+            stored = MatchStore(get_settings().match_db_path).get_market(venue.value, market_id)
+            if stored is not None:
+                kw["pm_market_theta"] = stored.fee_coefficient
+                tick = stored.tick_size or tick
+        then = " then sell them straight back" if round_trip else " and hold them to settlement"
+        confirm(f"{venue.value}: buy up to {n} {side.value} of {market_id} at <= {limit} (IOC)"
+                f"{then}. Worst case before fees ${n * limit:.2f}.", market_id, assume_yes)
+        buy = await client.place_order(OrderRequest(venue, market_id, side, Action.BUY, n,
+                                                    limit, TimeInForce.IOC))
+        record["buy"] = print_fee_comparison("buy", venue, buy, **kw)
+        if round_trip and buy.filled:
+            book = await client.get_orderbook(market_id)
+            bid = own_bid(book, side)
+            if bid is None:
+                print(f"WARNING: no bid to sell into; you hold {buy.filled} {side.value}")
+            else:
+                sell_px = max(floor_tick(bid - Decimal("0.02"), tick), tick)
+                sell = await client.place_order(OrderRequest(
+                    venue, market_id, side, Action.SELL, buy.filled, sell_px, TimeInForce.IOC))
+                record["sell"] = print_fee_comparison("sell", venue, sell, **kw)
+                left = buy.filled - (sell.filled or 0)
+                if left > 0:
+                    print(f"WARNING: {left} {side.value} still held; sell them in the app or "
+                          f"check `moneymaker portfolio {venue.value}`")
+                if sell.filled and sell.avg_price is not None:
+                    net = (sell.filled * sell.avg_price - (sell.fee or 0)) - (
+                        buy.filled * buy.avg_price + (buy.fee or 0))
+                    print(f"round trip cost ${-net:.4f} (spread + both fees)")
+    finally:
+        await client.aclose()
+        log_dir = Path("data/logs")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "fee-checks.jsonl").open("a") as f:
+            f.write(json.dumps(record) + "\n")
+
+
 async def cmd_probe_pm_short(slug: str, wait_s: float, assume_yes: bool) -> None:
     """Rests a 1-contract PM buy-NO at a price safe under either reading, then cancels it."""
     from moneymaker.orders import OrderUnknown, TimeInForce
@@ -287,6 +374,10 @@ async def cmd_trade_pair(kalshi_id: str, pm_id: str, contracts: str, assume_yes:
         print(summary)
         return input(f"Type {kalshi_id!r} to send both legs: ").strip() == kalshi_id
 
+    if not get_settings().fees_verified:
+        raise SystemExit("trade-pair needs FEES_VERIFIED=true: run `moneymaker fee-check` on "
+                         "both venues and set PM_FEE_THETA / KALSHI_FEE_QUANTUM to what it "
+                         "shows first")
     kalshi, pm = KalshiClient(), PolymarketUSClient()
     store = MatchStore(get_settings().match_db_path)
     try:
@@ -442,6 +533,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="rest mode: place and cancel this many orders for timing (max 10)")
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
 
+    p = sub.add_parser("fee-check", help="buy (and optionally sell back) to compare real fees")
+    p.add_argument("venue", type=Venue)
+    p.add_argument("market_id")
+    p.add_argument("side", type=Side)
+    p.add_argument("price", help="highest price per contract to pay")
+    p.add_argument("--contracts", default="1", help="1 to 10")
+    p.add_argument("--round-trip", action="store_true",
+                   help="sell the contracts straight back after buying")
+    p.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
     p = sub.add_parser("probe-pm-short", help="check how PM US prices short-intent orders")
     p.add_argument("slug")
     p.add_argument("--wait", type=float, default=3.0)
@@ -531,6 +632,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "test-order":
             asyncio.run(cmd_test_order(args.venue, args.market_id, args.side, args.price,
                                        args.mode, args.wait, args.repeat, args.yes))
+        elif args.cmd == "fee-check":
+            asyncio.run(cmd_fee_check(args.venue, args.market_id, args.side, args.price,
+                                      args.contracts, args.round_trip, args.yes))
         elif args.cmd == "probe-pm-short":
             asyncio.run(cmd_probe_pm_short(args.slug, args.wait, args.yes))
         elif args.cmd == "trade-pair":

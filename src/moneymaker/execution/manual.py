@@ -12,6 +12,7 @@ from moneymaker.execution.executor import Executor, LegPlan, PairPlan, TradeResu
 from moneymaker.execution.journal import TradeJournal
 from moneymaker.execution.risk import HALT_PATH, RiskLimits, RiskManager
 from moneymaker.fees import FeeModel
+from moneymaker.fees import fee_model as make_fee_model
 from moneymaker.matching.store import MatchStore, Routed
 from moneymaker.matching.templates import price_edge
 from moneymaker.models import Market, Side, Venue
@@ -83,7 +84,7 @@ def load_pair(store: MatchStore, kalshi_id: str, pm_id: str) -> PairContext:
 async def fee_model(kalshi) -> FeeModel:
     """Returns a fee model with Kalshi's per-series multipliers."""
     series = await kalshi.list_series()
-    return FeeModel({s["ticker"]: Decimal(str(s["fee_multiplier"]))
+    return make_fee_model({s["ticker"]: Decimal(str(s["fee_multiplier"]))
                      for s in series if s.get("fee_multiplier") is not None})
 
 
