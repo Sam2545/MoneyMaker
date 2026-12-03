@@ -476,6 +476,22 @@ def cmd_trades(paper: bool, hours: float) -> None:
           f"{s['median_ack_ms']}")
 
 
+async def cmd_notify_test() -> None:
+    """Sends one test notification to NTFY_TOPIC."""
+    from moneymaker.config import get_settings
+    from moneymaker.notify import Notifier
+
+    s = get_settings()
+    if s.ntfy_topic is None:
+        raise SystemExit("set NTFY_TOPIC in .env first")
+    n = Notifier(s.ntfy_server, s.ntfy_topic.get_secret_value())
+    try:
+        ok = await n.send("MoneyMaker test", "Phone updates are working.", tags="white_check_mark")
+    finally:
+        await n.aclose()
+    print("sent" if ok else "ntfy did not accept the message; check NTFY_TOPIC and the network")
+
+
 async def cmd_halt(reason: str) -> None:
     """Writes the HALT file and cancels every resting order on both venues."""
     from moneymaker.execution.manual import halt_all
@@ -588,6 +604,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sub.add_parser("resume", help="remove the HALT file so trading can start again")
 
+    sub.add_parser("notify-test", help="send a test push notification to NTFY_TOPIC")
+
     p = sub.add_parser("trades", help="summarize live or paper trades")
     p.add_argument("--paper", action="store_true", help="read the paper_trades table")
     p.add_argument("--hours", type=float, default=24)
@@ -666,6 +684,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "kalshi-transfer":
             asyncio.run(cmd_kalshi_transfer(args.amount, args.source, args.destination,
                                             args.yes))
+        elif args.cmd == "notify-test":
+            asyncio.run(cmd_notify_test())
         elif args.cmd == "trades":
             cmd_trades(args.paper, args.hours)
         elif args.cmd == "halt":

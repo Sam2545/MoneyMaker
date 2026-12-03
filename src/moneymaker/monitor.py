@@ -316,6 +316,78 @@ class Streams:
             await self.stop(venue)
 
 
+HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"))
+
+
+class PhoneUpdates:
+    """Pushes the status summary to ntfy every interval and an urgent alert on any halt.
+
+    The first update goes out once the first refresh has written the status file; a halt file
+    alerts once when it appears and again only after it has been removed and reappears.
+    """
+
+    def __init__(self, notifier, status_path: Path, every_s: float,
+                 halt_files: tuple[Path, ...] = HALT_FILES) -> None:
+        """Stores the notifier (None disables updates), status file, interval and halt files."""
+        self.notifier, self.status_path, self.every_s = notifier, status_path, every_s
+        self.halt_files = halt_files
+        self.next_at: datetime | None = None
+        self.max_lag_ms = 0.0
+        self.alerted: set[Path] = set()
+        self.tasks: set[asyncio.Task] = set()
+
+    @classmethod
+    def from_settings(cls, settings: Settings, status_path: Path) -> PhoneUpdates:
+        """Returns updates for NTFY_TOPIC, or a disabled instance when it is not set."""
+        notifier = None
+        if settings.ntfy_topic is not None:
+            from moneymaker.notify import Notifier
+
+            notifier = Notifier(settings.ntfy_server, settings.ntfy_topic.get_secret_value())
+        return cls(notifier, status_path, settings.notify_every_hours * 3600)
+
+    def note_lag(self, lag_ms: float) -> None:
+        """Keeps the worst event-loop delay since the last update."""
+        self.max_lag_ms = max(self.max_lag_ms, lag_ms)
+
+    def tick(self, now: datetime, *, first_refresh_done: bool) -> None:
+        """Sends any halt alert, and the periodic update when it is due."""
+        if self.notifier is None:
+            return
+        for path in self.halt_files:
+            if path.exists() and path not in self.alerted:
+                self.alerted.add(path)
+                reason = path.read_text().strip() or "no reason given"
+                kind = "Paper trading" if path.suffix == ".paper" else "Trading"
+                self._send(f"MoneyMaker: {kind} halted", reason, tags="rotating_light",
+                           urgent=True)
+            elif not path.exists():
+                self.alerted.discard(path)
+        if not first_refresh_done or not self.status_path.exists():
+            return
+        if self.next_at is None or now >= self.next_at:
+            body = self.status_path.read_text().strip()
+            body += f"\nworst event-loop delay since last update: {self.max_lag_ms:,.0f} ms"
+            title = "MoneyMaker started" if self.next_at is None else "MoneyMaker update"
+            self._send(title, body, tags="chart_with_upwards_trend")
+            self.next_at = now + timedelta(seconds=self.every_s)
+            self.max_lag_ms = 0.0
+
+    def _send(self, title: str, body: str, **kw) -> None:
+        """Sends without blocking the event loop."""
+        task = asyncio.create_task(self.notifier.send(title, body, **kw))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def close(self) -> None:
+        """Waits briefly for pending sends and closes the notifier."""
+        if self.notifier is None:
+            return
+        if self.tasks:
+            await asyncio.wait(list(self.tasks), timeout=5)
+        await self.notifier.aclose()
+
+
 class LagProbe:
     """Measures how late the event loop runs a task that asks to wake every interval_s.
 
@@ -466,6 +538,7 @@ async def run_monitor(
     last_updates = 0
     probe = LagProbe()
     probe_task = asyncio.create_task(probe.run())
+    updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
     refreshing: asyncio.Task | None = None
@@ -524,6 +597,9 @@ async def run_monitor(
                          loop_lag_ms_p99=probe.p99(), **cost_fields(
                              monitor, monitor.updates - last_updates,
                              time.process_time() - last_cpu))
+                updates.note_lag(probe.max_ms)
+                updates.tick(datetime.now(UTC), first_refresh_done=refreshing is not None
+                             and refreshing.done())
                 probe.reset()
                 last_cpu = time.process_time()
                 monitor.book_s = monitor.book_max_s = 0.0
@@ -542,6 +618,7 @@ async def run_monitor(
         probe_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await probe_task
+        await updates.close()
         await streams.stop_all()
         if paper is not None:
             await paper.drain()

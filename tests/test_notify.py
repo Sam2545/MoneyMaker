@@ -1,0 +1,97 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import respx
+import structlog
+
+from moneymaker.monitor import PhoneUpdates
+from moneymaker.notify import Notifier
+
+T0 = datetime(2026, 12, 3, 12, tzinfo=UTC)
+
+
+@respx.mock
+async def test_notifier_posts_title_tags_and_body():
+    """A notification should POST the body to the topic with title, tags and priority."""
+    route = respx.post("https://ntfy.sh/mm-secret").mock(return_value=httpx.Response(200))
+    n = Notifier("https://ntfy.sh/", "mm-secret")
+    assert await n.send("Hi", "line one\nline two", tags="tada", urgent=True)
+    req = route.calls[0].request
+    assert req.content == b"line one\nline two"
+    assert (req.headers["Title"], req.headers["Tags"], req.headers["Priority"]) == (
+        "Hi", "tada", "high")
+    await n.aclose()
+
+
+@respx.mock
+async def test_notifier_failures_return_false_without_logging_the_topic():
+    """Errors should return False, and no log line may contain the topic."""
+    route = respx.post("https://ntfy.sh/mm-secret")
+    route.side_effect = [httpx.ConnectError("down"), httpx.Response(500)]
+    n = Notifier("https://ntfy.sh", "mm-secret")
+    with structlog.testing.capture_logs() as logs:
+        assert not await n.send("a", "b")
+        assert not await n.send("a", "b")
+    assert logs and all("mm-secret" not in str(entry) for entry in logs)
+    await n.aclose()
+
+
+class FakeNotifier:
+    """Records notifications instead of sending them."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, title, body, **kw):
+        self.sent.append((title, body, kw))
+        return True
+
+    async def aclose(self):
+        return None
+
+
+async def test_updates_start_after_first_refresh_then_every_interval(tmp_path):
+    """The first update waits for the status file, then repeats every interval."""
+    status = tmp_path / "status.txt"
+    fake = FakeNotifier()
+    u = PhoneUpdates(fake, status, 7200, halt_files=())
+    u.tick(T0, first_refresh_done=False)
+    status.write_text("paper 24h: 3 trades\n")
+    u.tick(T0, first_refresh_done=False)
+    u.note_lag(42.0)
+    u.tick(T0, first_refresh_done=True)
+    u.tick(T0 + timedelta(minutes=30), first_refresh_done=True)
+    u.tick(T0 + timedelta(hours=2), first_refresh_done=True)
+    await asyncio.sleep(0)
+    assert [t for t, _, _ in fake.sent] == ["MoneyMaker started", "MoneyMaker update"]
+    assert "paper 24h: 3 trades" in fake.sent[0][1] and "42 ms" in fake.sent[0][1]
+    assert "0 ms" in fake.sent[1][1]
+
+
+async def test_halt_alerts_once_and_again_after_it_clears(tmp_path):
+    """A halt file should alert once, urgently, and again only after it reappears."""
+    halt = tmp_path / "HALT.paper"
+    fake = FakeNotifier()
+    u = PhoneUpdates(fake, tmp_path / "none.txt", 7200, halt_files=(halt,))
+    halt.write_text("daily loss $10.00 reached $10\n")
+    u.tick(T0, first_refresh_done=True)
+    u.tick(T0, first_refresh_done=True)
+    halt.unlink()
+    u.tick(T0, first_refresh_done=True)
+    halt.write_text("again\n")
+    u.tick(T0, first_refresh_done=True)
+    await asyncio.sleep(0)
+    assert [(t, b) for t, b, _ in fake.sent] == [
+        ("MoneyMaker: Paper trading halted", "daily loss $10.00 reached $10"),
+        ("MoneyMaker: Paper trading halted", "again")]
+    assert all(kw["urgent"] for _, _, kw in fake.sent)
+
+
+def test_updates_are_off_without_a_topic(tmp_path):
+    """Without NTFY_TOPIC nothing should be sent."""
+    from moneymaker.config import Settings
+
+    u = PhoneUpdates.from_settings(Settings(_env_file=None), tmp_path / "s.txt")
+    assert u.notifier is None
+    u.tick(T0, first_refresh_done=True)

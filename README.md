@@ -229,6 +229,14 @@ pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing
    rewrites every 5 minutes: today's opportunity episodes and, with `AUTO_TRADING=paper`, the
    last 24 hours of paper trades (count by status, net vs expected, second-leg completion).
    Open the check on healthchecks.io and click an entry under **Events** to read it.
+   **Phone updates.** Install the free [ntfy](https://ntfy.sh) app, make up a long random topic
+   (e.g. from `python3 -c "import secrets; print('mm-' + secrets.token_urlsafe(18))"`), subscribe
+   to it in the app, and add `NTFY_TOPIC=<that topic>` to `.env`. Anyone who knows the topic
+   can read it, so treat it as a password; messages hold only counts and profits. Then
+   `uv run moneymaker notify-test` sends a test and, after `scripts/install_launchd.sh install`,
+   the monitor pushes the status summary (opportunities, paper trades, worst event-loop delay)
+   once at start and every `NOTIFY_EVERY_HOURS` (default 2), plus an urgent alert whenever
+   `data/HALT` or `data/HALT.paper` appears.
 9. **Check.** `scripts/install_launchd.sh status` shows each agent's state, the heartbeat age
    and the newest snapshots. Logs go to `data/logs/monitor-YYYY-MM-DD.log` and
    `data/logs/launchd-<job>.log`, daily summaries to
