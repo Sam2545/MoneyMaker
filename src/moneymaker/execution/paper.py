@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import structlog
+
+from moneymaker.edge import Edge
+from moneymaker.execution.executor import Executor, TradeResult
+from moneymaker.execution.manual import PairContext, trimmed_plan
+from moneymaker.execution.risk import RiskLimits
+from moneymaker.fees import FeeModel
+from moneymaker.models import Market, Side, Venue
+from moneymaker.orderbook import OrderBook
+from moneymaker.orders import (
+    Action,
+    OrderAck,
+    OrderRejected,
+    OrderRequest,
+    TimeInForce,
+    ack_status,
+)
+from moneymaker.portfolio import Balance, Fill, Order, Position
+from moneymaker.treasury import leg_costs
+
+log = structlog.get_logger(__name__)
+
+ZERO = Decimal(0)
+ONE = Decimal(1)
+BookLookup = Callable[[Venue, str], OrderBook | None]
+MarketLookup = Callable[[Venue, str], Market | None]
+
+
+def sell_levels(book: OrderBook, side: Side) -> list[tuple[Decimal, Decimal]]:
+    """Returns the levels a holder of side can sell into, best price first."""
+    if side is Side.YES:
+        return sorted(book.yes_bids.items(), reverse=True)
+    return sorted(((ONE - p, s) for p, s in book.yes_asks.items()), reverse=True)
+
+
+@dataclass
+class SimulatedVenue:
+    """A venue that fills IOC orders against the live book as it is latency_s after sending.
+
+    Each level fills at most depth_fraction of its visible size, fees come from the shared fee
+    model, and cash and positions are tracked locally. Nothing is sent to any exchange.
+    """
+
+    venue: Venue
+    books: BookLookup
+    markets: MarketLookup
+    fees: Callable[[], FeeModel]
+    latency_s: float = 0.3
+    depth_fraction: Decimal = Decimal("0.5")
+    cash: Decimal = Decimal(1000)
+    sleep: Callable[[float], object] = asyncio.sleep
+    positions: dict[tuple[str, Side], Decimal] = field(default_factory=dict)
+    costs: dict[tuple[str, Side], Decimal] = field(default_factory=dict)
+    fills: list[Fill] = field(default_factory=list)
+    seq: int = 0
+
+    async def place_order(self, req: OrderRequest) -> OrderAck:
+        """Waits latency_s, then fills req against the book at that moment."""
+        if req.tif is TimeInForce.GTC:
+            raise OrderRejected("the simulator only fills IOC and FOK orders")
+        await self.sleep(self.latency_s)
+        book = self.books(self.venue, req.market_id)
+        market = self.markets(self.venue, req.market_id)
+        if book is None or not book.synced or market is None:
+            raise OrderRejected(f"{req.market_id}: no synced book to fill against")
+        levels = (book.buy_levels(req.side) if req.action is Action.BUY
+                  else sell_levels(book, req.side))
+        held = self.positions.get((req.market_id, req.side), ZERO)
+        want = req.contracts if req.action is Action.BUY else min(req.contracts, held)
+        pieces: list[tuple[Decimal, Decimal]] = []
+        left = want
+        for price, size in levels:
+            ok = price <= req.price if req.action is Action.BUY else price >= req.price
+            if left <= 0 or not ok:
+                break
+            take = min(size * self.depth_fraction, left)
+            if take > 0:
+                pieces.append((price, take))
+                left -= take
+        filled = want - left
+        if req.tif is TimeInForce.FOK and filled < req.contracts:
+            pieces, filled = [], ZERO
+        self.seq += 1
+        order_id = f"sim-{self.venue.value}-{self.seq}"
+        fee = self.fees().order_fee(market, pieces) if pieces else ZERO
+        notional = sum((p * c for p, c in pieces), ZERO)
+        self._book_fill(req, filled, notional, fee, order_id)
+        avg = notional / filled if filled else None
+        return OrderAck(self.venue, order_id, req.client_order_id,
+                        ack_status(req.tif, req.contracts, filled, ZERO), filled, ZERO, avg,
+                        fee if filled else None, datetime.now(UTC))
+
+    def _book_fill(self, req: OrderRequest, filled: Decimal, notional: Decimal, fee: Decimal,
+                   order_id: str) -> None:
+        """Moves cash and positions for a simulated fill and records it."""
+        if filled <= 0:
+            return
+        key = (req.market_id, req.side)
+        if req.action is Action.BUY:
+            self.cash -= notional + fee
+            self.positions[key] = self.positions.get(key, ZERO) + filled
+            self.costs[key] = self.costs.get(key, ZERO) + notional + fee
+        else:
+            held = self.positions.get(key, ZERO)
+            basis = self.costs.get(key, ZERO) * filled / held if held else ZERO
+            self.cash += notional - fee
+            self.positions[key] = held - filled
+            self.costs[key] = self.costs.get(key, ZERO) - basis
+        price = notional / filled
+        self.fills.append(Fill(self.venue, f"{order_id}-f", order_id, req.market_id, req.side,
+                               filled, price if req.side is Side.YES else ONE - price, True,
+                               fee, datetime.now(UTC)))
+
+    async def get_orderbook(self, venue_market_id: str) -> OrderBook:
+        """Returns the live book the simulator fills against."""
+        book = self.books(self.venue, venue_market_id)
+        if book is None:
+            raise OrderRejected(f"{venue_market_id}: no book")
+        return book
+
+    async def list_orders(self, **_: object) -> list[Order]:
+        """Returns no open orders; simulated orders never rest."""
+        return []
+
+    async def list_fills(self, *, since: datetime | None = None) -> list[Fill]:
+        """Returns simulated fills, optionally only those at or after since."""
+        return [f for f in self.fills if since is None or (f.created_at or since) >= since]
+
+    async def get_balance(self, exchange_index: int | None = None) -> Balance:
+        """Returns the simulated cash."""
+        return Balance(self.venue, self.cash, self.exposure(), datetime.now(UTC))
+
+    async def list_positions(self) -> list[Position]:
+        """Returns open simulated positions at cost."""
+        return [Position(self.venue, m, n if s is Side.YES else -n, self.costs.get((m, s), ZERO),
+                         ZERO, ZERO, None)
+                for (m, s), n in self.positions.items() if n > 0]
+
+    async def cancel_order(self, order_id: str, market_id: str) -> None:
+        """Does nothing; simulated orders never rest."""
+
+    def exposure(self) -> Decimal:
+        """Returns the cost of open simulated positions."""
+        return sum((c for k, c in self.costs.items() if self.positions.get(k, ZERO) > 0), ZERO)
+
+
+@dataclass
+class AutoTrader:
+    """Turns live monitor edges into executor trades, once per opportunity episode.
+
+    A pair trades when its episode has lasted min_signal_age_s, no trade is in flight on
+    either of its markets, and that episode has not traded yet; simulated fills do not consume
+    the real book, so trading an episode again would count the same liquidity twice.
+    """
+
+    executor: Executor
+    limits: RiskLimits
+    fees: Callable[[], FeeModel]
+    sim: dict[Venue, SimulatedVenue]
+    busy: set[tuple[Venue, str]] = field(default_factory=set)
+    traded: set[tuple[tuple[str, str], datetime]] = field(default_factory=set)
+    tasks: set[asyncio.Task] = field(default_factory=set)
+    results: list[TradeResult] = field(default_factory=list)
+
+    def on_edge(self, pair, edge: Edge, started_at: datetime, now: datetime) -> None:
+        """Starts a trade for a live edge whose episode is old enough and not yet traded."""
+        episode = (pair.key, started_at)
+        markets = {(Venue.KALSHI, pair.kalshi.venue_market_id),
+                   (Venue.POLYMARKET_US, pair.pm.venue_market_id)}
+        if episode in self.traded or markets & self.busy or edge.contracts < 1:
+            return
+        if pair.status not in self.limits.allowed_statuses:
+            return
+        age = (now - started_at).total_seconds()
+        if age < self.limits.min_signal_age_s:
+            return
+        self.traded.add(episode)
+        self.busy |= markets
+        task = asyncio.create_task(self._trade(pair, edge, age, now, markets))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _trade(self, pair, edge: Edge, age: float, now: datetime,
+                     markets: set[tuple[Venue, str]]) -> None:
+        """Sizes and executes one trade, then frees its markets."""
+        try:
+            fees = self.fees()
+            self.executor.fees = fees
+            self.refresh_treasury(now)
+            sizing = self.executor.treasury.size(
+                edge.contracts, leg_costs(edge, fees, pair.kalshi, pair.pm))
+            contracts = min(sizing.contracts, self.limits.max_contracts)
+            if contracts < 1:
+                log.info("paper.skipped", pair=pair.key, binding=sizing.binding)
+                return
+            ctx = PairContext(pair.kalshi, pair.pm, pair.status, pair.routed)
+            plan = trimmed_plan(ctx, edge, contracts, fees, age, now)
+            self.results.append(await self.executor.execute(plan))
+        except Exception as exc:
+            log.warning("paper.trade_failed", pair=pair.key, error=repr(exc)[:300])
+        finally:
+            self.busy -= markets
+
+    def refresh_treasury(self, now: datetime) -> None:
+        """Loads the simulated balances into the treasury, which clears its reservations."""
+        for venue, s in self.sim.items():
+            self.executor.treasury.snapshot(venue, spendable=s.cash,
+                                            positions_value=s.exposure(),
+                                            exposure=s.exposure(), started_at=now)
+
+    async def drain(self) -> None:
+        """Waits for trades still in flight."""
+        if self.tasks:
+            await asyncio.gather(*list(self.tasks), return_exceptions=True)

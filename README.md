@@ -143,6 +143,28 @@ shard holds, asks you to type the amount, and waits for the transfer to complete
 bot cannot call it. It needs a Kalshi key with transfer permission; a key restricted to
 `read` + `write::trade` will be refused, so keep using the website if you switch to one.
 
+## Paper trading (automatic, simulated fills)
+
+```bash
+AUTO_TRADING=paper uv run moneymaker monitor --scope crypto --match "btc|bitcoin|eth|sol|xrp"
+uv run moneymaker trades --paper --hours 24
+```
+
+With `AUTO_TRADING=paper` (in `.env` for the launchd monitor) the monitor hands every live edge
+to the executor once its episode has lasted `PAPER_MIN_SIGNAL_AGE_S` (default 2 s), at most once
+per episode and one trade at a time per market. Orders go to simulated venues that wait
+`PAPER_LATENCY_MS` (default 300) and then fill against the live book as it is at that moment,
+using at most half of each level, with fees from the same model as the monitor. Hand-approved
+and auto-approved pairs trade, under the pilot limits otherwise. Nothing is sent to either
+exchange. Trades go to the `paper_trades` table, and paper halts write `data/HALT.paper`, which
+never blocks live trading. Simulated cash starts at `PAPER_CASH` ($1,000 per venue) and is not
+credited at settlement, so long runs measure profit per trade, not capital turnover.
+
+`trades --paper` prints trades by status, net profit (locked on hedged contracts minus unwind
+losses) against what the signals expected, second-leg completion (the go-live bar is 90%) and
+median acknowledgement times. The heartbeat's `loop_lag_ms_max` is the worst delay the event
+loop added in the last minute; it adds to every order's latency.
+
 ## Running on a Mac mini
 
 The Mac mini is the main host. It runs three LaunchAgents, started at login:

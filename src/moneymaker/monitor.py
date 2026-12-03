@@ -20,7 +20,7 @@ from moneymaker.matching.autoapprove import rules_assets
 from moneymaker.matching.review import template as series_template
 from moneymaker.matching.store import MatchStore, Routed
 from moneymaker.matching.templates import TemplateMatcher, TemplateRun, price_edge
-from moneymaker.models import Market
+from moneymaker.models import Market, Venue
 from moneymaker.opportunities import (
     MERGE_GAP_S,
     MIN_SECONDS,
@@ -134,6 +134,7 @@ class Monitor:
         self.updates = 0
         self.evaluations = 0
         self.errors = 0
+        self.on_edge: Callable[[MonitoredPair, Edge, datetime, datetime], None] | None = None
 
     def _store_episode(self, episode: Episode) -> None:
         """Writes a closed episode to the opportunities table and logs it."""
@@ -195,7 +196,24 @@ class Monitor:
             pair.key, edge, now, asset=pair.asset, template=pair.template,
             trigger=legs.get(trigger or ""), other=legs.get(other or ""),
         )
+        episode = self.tracker.open.get(pair.key)
+        if self.on_edge is not None and episode is not None and edge is not None:
+            try:
+                self.on_edge(pair, edge, episode.started_at, now)
+            except Exception as exc:
+                log.warning("monitor.on_edge_failed", pair=pair.key, error=repr(exc)[:200])
         return edge
+
+    def book_for(self, venue: Venue, market_id: str) -> OrderBook | None:
+        """Returns the live book of a venue market."""
+        return self.books.get(("kalshi" if venue is Venue.KALSHI else "pm", market_id))
+
+    def market_for(self, venue: Venue, market_id: str) -> Market | None:
+        """Returns the market of a watched pair leg."""
+        pairs = self.by_book.get(("kalshi" if venue is Venue.KALSHI else "pm", market_id))
+        if not pairs:
+            return None
+        return pairs[0].kalshi if venue is Venue.KALSHI else pairs[0].pm
 
     def sweep(self) -> None:
         """Closes open episodes whose pair is gone, has closed, or lost a synced book."""
@@ -281,6 +299,37 @@ class Streams:
             await self.stop(venue)
 
 
+def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings):
+    """Connects a paper AutoTrader to the monitor's live edges and books.
+
+    Simulated fills use the monitor's books after paper_latency_ms, trades go to the
+    paper_trades table, and paper halts use data/HALT.paper so they never block live trading.
+    """
+    from moneymaker.execution.executor import Executor
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.execution.paper import AutoTrader, SimulatedVenue
+    from moneymaker.execution.risk import RiskLimits, RiskManager
+    from moneymaker.treasury import Treasury, TreasuryConfig
+
+    limits = RiskLimits(allowed_statuses=frozenset({"approved_equivalent", "auto_approved"}),
+                        min_signal_age_s=settings.paper_min_signal_age_s)
+    sim = {
+        v: SimulatedVenue(v, monitor.book_for, monitor.market_for, lambda: monitor.fee_model,
+                          latency_s=settings.paper_latency_ms / 1000, cash=settings.paper_cash)
+        for v in (Venue.KALSHI, Venue.POLYMARKET_US)
+    }
+    treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
+                                       max_venue_notional=limits.max_venue_notional))
+    risk = RiskManager(limits, halt_path=Path("data/HALT.paper"))
+    journal = TradeJournal(store.db, "paper_trades")
+    executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record)
+    trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim)
+    monitor.on_edge = trader.on_edge
+    log.info("monitor.paper_trading", latency_ms=settings.paper_latency_ms,
+             cash=str(settings.paper_cash))
+    return trader
+
+
 async def run_monitor(
     scope: str,
     *,
@@ -303,6 +352,8 @@ async def run_monitor(
         raise RuntimeError("monitor requires Kalshi keys for the WebSocket book stream")
     matcher = TemplateMatcher(store, scope, include=include)
     monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir)
+    paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
+        else None
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
@@ -313,6 +364,7 @@ async def run_monitor(
     started = loop.time()
     next_refresh = next_beat = started
     last_updates = 0
+    max_lag_ms = 0.0
     last_tick = datetime.now(UTC)
     refreshing: asyncio.Task | None = None
 
@@ -352,12 +404,16 @@ async def run_monitor(
                          books_synced=monitor.synced_books(), books=len(monitor.books),
                          open_episodes=len(monitor.tracker.open),
                          episodes_closed=monitor.tracker.closed,
-                         updates=monitor.updates - last_updates, errors=monitor.errors)
+                         updates=monitor.updates - last_updates, errors=monitor.errors,
+                         loop_lag_ms_max=round(max_lag_ms, 1))
+                max_lag_ms = 0.0
                 if heartbeat_path is not None:
                     touch_heartbeat(heartbeat_path, tick)
                 last_updates = monitor.updates
                 next_beat = now + HEARTBEAT_S
+            before = loop.time()
             await asyncio.sleep(TICK_S)
+            max_lag_ms = max(max_lag_ms, (loop.time() - before - TICK_S) * 1000)
     finally:
         log.info("monitor.stopping", episodes_closed=monitor.tracker.closed,
                  open_episodes=len(monitor.tracker.open))
@@ -366,6 +422,8 @@ async def run_monitor(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await refreshing
         await streams.stop_all()
+        if paper is not None:
+            await paper.drain()
         monitor.tracker.close_all(datetime.now(UTC))
         with contextlib.suppress(OSError):
             monitor.write_summary(datetime.now(UTC))
