@@ -85,6 +85,27 @@ LIVE_TRADING=true uv run moneymaker test-order polymarket_us <slug> yes 0.05
 - After a filled `take` on a 15-minute market, `moneymaker portfolio <venue>` after it settles
   shows how long the payout took to become spendable.
 
+## Fee check (real orders, up to 10 contracts)
+
+```bash
+LIVE_TRADING=true uv run moneymaker fee-check kalshi <ticker> yes 0.52                        # 1 contract
+LIVE_TRADING=true uv run moneymaker fee-check polymarket_us <slug> yes 0.52 --contracts 10 --round-trip
+```
+
+Fees are charged per order and rounded, so one contract shows the rounding rule but not always
+the rate. Kalshi charges `0.07 x series multiplier x C x p(1-p)` rounded up to $0.0001 for
+direct members (to the cent otherwise), so one contract near 0.50 is enough. PM US charges
+`theta x C x p(1-p)` banker's-rounded to the cent, and the docs give theta 0.0695 for API orders
+against the market's `feeCoefficient` (0.095 on 15-minute crypto) and 0.11 in the app, which one
+contract cannot tell apart, so use 10 near 0.50; `--round-trip` sells them straight back, costing
+the spread plus two fees (about $0.50) instead of a $5 bet on the outcome.
+
+Each fill prints every rule's predicted fee next to the fee charged and marks the match; results
+are appended to `data/logs/fee-checks.jsonl`. Set the matching values in `.env`
+(`PM_FEE_THETA=0.0695`, `KALSHI_FEE_QUANTUM=0.0001`), then `FEES_VERIFIED=true`; `trade-pair`
+refuses to run until then. The defaults are the higher documented fees, so an unverified model
+can only understate edges, never overstate them.
+
 ## Pilot trading (both legs, hand-triggered)
 
 ```bash

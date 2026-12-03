@@ -17,6 +17,7 @@ import structlog
 from moneymaker.config import Settings, get_settings
 from moneymaker.edge import Edge, Leg, best_edge, price_pair
 from moneymaker.fees import FeeModel
+from moneymaker.fees import fee_model as make_fee_model
 from moneymaker.matching.autoapprove import AUTO_STATUSES, AutoApprover
 from moneymaker.matching.candidates import Candidate, CandidateStats, generate
 from moneymaker.matching.embed import MODEL_NAME as LOCAL_EMBED_MODEL
@@ -127,7 +128,7 @@ async def fetch_markets(
     )
     k = [m for ms in kalshi_lists for m in ms if m.status is MarketStatus.OPEN]
     p = [m for m in pm_markets if m.status is MarketStatus.OPEN]
-    return k, p, FeeModel(multipliers)
+    return k, p, make_fee_model(multipliers)
 
 
 def filter_markets(markets: list[Market], include: str | None) -> list[Market]:

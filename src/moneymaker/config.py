@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -30,6 +31,9 @@ class Settings(BaseSettings):
     order_timeout_s: float = 5.0
     live_trading: bool = False
     pm_short_price_verified: bool = False
+    fees_verified: bool = False
+    pm_fee_theta: Decimal | None = None
+    kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
 

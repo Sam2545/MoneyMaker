@@ -15,6 +15,7 @@ import structlog
 from moneymaker.config import Settings, get_settings
 from moneymaker.edge import Edge
 from moneymaker.fees import FeeModel
+from moneymaker.fees import fee_model as make_fee_model
 from moneymaker.matching.autoapprove import rules_assets
 from moneymaker.matching.review import template as series_template
 from moneymaker.matching.store import MatchStore, Routed
@@ -122,7 +123,7 @@ class Monitor:
     ) -> None:
         """Stores the store, fee model, pricing threshold, summary directory and clock."""
         self.store = store
-        self.fee_model = fee_model or FeeModel()
+        self.fee_model = fee_model or make_fee_model()
         self.min_edge_per_contract = min_edge_per_contract
         self.log_dir = log_dir
         self.clock = clock
