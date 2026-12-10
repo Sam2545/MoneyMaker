@@ -1,12 +1,13 @@
 #!/bin/bash
-# Manages the MoneyMaker LaunchAgents: the monitor, a nightly database snapshot and a
-# once-a-minute heartbeat check. Commands: install, uninstall, status, render DIR.
+# Manages the MoneyMaker LaunchAgents: the monitor, a nightly database snapshot, a
+# once-a-minute heartbeat check and a 5-minute copy to the online database (a no-op until
+# SUPABASE_DB_URL is set). Commands: install, uninstall, status, render DIR.
 # The AI discovery pipeline (moneymaker match) is not scheduled; run it manually.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="com.moneymaker"
-JOBS=(monitor backup healthcheck)
+JOBS=(monitor backup healthcheck sync)
 AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 MATCH="btc|bitcoin|eth|sol|xrp"
@@ -69,6 +70,16 @@ $(strings /bin/bash "$REPO/scripts/healthcheck.sh" --quiet)
     </array>
     <key>StartInterval</key>
     <integer>60</integer>
+EOF
+            ;;
+        sync)
+            cat <<EOF
+    <key>ProgramArguments</key>
+    <array>
+$(strings /bin/bash "$REPO/scripts/run_job.sh" sync)
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
 EOF
             ;;
         *) echo "unknown job $1" >&2; exit 2 ;;

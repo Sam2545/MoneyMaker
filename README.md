@@ -182,6 +182,32 @@ pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each 5-mi
 `monitor.refresh_timing` with every step in milliseconds and `blocking_ms`, the steps that hold
 the event loop (`fetch_ms` is mostly network waiting and does not).
 
+## Online copy (Supabase)
+
+`moneymaker sync` copies new episodes, paper and live trades, and each status summary to a
+Supabase Postgres database; the launchd job `com.moneymaker.sync` runs it every 5 minutes and
+does nothing until `SUPABASE_DB_URL` is set. The mini's SQLite database stays the source of
+truth: rows copy by local id with inserts that skip rows already there, so a failed or repeated
+run never loses or duplicates anything, and three failed runs in a row send an urgent ntfy alert.
+
+One-time setup:
+1. Supabase → Account → Security: turn on two-factor login.
+2. Make a password for the writer account on the mini:
+   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+3. Supabase → SQL Editor: paste `deploy/supabase/schema.sql`, replace
+   `REPLACE_WITH_A_LONG_RANDOM_PASSWORD` with that password **in the editor only**, and run it.
+   It creates the private `moneymaker` schema (not served by Supabase's auto-generated API),
+   the tables with row-level security, and `mm_writer`, which can only insert rows.
+4. Supabase → **Connect** → Session pooler: copy the connection string, change the username
+   from `postgres.<ref>` to `mm_writer.<ref>`, and put the writer password in place of
+   `[YOUR-DATABASE-PASSWORD]`. Add it to the mini's `.env` as `SUPABASE_DB_URL=...` (never to
+   git or chat).
+5. On the mini: `uv run moneymaker sync --check` (should say it connected over TLS), then
+   `uv run moneymaker sync` for the first copy and `scripts/install_launchd.sh install`.
+
+Browse it from any computer in Supabase's Table Editor: pick schema `moneymaker`. The database
+accepts logins from any IP, so the writer password and your Supabase login are what protect it.
+
 ## Running on a Mac mini
 
 The Mac mini is the main host. It runs three LaunchAgents, started at login:
