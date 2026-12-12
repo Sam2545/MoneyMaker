@@ -62,7 +62,8 @@ def test_copies_new_rows_once_in_batches(tmp_path, monkeypatch):
     db = store_with(10, 2, tmp_path)
     remote = FakeRemote()
     sent = sync.run_sync(db, remote, tmp_path / "none.txt")
-    assert sent == {"opportunities": 10, "paper_trades": 2, "trades": 0, "status_log": 0}
+    assert sent == {"collector_sessions": 0, "collector_session_ends": 0, "opportunities": 10,
+                    "paper_trades": 2, "trades": 0, "status_log": 0}
     assert len(remote.rows["opportunities"]) == 10 and remote.calls == 4
     assert sync.run_sync(db, remote, tmp_path / "none.txt")["opportunities"] == 0
     detail = remote.rows["paper_trades"][1][-1]
@@ -112,5 +113,41 @@ def test_setup_sql_grants_the_mini_insert_only_and_holds_no_password():
     assert "password 'replace_with_a_long_random_password'" in sql
     assert len(re.findall(r"password '", sql)) == 1
     assert "create schema if not exists moneymaker" in sql
-    assert sql.count("enable row level security") == 4
+    assert sql.count("enable row level security") == 6
     assert "revoke all on schema moneymaker from public, anon, authenticated" in sql
+
+
+def test_every_synced_table_and_column_exists_in_the_setup_sql():
+    """Each copied table should be created with row-level security and every copied column."""
+    sql = SCHEMA_SQL.read_text().lower()
+    for table in sync.TABLES:
+        assert f"create table if not exists moneymaker.{table.name} " in sql
+        assert f"alter table moneymaker.{table.name} enable row level security" in sql
+        if table.name == "trades":
+            continue
+        for col in table.columns:
+            assert re.search(rf"\b{col}\b", sql), (table.name, col)
+
+
+def test_sessions_and_episode_metadata_copy(tmp_path):
+    """Collector sessions, their ends and the new episode columns should reach the remote."""
+    path = tmp_path / "m.db"
+    store = MatchStore(path)
+    store.start_session("s1", "2026-12-12T00:00:00.000+00:00", "abc", {"scope": "crypto"})
+    store.add_opportunity({
+        "kalshi_id": "K", "pm_id": "p", "label": "L", "started_at": "2026-12-12T00:00:01Z",
+        "ended_at": "2026-12-12T00:00:02Z", "duration_s": 1.0, "max_cents_per_contract": 1.0,
+        "max_contracts": 5.0, "max_net": 0.05, "capital_at_max": 4.9, "updates": 2,
+        "episode_uid": "e1", "session_uid": "s1", "end_reason": "edge_gone", "censored": 0,
+        "horizon": "15min", "record_status": "not_recorded"})
+    store.end_session("s1", "2026-12-12T00:01:00.000+00:00")
+    store.close()
+    remote = FakeRemote()
+    sent = sync.run_sync(sqlite3.connect(path), remote, tmp_path / "none.txt")
+    assert sent["collector_sessions"] == sent["collector_session_ends"] == 1
+    [session] = remote.rows["collector_sessions"].values()
+    assert session[1] == "s1" and session[4] == {"scope": "crypto"}
+    [opp] = remote.rows["opportunities"].values()
+    cols = sync.OPPORTUNITY_COLUMNS
+    assert opp[cols.index("end_reason")] == "edge_gone"
+    assert opp[cols.index("horizon")] == "15min"

@@ -47,13 +47,18 @@ OPPORTUNITY_COLUMNS = (
     "duration_s", "max_cents_per_contract", "max_contracts", "max_net", "capital_at_max",
     "annualized_at_max", "updates", "open_leg", "open_exchange_at", "open_received_at",
     "other_exchange_at", "other_received_at", "close_leg", "close_exchange_at",
-    "close_received_at",
+    "close_received_at", "episode_uid", "session_uid", "end_reason", "censored", "horizon",
+    "seconds_to_close", "open_cents", "open_contracts", "record_status",
 )
 TRADE_COLUMNS = (
     "id", "started_at", "kalshi_id", "pm_id", "label", "status", "reason", "planned",
     "expected_net", "locked_net", "realized_loss", "unhedged", "detail",
 )
+SESSION_COLUMNS = ("id", "session_uid", "started_at", "code_version", "config")
+SESSION_END_COLUMNS = ("id", "session_uid", "ended_at", "status", "ticks", "dropped")
 TABLES = (
+    SyncTable("collector_sessions", SESSION_COLUMNS, ("config",)),
+    SyncTable("collector_session_ends", SESSION_END_COLUMNS),
     SyncTable("opportunities", OPPORTUNITY_COLUMNS),
     SyncTable("paper_trades", TRADE_COLUMNS, ("detail",)),
     SyncTable("trades", TRADE_COLUMNS, ("detail",)),

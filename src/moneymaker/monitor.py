@@ -3,18 +3,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import signal
+import subprocess
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import cached_property
 from pathlib import Path
 
 import structlog
 
 from moneymaker.config import Settings, get_settings
 from moneymaker.edge import Edge
+from moneymaker.execution.horizons import classify, settles_at
 from moneymaker.fees import FeeModel
 from moneymaker.fees import fee_model as make_fee_model
 from moneymaker.matching.autoapprove import rules_assets
@@ -74,11 +78,33 @@ class MonitoredPair:
         """Returns the (kalshi id, pm id) key of the pair."""
         return self.kalshi.venue_market_id, self.pm.venue_market_id
 
+    @cached_property
+    def settles(self) -> datetime | None:
+        """Returns the earlier of the two markets' close times."""
+        return settles_at(self.kalshi, self.pm)
+
     def closes_by(self, now: datetime) -> bool:
         """Returns True when either market's close time is at or before now."""
         return any(
             m.close_time is not None and m.close_time <= now for m in (self.kalshi, self.pm)
         )
+
+
+def code_version() -> str | None:
+    """Returns the checked-out git commit, with a -dirty suffix for local edits, or None."""
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True,
+                                text=True, timeout=2, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return f"{commit}-dirty" if dirty else commit
+
+
+def horizon_name(seconds_left: float | None) -> str:
+    """Returns the horizon class name for the seconds left until a pair's earlier close."""
+    return classify(None if seconds_left is None else timedelta(seconds=seconds_left)).name
 
 
 def load_pairs(store: MatchStore, run: TemplateRun, now: datetime) -> list[MonitoredPair]:
@@ -123,8 +149,9 @@ class Monitor:
         min_edge_per_contract: Decimal = Decimal("0.002"),
         log_dir: Path = Path("data/logs"),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        session_uid: str | None = None,
     ) -> None:
-        """Stores the store, fee model, pricing threshold, summary directory and clock."""
+        """Stores the store, fee model, pricing threshold, summary directory, clock and session."""
         self.store = store
         self.fee_model = fee_model or make_fee_model()
         self.min_edge_per_contract = min_edge_per_contract
@@ -133,7 +160,7 @@ class Monitor:
         self.pairs: dict[tuple[str, str], MonitoredPair] = {}
         self.by_book: dict[BookKey, list[MonitoredPair]] = defaultdict(list)
         self.books: dict[BookKey, OrderBook] = {}
-        self.tracker = EpisodeTracker(self._store_episode)
+        self.tracker = EpisodeTracker(self._store_episode, session_uid)
         self.updates = 0
         self.evaluations = 0
         self.errors = 0
@@ -160,7 +187,8 @@ class Monitor:
         now = self.clock()
         new = {p.key: p for p in pairs}
         for key in set(self.pairs) - set(new):
-            self.tracker.close(key, now)
+            gone = self.pairs[key].closes_by(now)
+            self.tracker.close(key, now, reason="market_closed" if gone else "pair_removed")
         self.pairs = new
         self.by_book = defaultdict(list)
         for p in pairs:
@@ -195,20 +223,25 @@ class Monitor:
         kb = self.books.get(("kalshi", pair.kalshi.venue_market_id))
         pb = self.books.get(("pm", pair.pm.venue_market_id))
         edge = None
+        reason: str | None = "book_unsynced"
         if kb is not None and pb is not None and kb.synced and pb.synced:
+            reason = "market_closed"
             if not pair.closes_by(now):
+                reason = None
                 try:
                     edge = price_edge(pair.status, pair.routed, pair.kalshi, pair.pm, kb, pb,
                                       self.fee_model, self.min_edge_per_contract)
                 except Exception as exc:
                     self.errors += 1
+                    reason = "price_error"
                     log.warning("monitor.price_error", pair=pair.key, error=repr(exc)[:200])
             self.evaluations += 1
         legs = {"kalshi": leg_timing("kalshi", kb), "pm": leg_timing("pm", pb)}
         other = {"kalshi": "pm", "pm": "kalshi"}.get(trigger or "")
         self.tracker.update(
             pair.key, edge, now, asset=pair.asset, template=pair.template,
-            trigger=legs.get(trigger or ""), other=legs.get(other or ""),
+            trigger=legs.get(trigger or ""), other=legs.get(other or ""), reason=reason,
+            closes_at=pair.settles, horizon=horizon_name,
         )
         episode = self.tracker.open.get(pair.key)
         if self.on_edge is not None and episode is not None and edge is not None:
@@ -236,11 +269,12 @@ class Monitor:
             pair = self.pairs.get(key)
             kb = self.books.get(("kalshi", key[0]))
             pb = self.books.get(("pm", key[1]))
-            if (
-                pair is None or pair.closes_by(now) or kb is None or pb is None
-                or not kb.synced or not pb.synced
-            ):
-                self.tracker.close(key, now)
+            if pair is None:
+                self.tracker.close(key, now, reason="pair_removed")
+            elif pair.closes_by(now):
+                self.tracker.close(key, now, reason="market_closed")
+            elif kb is None or pb is None or not kb.synced or not pb.synced:
+                self.tracker.close(key, now, reason="book_unsynced")
 
     def synced_books(self) -> int:
         """Returns how many tracked books are currently synced."""
@@ -529,7 +563,16 @@ async def run_monitor(
     if kalshi.signer is None:
         raise RuntimeError("monitor requires Kalshi keys for the WebSocket book stream")
     matcher = TemplateMatcher(store, scope, include=include)
-    monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir)
+    session_uid = uuid.uuid4().hex
+    crashed = store.start_session(session_uid, iso(datetime.now(UTC)), code_version(), {
+        "scope": scope, "include": include, "refresh_min": refresh_min,
+        "min_edge_per_contract": min_edge_per_contract, "auto_trading": settings.auto_trading,
+        "paper_latency_ms": settings.paper_latency_ms,
+        "paper_min_signal_age_s": settings.paper_min_signal_age_s,
+    })
+    log.info("monitor.session", session=session_uid, crashed_before=crashed)
+    monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir,
+                      session_uid=session_uid)
     paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
         else None
     streams = Streams(
@@ -631,6 +674,7 @@ async def run_monitor(
         monitor.tracker.close_all(datetime.now(UTC))
         with contextlib.suppress(OSError):
             monitor.write_summary(datetime.now(UTC))
+        store.end_session(session_uid, iso(datetime.now(UTC)))
         await kalshi.aclose()
         await pm.aclose()
         store.close()

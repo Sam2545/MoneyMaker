@@ -205,6 +205,10 @@ One-time setup:
 5. On the mini: `uv run moneymaker sync --check` (should say it connected over TLS), then
    `uv run moneymaker sync` for the first copy and `scripts/install_launchd.sh install`.
 
+After pulling a version that adds tables or columns, rerun `deploy/supabase/schema.sql` in the
+SQL editor (it only adds what is missing) before restarting the monitor and sync, or the sync
+fails on the new columns until you do.
+
 Browse it from any computer in Supabase's Table Editor: pick schema `moneymaker`. The database
 accepts logins from any IP, so the writer password and your Supabase login are what protect it.
 

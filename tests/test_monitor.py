@@ -123,6 +123,99 @@ def test_lost_sync_or_dropped_pair_closes_the_episode():
     assert [r["duration_s"] for r in stored(store)] == [4.0, 70.0]
 
 
+def test_end_reasons_separate_terminations_from_censoring():
+    """Each way an episode ends should be stored with its reason and censored flag."""
+    mon, clock, store = setup()
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(1)
+    mon.on_book("kalshi", kalshi_book("0.49"))
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    clock.advance(1)
+    mon.on_book("kalshi", kalshi_book("0.40", size=0))
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    k = mon.books[("kalshi", ETH_K)]
+    k.invalidate()
+    mon.on_book("pm", pm_book("0.50"))
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.set_pairs([])
+    mon.set_pairs([monitored()])
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    mon.tracker.close_all(clock())
+    rows = stored(store)
+    assert [(r["end_reason"], r["censored"]) for r in rows] == [
+        ("edge_gone", 0), ("depth_gone", 0), ("book_unsynced", 1), ("pair_removed", 1),
+        ("shutdown", 1)]
+    assert len({r["episode_uid"] for r in rows}) == len(rows)
+
+
+def test_depth_and_close_end_reasons():
+    """An edge under one contract ends as depth_gone; a pair past its close as market_closed."""
+    closed = []
+    tracker = EpisodeTracker(closed.append, "s1")
+    tracker.update(("k", "p"), edge("0.5"), T0)
+    tracker.update(("k", "p"), edge("0.5", "0.5"), T0 + timedelta(seconds=1))
+    assert closed[-1].end_reason == "depth_gone" and closed[-1].session_uid == "s1"
+    tracker.update(("k", "p"), edge("0.5"), T0)
+    tracker.update(("k", "p"), None, T0 + timedelta(seconds=1), reason="market_closed")
+    assert closed[-1].row()["censored"] == 0
+
+
+def test_episode_records_horizon_and_opening_edge():
+    """At open, the episode should keep the opening edge and the time left to close."""
+    closed = []
+    tracker = EpisodeTracker(closed.append)
+    tracker.update(("k", "p"), edge("0.5", "20"), T0, closes_at=T0 + timedelta(minutes=10),
+                   horizon=lambda left: "15min" if left is not None and left <= 1800 else "x")
+    tracker.update(("k", "p"), edge("0.9", "10"), T0 + timedelta(seconds=1))
+    tracker.update(("k", "p"), None, T0 + timedelta(seconds=2))
+    r = closed[0].row()
+    assert (r["horizon"], r["seconds_to_close"]) == ("15min", 600.0)
+    assert (r["open_cents"], r["open_contracts"]) == (2.5, 20.0)
+
+
+def test_close_refuses_unknown_reasons():
+    """A typo in an end reason should fail loudly instead of storing a reason fits ignore."""
+    tracker = EpisodeTracker(lambda e: None)
+    tracker.update(("k", "p"), edge("0.5"), T0)
+    try:
+        tracker.close(("k", "p"), T0, reason="gone")
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_sessions_mark_unfinished_ones_crashed():
+    """A session without an end row should be marked crashed when the next one starts."""
+    store = MatchStore(":memory:")
+    assert store.start_session("a", "t1", None, {}) == []
+    store.end_session("a", "t2")
+    assert store.start_session("b", "t3", None, {}) == []
+    assert store.start_session("c", "t4", None, {}) == ["b"]
+    ends = {r["session_uid"]: r["status"]
+            for r in store.db.execute("SELECT * FROM collector_session_ends")}
+    assert ends == {"a": "clean", "b": "crashed"}
+
+
+def test_migration_upgrades_an_old_database(tmp_path):
+    """A database from before the migration should gain the new columns and keep its rows."""
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    MatchStore(path).close()
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA user_version = 0")
+    db.execute("DROP TABLE collector_sessions")
+    db.commit()
+    db.close()
+    store = MatchStore(path)
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 1
+    cols = {r["name"] for r in store.db.execute("PRAGMA table_info(opportunities)")}
+    assert {"end_reason", "censored", "horizon", "episode_uid"} <= cols
+    assert store.start_session("x", "t", None, {}) == []
+
+
 def test_implication_pairs_price_only_the_safe_direction():
     """When the pair is a user implication, it should only open episodes in the safe direction."""
     store = MatchStore(":memory:")

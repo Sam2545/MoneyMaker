@@ -59,6 +59,35 @@ create table if not exists moneymaker.status_log (
     status text not null
 );
 
+alter table moneymaker.opportunities add column if not exists episode_uid text;
+alter table moneymaker.opportunities add column if not exists session_uid text;
+alter table moneymaker.opportunities add column if not exists end_reason text;
+alter table moneymaker.opportunities add column if not exists censored smallint;
+alter table moneymaker.opportunities add column if not exists horizon text;
+alter table moneymaker.opportunities add column if not exists seconds_to_close double precision;
+alter table moneymaker.opportunities add column if not exists open_cents double precision;
+alter table moneymaker.opportunities add column if not exists open_contracts double precision;
+alter table moneymaker.opportunities add column if not exists record_status text;
+create unique index if not exists opportunities_uid on moneymaker.opportunities (episode_uid);
+create index if not exists opportunities_horizon on moneymaker.opportunities (horizon, started_at);
+
+create table if not exists moneymaker.collector_sessions (
+    id bigint primary key,
+    session_uid text not null unique,
+    started_at timestamptz not null,
+    code_version text,
+    config jsonb not null
+);
+
+create table if not exists moneymaker.collector_session_ends (
+    id bigint primary key,
+    session_uid text not null unique,
+    ended_at timestamptz not null,
+    status text not null,
+    ticks bigint,
+    dropped bigint
+);
+
 do $$
 begin
     if not exists (select 1 from pg_roles where rolname = 'mm_writer') then
@@ -68,12 +97,15 @@ end $$;
 
 grant usage on schema moneymaker to mm_writer;
 grant insert on moneymaker.opportunities, moneymaker.paper_trades, moneymaker.trades,
-    moneymaker.status_log to mm_writer;
+    moneymaker.status_log, moneymaker.collector_sessions, moneymaker.collector_session_ends
+    to mm_writer;
 
 alter table moneymaker.opportunities enable row level security;
 alter table moneymaker.paper_trades enable row level security;
 alter table moneymaker.trades enable row level security;
 alter table moneymaker.status_log enable row level security;
+alter table moneymaker.collector_sessions enable row level security;
+alter table moneymaker.collector_session_ends enable row level security;
 
 drop policy if exists mm_writer_insert on moneymaker.opportunities;
 create policy mm_writer_insert on moneymaker.opportunities for insert to mm_writer with check (true);
@@ -83,3 +115,9 @@ drop policy if exists mm_writer_insert on moneymaker.trades;
 create policy mm_writer_insert on moneymaker.trades for insert to mm_writer with check (true);
 drop policy if exists mm_writer_insert on moneymaker.status_log;
 create policy mm_writer_insert on moneymaker.status_log for insert to mm_writer with check (true);
+drop policy if exists mm_writer_insert on moneymaker.collector_sessions;
+create policy mm_writer_insert on moneymaker.collector_sessions for insert to mm_writer
+    with check (true);
+drop policy if exists mm_writer_insert on moneymaker.collector_session_ends;
+create policy mm_writer_insert on moneymaker.collector_session_ends for insert to mm_writer
+    with check (true);
