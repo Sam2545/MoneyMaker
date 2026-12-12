@@ -302,3 +302,40 @@ def test_sampling_is_stable_for_a_uid():
     assert picks == [sampled(f"u{i}", 0.1) for i in range(5000)]
     assert 350 < sum(picks) < 650
     assert not sampled("u1", 0.0) and sampled("u1", 1.0)
+
+
+def test_states_within_one_slot_keep_only_the_latest(tmp_path):
+    """Several states inside one 10 ms slot should leave one row holding the last of them."""
+    mon, clock, store, rec = setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.0151, "0.41"), (0.001, "0.42"), (0.001, "0.43"), (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    rows = ticks(store)
+    assert [json.loads(r["k_asks"])[0][0] for r in rows] == ["0.40", "0.43", "0.49"]
+    assert [r["seq"] for r in rows] == sorted(r["seq"] for r in rows)
+    assert rec.coalesced == 2 and recordings(store)[0]["ticks"] == 3
+
+
+def test_open_and_close_states_are_never_replaced(tmp_path):
+    """The rows at an episode's open and close should survive later states in their slot."""
+    mon, clock, store, rec = setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.001, "0.41"), (0.1, "0.49"), (0.001, "0.48"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert [json.loads(r["k_asks"])[0][0] for r in ticks(store)] == ["0.40", "0.41", "0.49",
+                                                                     "0.48"]
+
+
+def test_a_zero_tick_ms_keeps_every_state(tmp_path):
+    """With the cap off, every state change should get its own row."""
+    mon, clock, store, rec = setup(tmp_path, tick_ms=0.0)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.001, "0.41"), (0.001, "0.42"), (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert len(ticks(store)) == 4

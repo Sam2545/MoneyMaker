@@ -231,6 +231,11 @@ As in 2.1, with `censored` stored on the episode.
   `SURVIVAL_SHORT_SAMPLE` (10%). `episode_recordings.ticks` counts the ticks in its window,
   written or not. Measured before this change, 95% of rows were post-window rows of
   sub-0.25 s episodes and each state was written about ten times.
+- A pair's tape holds at most one row per `SURVIVAL_TICK_MS` (10 ms) slot: a later state in
+  the same slot, under the same covering episodes, replaces the held one and keeps its `seq`.
+  The states at an episode's open and close are pinned and never replaced. The 15-minute BTC
+  books change about 3,000 times a second, so without the cap a kept episode's window was
+  over 10,000 rows; 10 ms matches the survival fit's 0.01 s grid. `0` turns the cap off.
 
 ### 3.4 Bounded queue
 
