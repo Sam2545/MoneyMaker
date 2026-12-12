@@ -206,6 +206,49 @@ CREATE TABLE IF NOT EXISTS monitor_heartbeats (
 );
 """
 
+MIGRATION_3 = """
+CREATE TABLE IF NOT EXISTS survival_fits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fit_uid TEXT NOT NULL,
+    session_uid TEXT,
+    fit_at TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    stratum TEXT NOT NULL,
+    parent TEXT,
+    n_episodes INTEGER NOT NULL,
+    n_terminated INTEGER NOT NULL,
+    n_censored INTEGER NOT NULL,
+    n_open INTEGER NOT NULL,
+    grid_step_s REAL NOT NULL,
+    curve TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS survival_fits_key ON survival_fits (fit_uid, stratum);
+CREATE TABLE IF NOT EXISTS survival_predictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fit_uid TEXT NOT NULL,
+    session_uid TEXT,
+    episode_uid TEXT NOT NULL,
+    predicted_at TEXT NOT NULL,
+    sample_age_s REAL NOT NULL,
+    age_s REAL NOT NULL,
+    horizon_s REAL NOT NULL,
+    all_c REAL NOT NULL,
+    all_se REAL,
+    all_at_risk INTEGER NOT NULL,
+    edge_stratum TEXT, edge_c REAL,
+    left_stratum TEXT, left_c REAL,
+    asset_stratum TEXT, asset_c REAL,
+    opener_stratum TEXT, opener_c REAL,
+    entry_cents REAL,
+    entry_contracts REAL,
+    arrival_cents REAL,
+    outcome TEXT NOT NULL,
+    resolved_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS survival_predictions_at ON survival_predictions (predicted_at);
+"""
+
 APPROVED = ("approved_equivalent", "approved_implication")
 USER_STATUSES = (*APPROVED, "rejected", "uncertain")
 
@@ -244,7 +287,7 @@ class MatchStore:
 
     def _migrate(self) -> None:
         """Applies each numbered migration newer than the database's user_version, in order."""
-        migrations = (self._migration_1, self._migration_2)
+        migrations = (self._migration_1, self._migration_2, self._migration_3)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, step in enumerate(migrations, start=1):
             if number <= version:
@@ -266,6 +309,12 @@ class MatchStore:
     def _migration_2(self) -> None:
         """Adds the survival recording tables and per-minute monitor cost samples."""
         for statement in MIGRATION_2.split(";"):
+            if statement.strip():
+                self.db.execute(statement)
+
+    def _migration_3(self) -> None:
+        """Adds the survival fit and prediction tables."""
+        for statement in MIGRATION_3.split(";"):
             if statement.strip():
                 self.db.execute(statement)
 

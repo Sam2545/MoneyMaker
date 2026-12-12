@@ -328,21 +328,39 @@ CREATE TABLE IF NOT EXISTS monitor_heartbeats (
 
 Step 2 tables stay local; none of them sync to Supabase until storage is measured.
 
-Later migrations (rollout steps 3-4) add the following tables:
+Migration 3 (rollout step 3, fits and predictions):
 
-- `survival_fits` (as before, plus `session_uid`)
-- `survival_predictions`, written only once resolved, with:
-  - `fit_uid`, `predicted_at` and `horizon_s`
-  - `entry_cents` and `arrival_cents`
-  - an `outcome` of `survived`, `terminated`, `censored` or `unknown`. Predictions still pending
-    at a crash are lost and counted in the next session's start row.
-- `threshold_research_runs`, with:
-  - `config` (JSON of every setting) and `dataset_cutoff` (the highest episode and tick ids used)
-  - `code_version`, and the train and test windows
-  - `test_reused`
-  - block results for each block size
-  - the per-age metrics of 2.5 as JSON
-  - `a_star`, `supported` and the chosen region
+- `survival_fits`: one row per refit and stratum, with `fit_uid`, the window, `n_episodes`,
+  `n_terminated`, `n_censored`, `n_open` (episodes still open at fit time, included as censored
+  at their current age) and `curve`. `curve` holds the per-interval at-risk, termination and
+  censoring counts on the 0.01 s grid, from which `S`, `C` and Greenwood errors are rebuilt.
+- `survival_predictions`: one row per open 15-min episode, sample age and horizon, written only
+  once resolved. Each row has:
+  - `fit_uid`, `predicted_at`, `sample_age_s`, the actual `age_s`, and `horizon_s` (`l1` or
+    `l2`)
+  - `all_c`, `all_se` and `all_at_risk` from the all-episode curve
+  - for each dimension, the stratum used and its `C`: `all` when the group has fewer than
+    `SURVIVAL_MIN_AT_RISK` at risk anywhere from `a` to `a + L`
+  - `entry_cents` and `entry_contracts`, plus `arrival_cents` (the edge when the horizon
+    passed, if it survived)
+  - `outcome`: `survived`, `terminated`, `censored`, or `unknown` (shutdown or pause while
+    pending)
+
+Fits are computed hourly (`SURVIVAL_REFIT_MIN = 60`) in a worker thread over the last
+`SURVIVAL_FIT_DAYS` (7) of closed 15-min episodes. The sample ages are 0.0-1.0 s every 0.1 s,
+then 1.5, 2, 3, 4 and 5 s. When updates skip sample ages, only the latest one reached is
+predicted, at the actual age, so a prediction never relies on knowing the episode survived
+past an earlier sample. `moneymaker survival` prints the latest fit per stratum and calibration
+(predicted against observed survival in bins of `C`, plus Brier scores per dimension).
+
+Migration 4 (rollout step 4) adds `threshold_research_runs`, with:
+
+- `config` (JSON of every setting) and `dataset_cutoff` (the highest episode and tick ids used)
+- `code_version`, and the train and test windows
+- `test_reused`
+- block results for each block size
+- the per-age metrics of 2.5 as JSON
+- `a_star`, `supported` and the chosen region
 
 ### 4.3 Supabase
 
@@ -387,6 +405,7 @@ Later migrations (rollout steps 3-4) add the following tables:
      indexes included, from SQLite `dbstat`. Load a 10,000-row sample into a scratch Supabase table and measure
      `pg_total_relation_size` to get Postgres bytes per row, `jsonb` and indexes included.
      Project 30 days, then decide on tick sync and retention.
-3. Fits and predictions, then calibration.
+3. Fits and predictions, then calibration. Built; runs with the recorder under
+   `SURVIVAL_ENGINE`, and `survival-bench` measures both together.
 4. Research runs once at least 7 days of complete tick data exist. You decide whether any
    trading setting changes.

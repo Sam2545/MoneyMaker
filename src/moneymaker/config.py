@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     survival_kalshi_latency_ms: float = 100.0
     survival_recovery_s: float = 2.0
     survival_queue_max: int = 50_000
+    survival_fit_days: float = 7.0
+    survival_min_at_risk: int = 30
+    survival_refit_min: float = 60.0
     pm_fee_theta: Decimal | None = None
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0

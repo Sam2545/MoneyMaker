@@ -580,6 +580,26 @@ def attach_survival_recorder(monitor: Monitor, settings: Settings, session_uid: 
     return recorder
 
 
+def attach_survival_engine(monitor: Monitor, settings: Settings, session_uid: str):
+    """Connects live survival predictions to the monitor's evaluations and closed episodes."""
+    from moneymaker.survival.engine import EngineConfig, SurvivalEngine
+    from moneymaker.survival.recorder import TickWriter
+
+    config = EngineConfig(
+        max_age_s=settings.survival_max_age_s,
+        pm_latency_s=settings.survival_pm_latency_ms / 1000,
+        kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000,
+        fit_days=settings.survival_fit_days, min_at_risk=settings.survival_min_at_risk,
+        refit_min=settings.survival_refit_min)
+    engine = SurvivalEngine(session_uid, settings.match_db_path,
+                            TickWriter(settings.match_db_path), config)
+    monitor.evaluate_listeners.append(engine.on_evaluate)
+    monitor.close_listeners.append(engine.on_close)
+    log.info("monitor.survival_engine", horizons=config.horizons, fit_days=config.fit_days,
+             min_at_risk=config.min_at_risk, refit_min=config.refit_min)
+    return engine
+
+
 def survival_should_run(mode: str, elapsed_s: float, block_min: float) -> bool:
     """Returns whether recording is on at elapsed_s: always for on, alternating blocks else."""
     if mode == "on":
@@ -640,8 +660,10 @@ async def run_monitor(
     log.info("monitor.session", session=session_uid, crashed_before=crashed)
     monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir,
                       session_uid=session_uid)
-    recorder = (attach_survival_recorder(monitor, settings, session_uid)
-                if settings.survival_engine != "off" else None)
+    recorder = engine = None
+    if settings.survival_engine != "off":
+        recorder = attach_survival_recorder(monitor, settings, session_uid)
+        engine = attach_survival_engine(monitor, settings, session_uid)
     paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
         else None
     streams = Streams(
@@ -657,6 +679,9 @@ async def run_monitor(
     probe = LagProbe()
     probe_task = asyncio.create_task(probe.run())
     recorder_task = asyncio.create_task(recorder.run()) if recorder is not None else None
+    engine_task = (asyncio.create_task(engine.run(lambda: monitor.tracker.open.values(),
+                                                  lambda: datetime.now(UTC)))
+                   if engine is not None else None)
     updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
@@ -701,12 +726,14 @@ async def run_monitor(
                 refreshing = asyncio.create_task(refresh())
                 next_refresh = now + refresh_min * 60
             monitor.sweep()
-            if recorder is not None:
+            if recorder is not None and engine is not None:
                 wall = datetime.now(UTC)
-                recorder.set_active(survival_should_run(
-                    settings.survival_engine, now - started, settings.survival_alternate_min),
-                    wall)
+                running = survival_should_run(
+                    settings.survival_engine, now - started, settings.survival_alternate_min)
+                recorder.set_active(running, wall)
+                engine.set_active(running, wall)
                 recorder.expire(wall)
+                engine.tick(wall)
             tick = datetime.now(UTC)
             if tick.astimezone().date() != last_tick.astimezone().date():
                 with contextlib.suppress(OSError):
@@ -714,6 +741,8 @@ async def run_monitor(
             last_tick = tick
             if now >= next_beat:
                 survival = recorder.heartbeat() if recorder is not None else {}
+                if engine is not None:
+                    survival.update(engine.heartbeat())
                 with contextlib.suppress(Exception):
                     store.add_heartbeat(bench_row(monitor, probe, recorder, session_uid, tick,
                                                   monitor.updates - last_updates, survival))
@@ -753,10 +782,14 @@ async def run_monitor(
         if paper is not None:
             await paper.drain()
         monitor.tracker.close_all(datetime.now(UTC))
-        if recorder is not None and recorder_task is not None:
-            recorder_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await recorder_task
+        for task in (recorder_task, engine_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if engine is not None:
+            await engine.stop(datetime.now(UTC))
+        if recorder is not None:
             await recorder.stop(datetime.now(UTC))
         with contextlib.suppress(OSError):
             monitor.write_summary(datetime.now(UTC))

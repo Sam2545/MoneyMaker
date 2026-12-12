@@ -456,6 +456,31 @@ def shard_balances_of(balance):
     return shard_balances(balance.raw)
 
 
+def cmd_survival(days: float) -> None:
+    """Prints the latest survival fit per group and how predictions matched outcomes."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.opportunities import iso
+    from moneymaker.survival.engine import EngineConfig
+    from moneymaker.survival.report import calibration_lines, fit_lines, latest_fit
+
+    settings = get_settings()
+    config = EngineConfig(pm_latency_s=settings.survival_pm_latency_ms / 1000,
+                          kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000)
+    store = MatchStore(settings.match_db_path)
+    try:
+        fit_at, rows = latest_fit(store.db)
+        print("\n".join(fit_lines(fit_at, rows, config.horizons, settings.survival_min_at_risk)))
+        since = iso(datetime.now(UTC) - timedelta(days=days))
+        for horizon in config.horizons:
+            print()
+            print("\n".join(calibration_lines(store.db, since, horizon)))
+    finally:
+        store.close()
+
+
 def cmd_survival_bench(hours: float) -> None:
     """Prints monitor cost per minute with survival recording on and off."""
     from datetime import UTC, datetime, timedelta
@@ -746,6 +771,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--log-dir", type=Path, default=Path("data/logs"),
                    help="directory for the daily opportunity summaries")
 
+    p = sub.add_parser("survival", help="latest survival fit and prediction calibration")
+    p.add_argument("--days", type=float, default=7.0, help="days of predictions to score")
+
     p = sub.add_parser("survival-bench",
                        help="compare monitor cost with survival recording on and off")
     p.add_argument("--hours", type=float, default=24.0)
@@ -834,6 +862,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.scope, include=args.include, refresh_min=args.refresh_min,
                 duration_s=args.duration_s, log_dir=args.log_dir,
             ))
+        elif args.cmd == "survival":
+            cmd_survival(args.days)
         elif args.cmd == "survival-bench":
             cmd_survival_bench(args.hours)
         elif args.cmd == "survival-storage":
