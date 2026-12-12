@@ -25,7 +25,7 @@ def setup(tmp_path, close_in=timedelta(minutes=10), **cfg):
     store = MatchStore(path)
     clock = Clock()
     mon = Monitor(store, clock=clock, session_uid="s1")
-    config = RecorderConfig(recovery_s=0.0, **cfg)
+    config = RecorderConfig(**{"recovery_s": 0.0, "keep_min_s": 0.0, **cfg})
     rec = SurvivalRecorder("s1", TickWriter(path), config, fee_model=lambda: mon.fee_model)
     mon.evaluate_listeners.append(rec.on_evaluate)
     mon.close_listeners.append(rec.on_close)
@@ -35,7 +35,7 @@ def setup(tmp_path, close_in=timedelta(minutes=10), **cfg):
 
 def ticks(store: MatchStore) -> list[dict]:
     """Returns every stored tick in order."""
-    return [dict(r) for r in store.db.execute("SELECT * FROM episode_ticks ORDER BY seq")]
+    return [dict(r) for r in store.db.execute("SELECT * FROM pair_ticks ORDER BY seq")]
 
 
 def recordings(store: MatchStore) -> list[dict]:
@@ -59,9 +59,9 @@ def test_records_live_and_post_ticks_then_finishes(tmp_path):
     rec.expire(clock())
     asyncio.run(rec.flush())
     rows = ticks(store)
-    assert [r["phase"] for r in rows] == ["live", "live", "post", "post"]
-    assert [r["offset_ms"] for r in rows] == [0.0, 200.0, 400.0, 700.0]
+    assert [r["received_at"][17:23] for r in rows] == ["00.000", "00.200", "00.400", "00.700"]
     assert [r["seq"] for r in rows] == [1, 2, 3, 4]
+    assert {(r["kalshi_id"], r["pm_id"]) for r in rows} == {pair().key}
     assert json.loads(rows[0]["k_asks"]) == [["0.40", "100"]]
     assert rows[0]["k_synced"] == 1 and rows[2]["net_cents"] is None
     [r] = recordings(store)
@@ -91,7 +91,7 @@ def test_unchanged_state_is_not_ticked_again(tmp_path):
     mon.on_book("pm", pm_book("0.50"))
     clock.advance(0.1)
     mon.on_book("pm", pm_book("0.50"))
-    asyncio.run(rec.flush())
+    asyncio.run(rec.stop(clock()))
     assert len(ticks(store)) == 1
 
 
@@ -107,7 +107,7 @@ def test_sequence_only_changes_are_not_ticked(tmp_path):
     deeper.seq = 2
     clock.advance(0.1)
     mon.on_book("kalshi", deeper)
-    asyncio.run(rec.flush())
+    asyncio.run(rec.stop(clock()))
     assert len(ticks(store)) == 1
 
 
@@ -177,6 +177,7 @@ def test_post_window_covers_both_legs_and_the_unwind():
     """The post window should be two PM round trips, one Kalshi round trip and recovery."""
     cfg = RecorderConfig(pm_latency_s=0.25, kalshi_latency_s=0.10, recovery_s=2.0, max_age_s=5)
     assert round(cfg.post_s, 6) == 2.6 and round(cfg.record_s, 6) == 7.6
+    assert RecorderConfig().max_age_s == 30.0
 
 
 def test_bench_compares_on_and_off_minutes(tmp_path):
@@ -205,7 +206,99 @@ def test_storage_counts_recorded_rows(tmp_path):
     mon.on_book("pm", pm_book("0.50"))
     clock.advance(0.5)
     mon.on_book("kalshi", kalshi_book("0.41"))
-    asyncio.run(rec.flush())
+    asyncio.run(rec.stop(clock()))
     s = storage_summary(store.db)
-    assert s["tables"]["episode_ticks"]["rows"] == 2
-    assert "episode_ticks" in render_storage(s)
+    assert s["tables"]["pair_ticks"]["rows"] == 2
+    assert "pair_ticks" in render_storage(s)
+
+
+def flicker(mon, clock, *steps):
+    """Applies (seconds to advance, kalshi ask) steps with the PM book fixed at 0.50."""
+    mon.on_book("pm", pm_book("0.50"))
+    for wait, ask in steps:
+        clock.advance(wait)
+        mon.on_book("kalshi", kalshi_book(ask))
+
+
+def test_overlapping_episodes_share_one_tape(tmp_path):
+    """A book state inside two episodes' windows should be written once, counted on both."""
+    mon, clock, store, rec = setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.1, "0.49"), (0.1, "0.40"), (0.1, "0.41"), (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert [r["seq"] for r in ticks(store)] == [1, 2, 3, 4, 5]
+    rows = sorted(recordings(store), key=lambda r: r["started_at"])
+    assert [r["ticks"] for r in rows] == [5, 3]
+    assert [r["status"] for r in rows] == ["complete", "complete"]
+
+
+def test_short_episodes_are_skipped_unless_sampled(tmp_path):
+    """An episode ending before keep_min_s should keep no ticks when not in the sample."""
+    mon, clock, store, rec = setup(tmp_path, keep_min_s=0.25, short_sample=0.0)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert ticks(store) == []
+    [r] = recordings(store)
+    assert (r["status"], r["ticks"]) == ("skipped", 2)
+    assert rec.buffered == 0 and rec.tapes == {}
+
+
+def test_sampled_short_episodes_are_kept(tmp_path):
+    """With every short episode in the sample, a short episode should keep its ticks."""
+    mon, clock, store, rec = setup(tmp_path, keep_min_s=0.25, short_sample=1.0)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert len(ticks(store)) == 2 and recordings(store)[0]["status"] == "complete"
+
+
+def test_a_kept_episode_keeps_ticks_it_shares_with_a_skipped_one(tmp_path):
+    """Ticks covered by a skipped and a kept episode should be written; the skipped
+    episode's own ticks should not."""
+    mon, clock, store, rec = setup(tmp_path, keep_min_s=0.25, short_sample=0.0)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.1, "0.49"), (0.1, "0.40"), (0.2, "0.41"), (0.2, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert [r["seq"] for r in ticks(store)] == [3, 4, 5]
+    rows = sorted(recordings(store), key=lambda r: r["started_at"])
+    assert [r["status"] for r in rows] == ["skipped", "complete"]
+
+
+def test_ticks_wait_until_every_covering_episode_is_decided(tmp_path):
+    """No tick should be written while a recording covering it is still open."""
+    mon, clock, store, rec = setup(tmp_path, keep_min_s=0.25, short_sample=0.0)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.1, "0.41"))
+    asyncio.run(rec.flush())
+    assert ticks(store) == [] and rec.buffered == 2
+
+
+def test_episodes_past_five_seconds_are_recorded_in_full(tmp_path):
+    """With the default 30 s cap, a 10 s episode should be recorded to its end, untruncated."""
+    mon, clock, store, rec = setup(tmp_path, max_age_s=30.0)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (4, "0.41"), (6, "0.42"), (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    [r] = recordings(store)
+    assert (r["status"], len(ticks(store))) == ("complete", 4)
+
+
+def test_sampling_is_stable_for_a_uid():
+    """The same uid should always get the same sampling answer, and share 0 or 1 is exact."""
+    from moneymaker.survival.recorder import sampled
+
+    picks = [sampled(f"u{i}", 0.1) for i in range(5000)]
+    assert picks == [sampled(f"u{i}", 0.1) for i in range(5000)]
+    assert 350 < sum(picks) < 650
+    assert not sampled("u1", 0.0) and sampled("u1", 1.0)

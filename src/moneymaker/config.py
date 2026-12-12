@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     survival_alternate_min: float = 60.0
     survival_book_depth: int = 5
     survival_max_age_s: float = 5.0
+    survival_record_age_s: float = 30.0
+    survival_keep_min_s: float = 0.25
+    survival_short_sample: float = 0.10
     survival_pm_latency_ms: float = 250.0
     survival_kalshi_latency_ms: float = 100.0
     survival_recovery_s: float = 2.0

@@ -249,6 +249,34 @@ CREATE TABLE IF NOT EXISTS survival_predictions (
 CREATE INDEX IF NOT EXISTS survival_predictions_at ON survival_predictions (predicted_at);
 """
 
+MIGRATION_4 = """
+CREATE TABLE IF NOT EXISTS pair_ticks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kalshi_id TEXT NOT NULL,
+    pm_id TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    trigger TEXT,
+    direction TEXT,
+    net_cents REAL,
+    contracts REAL,
+    k_synced INTEGER NOT NULL,
+    pm_synced INTEGER NOT NULL,
+    k_seq INTEGER,
+    pm_seq INTEGER,
+    k_bids TEXT NOT NULL,
+    k_asks TEXT NOT NULL,
+    pm_bids TEXT NOT NULL,
+    pm_asks TEXT NOT NULL,
+    k_exchange_at TEXT,
+    pm_exchange_at TEXT,
+    k_age_ms REAL,
+    pm_age_ms REAL
+);
+CREATE INDEX IF NOT EXISTS pair_ticks_pair ON pair_ticks (kalshi_id, pm_id, received_at);
+"""
+
 APPROVED = ("approved_equivalent", "approved_implication")
 USER_STATUSES = (*APPROVED, "rejected", "uncertain")
 
@@ -287,7 +315,8 @@ class MatchStore:
 
     def _migrate(self) -> None:
         """Applies each numbered migration newer than the database's user_version, in order."""
-        migrations = (self._migration_1, self._migration_2, self._migration_3)
+        migrations = (self._migration_1, self._migration_2, self._migration_3,
+                      self._migration_4)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, step in enumerate(migrations, start=1):
             if number <= version:
@@ -315,6 +344,12 @@ class MatchStore:
     def _migration_3(self) -> None:
         """Adds the survival fit and prediction tables."""
         for statement in MIGRATION_3.split(";"):
+            if statement.strip():
+                self.db.execute(statement)
+
+    def _migration_4(self) -> None:
+        """Adds pair_ticks, the per-pair tape that replaces per-episode episode_ticks rows."""
+        for statement in MIGRATION_4.split(";"):
             if statement.strip():
                 self.db.execute(statement)
 

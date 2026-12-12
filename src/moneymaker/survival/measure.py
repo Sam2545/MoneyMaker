@@ -12,7 +12,8 @@ MAX_LOOP_LAG_MS_P99 = 1.0
 MIN_MINUTES = 30
 BENCH_METRICS = ("book_us_p50", "book_us_p95", "book_us_p99", "loop_lag_ms_p95",
                  "loop_lag_ms_p99")
-RECORDING_TABLES = ("episode_ticks", "episode_recordings", "pair_snapshots")
+RECORDING_TABLES = {"pair_ticks": "received_at", "episode_ticks": "received_at",
+                    "episode_recordings": "started_at", "pair_snapshots": "seen_at"}
 
 
 def bench_summary(db: sqlite3.Connection, since: str) -> dict[str, Any]:
@@ -86,35 +87,36 @@ def table_bytes(db: sqlite3.Connection) -> dict[str, int] | None:
 
 
 def storage_summary(db: sqlite3.Connection, days: float = 30.0) -> dict[str, Any]:
-    """Returns rows, bytes, the recorded span and a days-long projection per recording table."""
+    """Returns rows, bytes, the recorded span and a days-long projection per recording table.
+
+    Each table is projected over its own span, so a table that replaced another one is not
+    diluted by the older table's history.
+    """
     sizes = table_bytes(db) or {}
-    first, last = db.execute("SELECT MIN(received_at), MAX(received_at) FROM episode_ticks"
-                             ).fetchone()
-    span_days = 0.0
-    if first and last:
-        span_days = (datetime.fromisoformat(last) - datetime.fromisoformat(first)
-                     ).total_seconds() / 86400
     tables = {}
-    for t in RECORDING_TABLES:
-        rows = db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+    for t, column in RECORDING_TABLES.items():
+        rows, first, last = db.execute(
+            f"SELECT COUNT(*), MIN({column}), MAX({column}) FROM {t}").fetchone()
+        span = 0.0
+        if first and last:
+            span = (datetime.fromisoformat(last) - datetime.fromisoformat(first)
+                    ).total_seconds() / 86400
         size = sizes.get(t)
-        per_day = size / span_days if size is not None and span_days > 0 else None
-        tables[t] = {"rows": rows, "bytes": size,
+        per_day = size / span if size is not None and span > 0 else None
+        tables[t] = {"rows": rows, "bytes": size, "span_days": round(span, 3),
                      "bytes_per_row": round(size / rows, 1) if size and rows else None,
                      "projected_bytes": None if per_day is None else int(per_day * days)}
-    return {"span_days": round(span_days, 3), "days": days, "dbstat": bool(sizes),
-            "tables": tables}
+    return {"days": days, "dbstat": bool(sizes), "tables": tables}
 
 
 def render_storage(s: dict[str, Any]) -> str:
     """Returns the storage summary as text."""
-    lines = [f"recorded span: {s['span_days']} days"
-             + ("" if s["dbstat"] else " (this SQLite has no dbstat; bytes unavailable)")]
+    lines = [] if s["dbstat"] else ["(this SQLite has no dbstat; bytes unavailable)"]
     projected = f"MB in {s['days']:g} d"
-    lines.append(f"{'table':<20}{'rows':>12}{'MB':>10}{'B/row':>10}{projected:>14}")
+    lines.append(f"{'table':<20}{'rows':>12}{'MB':>10}{'B/row':>10}{'days':>8}{projected:>14}")
     for t, v in s["tables"].items():
         mb = "-" if v["bytes"] is None else f"{v['bytes'] / 1e6:.2f}"
         proj = "-" if v["projected_bytes"] is None else f"{v['projected_bytes'] / 1e6:.1f}"
         bpr = "-" if v["bytes_per_row"] is None else f"{v['bytes_per_row']:.0f}"
-        lines.append(f"{t:<20}{v['rows']:>12}{mb:>10}{bpr:>10}{proj:>14}")
+        lines.append(f"{t:<20}{v['rows']:>12}{mb:>10}{bpr:>10}{v['span_days']:>8.2f}{proj:>14}")
     return "\n".join(lines)
