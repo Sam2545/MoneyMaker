@@ -456,6 +456,61 @@ def shard_balances_of(balance):
     return shard_balances(balance.raw)
 
 
+def cmd_survival(days: float) -> None:
+    """Prints the latest survival fit per group and how predictions matched outcomes."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.opportunities import iso
+    from moneymaker.survival.engine import EngineConfig
+    from moneymaker.survival.report import calibration_lines, fit_lines, latest_fit
+
+    settings = get_settings()
+    config = EngineConfig(pm_latency_s=settings.survival_pm_latency_ms / 1000,
+                          kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000)
+    store = MatchStore(settings.match_db_path)
+    try:
+        fit_at, rows = latest_fit(store.db)
+        print("\n".join(fit_lines(fit_at, rows, config.horizons, settings.survival_min_at_risk)))
+        since = iso(datetime.now(UTC) - timedelta(days=days))
+        for horizon in config.horizons:
+            print()
+            print("\n".join(calibration_lines(store.db, since, horizon)))
+    finally:
+        store.close()
+
+
+def cmd_survival_bench(hours: float) -> None:
+    """Prints monitor cost per minute with survival recording on and off."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.opportunities import iso
+    from moneymaker.survival.measure import bench_summary, render_bench
+
+    store = MatchStore(get_settings().match_db_path)
+    try:
+        since = iso(datetime.now(UTC) - timedelta(hours=hours))
+        print(render_bench(bench_summary(store.db, since)))
+    finally:
+        store.close()
+
+
+def cmd_survival_storage(days: float) -> None:
+    """Prints rows and bytes of the survival recording tables and a projection."""
+    from moneymaker.config import get_settings
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.survival.measure import render_storage, storage_summary
+
+    store = MatchStore(get_settings().match_db_path)
+    try:
+        print(render_storage(storage_summary(store.db, days)))
+    finally:
+        store.close()
+
+
 def cmd_trades(paper: bool, hours: float) -> None:
     """Prints trade counts, money and fill quality from the live or paper journal."""
     from datetime import UTC, datetime, timedelta
@@ -495,6 +550,74 @@ async def cmd_notify_test() -> None:
     finally:
         await n.aclose()
     print("sent" if ok else "ntfy did not accept the message; check NTFY_TOPIC and the network")
+
+
+class PgRemote:
+    """Adapts a psycopg connection to the sync's executemany / commit interface."""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def executemany(self, query, rows) -> None:
+        with self.conn.cursor() as cur:
+            cur.executemany(query, rows)
+
+    def commit(self) -> None:
+        self.conn.commit()
+
+
+def cmd_sync(check: bool) -> None:
+    """Copies new local records to the online Postgres copy; --check only tests the login."""
+    import sqlite3
+
+    from moneymaker.config import get_settings
+    from moneymaker.monitor import STATUS_PATH
+    from moneymaker.sync import FAIL_ALERT_AFTER, record_failure, record_success, run_sync
+
+    settings = get_settings()
+    if settings.supabase_db_url is None:
+        print("SUPABASE_DB_URL is not set; nothing to sync")
+        return
+    import psycopg
+    from psycopg.types.json import Jsonb
+
+    db = sqlite3.connect(settings.match_db_path, timeout=30)
+    try:
+        with psycopg.connect(settings.supabase_db_url.get_secret_value(), sslmode="require",
+                             connect_timeout=15, prepare_threshold=None) as conn:
+            if check:
+                version = conn.execute("show server_version").fetchone()[0]
+                print(f"connected over TLS to Postgres {version}")
+                return
+            sent = run_sync(db, PgRemote(conn), STATUS_PATH, wrap_json=Jsonb)
+        record_success(db)
+        print("synced " + ", ".join(f"{k} {v}" for k, v in sent.items()))
+    except psycopg.Error as exc:
+        reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
+        failures = record_failure(db, reason)
+        if failures == FAIL_ALERT_AFTER:
+            asyncio.run(alert_sync_failing(reason, failures))
+        raise SystemExit(f"sync failed ({failures} in a row): {reason}") from None
+    finally:
+        db.close()
+
+
+async def alert_sync_failing(reason: str, failures: int) -> None:
+    """Sends an urgent phone alert that the online copy has stopped updating."""
+    from moneymaker.config import get_settings
+    from moneymaker.notify import Notifier
+
+    s = get_settings()
+    if s.ntfy_topic is None:
+        return
+    n = Notifier(s.ntfy_server, s.ntfy_topic.get_secret_value())
+    try:
+        await n.send("MoneyMaker: online sync failing",
+                     f"{failures} syncs in a row failed: {reason}\nLocal records are safe; "
+                     "they will copy once the database accepts writes again.",
+                     tags="warning", urgent=True)
+    finally:
+        await n.aclose()
 
 
 async def cmd_halt(reason: str) -> None:
@@ -611,6 +734,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sub.add_parser("notify-test", help="send a test push notification to NTFY_TOPIC")
 
+    p = sub.add_parser("sync", help="copy new records to the online Postgres copy")
+    p.add_argument("--check", action="store_true", help="only test the database login")
+
     p = sub.add_parser("trades", help="summarize live or paper trades")
     p.add_argument("--paper", action="store_true", help="read the paper_trades table")
     p.add_argument("--hours", type=float, default=24)
@@ -644,6 +770,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--duration-s", type=float, help="stop after this many seconds")
     p.add_argument("--log-dir", type=Path, default=Path("data/logs"),
                    help="directory for the daily opportunity summaries")
+
+    p = sub.add_parser("survival", help="latest survival fit and prediction calibration")
+    p.add_argument("--days", type=float, default=7.0, help="days of predictions to score")
+
+    p = sub.add_parser("survival-bench",
+                       help="compare monitor cost with survival recording on and off")
+    p.add_argument("--hours", type=float, default=24.0)
+
+    p = sub.add_parser("survival-storage", help="size of the survival recording tables")
+    p.add_argument("--days", type=float, default=30.0, help="days to project growth over")
 
     p = sub.add_parser("opportunities", help="summarize recorded opportunity episodes")
     p.add_argument("--hours", type=float, default=24.0)
@@ -689,6 +825,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "kalshi-transfer":
             asyncio.run(cmd_kalshi_transfer(args.amount, args.source, args.destination,
                                             args.yes))
+        elif args.cmd == "sync":
+            cmd_sync(args.check)
         elif args.cmd == "notify-test":
             asyncio.run(cmd_notify_test())
         elif args.cmd == "trades":
@@ -724,6 +862,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.scope, include=args.include, refresh_min=args.refresh_min,
                 duration_s=args.duration_s, log_dir=args.log_dir,
             ))
+        elif args.cmd == "survival":
+            cmd_survival(args.days)
+        elif args.cmd == "survival-bench":
+            cmd_survival_bench(args.hours)
+        elif args.cmd == "survival-storage":
+            cmd_survival_storage(args.days)
         elif args.cmd == "opportunities":
             from moneymaker.config import get_settings
             from moneymaker.matching.store import MatchStore

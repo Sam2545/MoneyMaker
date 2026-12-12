@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import statistics
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -27,6 +28,11 @@ LEGEND = (
 )
 
 
+TERMINATIONS = frozenset({"edge_gone", "depth_gone", "market_closed"})
+CENSORINGS = frozenset({"book_unsynced", "price_error", "pair_removed", "shutdown"})
+END_REASONS = TERMINATIONS | CENSORINGS
+
+
 def iso(t: datetime) -> str:
     """Returns a UTC datetime as an ISO-8601 string with millisecond precision."""
     return t.isoformat(timespec="milliseconds")
@@ -35,6 +41,18 @@ def iso(t: datetime) -> str:
 def is_live(edge: Edge | None) -> bool:
     """Returns True when an edge sizes at least one contract with positive net dollars."""
     return edge is not None and edge.contracts >= ONE and edge.net > 0
+
+
+def lapse_reason(edge: Edge | None) -> str:
+    """Returns why a priced edge is not live.
+
+    depth_gone when the best levels still cross after fees, or a book side is empty, but the
+    edge sizes under one contract; edge_gone otherwise.
+    """
+    if edge is not None and edge.contracts < ONE and edge.net >= 0 and (
+            edge.top_marginal is None or edge.top_marginal > 0):
+        return "depth_gone"
+    return "edge_gone"
 
 
 @dataclass(frozen=True)
@@ -71,10 +89,21 @@ class Episode:
     open_leg: LegTiming | None = None
     other_leg: LegTiming | None = None
     close_leg: LegTiming | None = None
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex)
+    session_uid: str | None = None
+    end_reason: str | None = None
+    horizon: str | None = None
+    seconds_to_close: float | None = None
+    open_cents: float | None = None
+    open_contracts: float | None = None
+    record_status: str = "not_recorded"
 
     def observe(self, edge: Edge) -> None:
-        """Folds one live edge into the episode's maxima."""
+        """Folds one live edge into the episode's maxima, keeping the first edge's size."""
         self.updates += 1
+        if self.updates == 1:
+            self.open_cents = float(edge.net_per_contract) * 100
+            self.open_contracts = float(edge.contracts)
         self.max_cents_per_contract = max(
             self.max_cents_per_contract, float(edge.net_per_contract) * 100
         )
@@ -105,6 +134,12 @@ class Episode:
             "close_leg": self.close_leg.venue if self.close_leg else None,
             "close_exchange_at": iso_or_none(self.close_leg and self.close_leg.exchange_at),
             "close_received_at": iso_or_none(self.close_leg and self.close_leg.received_at),
+            "episode_uid": self.uid, "session_uid": self.session_uid,
+            "end_reason": self.end_reason,
+            "censored": None if self.end_reason is None else int(self.end_reason in CENSORINGS),
+            "horizon": self.horizon, "seconds_to_close": self.seconds_to_close,
+            "open_cents": self.open_cents, "open_contracts": self.open_contracts,
+            "record_status": self.record_status,
         }
 
 
@@ -114,49 +149,63 @@ PairKey = tuple[str, str]
 class EpisodeTracker:
     """Opens an episode when a pair's edge turns live and closes it when the edge stops."""
 
-    def __init__(self, on_close: Callable[[Episode], None]) -> None:
-        """Stores the callback that receives each closed episode."""
+    def __init__(self, on_close: Callable[[Episode], None], session_uid: str | None = None
+                 ) -> None:
+        """Stores the callback that receives each closed episode and the collector session."""
         self.on_close = on_close
+        self.session_uid = session_uid
         self.open: dict[PairKey, Episode] = {}
         self.closed = 0
 
     def update(
         self, key: PairKey, edge: Edge | None, now: datetime, *, asset: str = "",
         template: str = "", trigger: LegTiming | None = None, other: LegTiming | None = None,
+        reason: str | None = None, closes_at: datetime | None = None,
+        horizon: Callable[[float | None], str] | None = None,
     ) -> None:
         """Feeds one recomputed edge for a pair, opening, extending or closing its episode.
 
         trigger is the leg whose book update caused this evaluation and other is the opposite
-        leg; both are recorded when the episode opens, and trigger when it closes.
+        leg; both are recorded when the episode opens, and trigger when it closes. reason is
+        why edge could not be priced (book_unsynced, market_closed, price_error); without it a
+        lapsed edge ends as edge_gone or depth_gone. closes_at is the pair's earlier close
+        time, and horizon names the class for the seconds left, both recorded at open.
         """
         episode = self.open.get(key)
         if is_live(edge):
             assert edge is not None
             if episode is None:
+                left = None if closes_at is None else (closes_at - now).total_seconds()
                 episode = self.open[key] = Episode(
-                    key[0], key[1], asset, template, now, open_leg=trigger, other_leg=other
+                    key[0], key[1], asset, template, now, open_leg=trigger, other_leg=other,
+                    session_uid=self.session_uid, seconds_to_close=left,
+                    horizon=None if horizon is None else horizon(left),
                 )
             episode.observe(edge)
         elif episode is not None:
-            self.close(key, now, trigger)
+            self.close(key, now, trigger, reason or lapse_reason(edge))
 
-    def close(self, key: PairKey, now: datetime, trigger: LegTiming | None = None) -> None:
-        """Closes a pair's open episode at now, if any, and hands it to the callback.
+    def close(self, key: PairKey, now: datetime, trigger: LegTiming | None = None,
+              reason: str = "pair_removed") -> None:
+        """Closes a pair's open episode at now with reason, if any, and hands it to the callback.
 
         trigger is the leg update that ended it, or None for sweeps, dropped pairs and shutdown.
         """
+        if reason not in END_REASONS:
+            raise ValueError(f"unknown end reason {reason!r}")
         episode = self.open.pop(key, None)
         if episode is None:
             return
         episode.ended_at = now
         episode.close_leg = trigger
+        episode.end_reason = reason
         self.closed += 1
         self.on_close(episode)
 
-    def close_all(self, now: datetime) -> None:
-        """Closes every open episode at now."""
+    def close_all(self, now: datetime, reason: str = "shutdown") -> None:
+        """Closes every open episode at now with reason."""
         for key in list(self.open):
-            self.close(key, now)
+            self.close(key, now, reason=reason)
 
 
 def bucket(duration_s: float) -> str:

@@ -182,6 +182,56 @@ pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each 5-mi
 `monitor.refresh_timing` with every step in milliseconds and `blocking_ms`, the steps that hold
 the event loop (`fetch_ms` is mostly network waiting and does not).
 
+## Survival recording (research only)
+
+```bash
+SURVIVAL_ENGINE=on uv run moneymaker monitor --scope crypto --match "btc|bitcoin|eth|sol|xrp"
+uv run moneymaker survival-bench --hours 24      # monitor cost with recording on vs off
+uv run moneymaker survival-storage               # rows and bytes of the recording tables
+uv run moneymaker survival --days 7              # latest fit per group and prediction calibration
+```
+
+With `SURVIVAL_ENGINE=on`, the monitor records the top `SURVIVAL_BOOK_DEPTH` (5) levels of both
+books for every 15-minute episode, from its open until 2.6 s after it ends (at most 7.6 s), into
+`episode_ticks`, for the threshold research in [docs/SURVIVAL.md](docs/SURVIVAL.md). It also
+refits Kaplan-Meier survival curves of 15-minute episodes every hour and, for each open one at
+fixed ages, records the predicted chance it lasts the PM leg (0.25 s) and both legs (0.35 s)
+next to what actually happened.
+`alternate` switches recording on and off every `SURVIVAL_ALTERNATE_MIN` (60) minutes, so
+`survival-bench` can compare the two. Rows go through a bounded queue to a writer thread with
+its own SQLite connection, and none of this changes what the monitor or paper trader do. The
+recording tables stay local and are not copied to Supabase.
+
+## Online copy (Supabase)
+
+`moneymaker sync` copies new episodes, paper and live trades, and each status summary to a
+Supabase Postgres database; the launchd job `com.moneymaker.sync` runs it every 5 minutes and
+does nothing until `SUPABASE_DB_URL` is set. The mini's SQLite database stays the source of
+truth: rows copy by local id with inserts that skip rows already there, so a failed or repeated
+run never loses or duplicates anything, and three failed runs in a row send an urgent ntfy alert.
+
+One-time setup:
+1. Supabase → Account → Security: turn on two-factor login.
+2. Make a password for the writer account on the mini:
+   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+3. Supabase → SQL Editor: paste `deploy/supabase/schema.sql`, replace
+   `REPLACE_WITH_A_LONG_RANDOM_PASSWORD` with that password **in the editor only**, and run it.
+   It creates the private `moneymaker` schema (not served by Supabase's auto-generated API),
+   the tables with row-level security, and `mm_writer`, which can only insert rows.
+4. Supabase → **Connect** → Session pooler: copy the connection string, change the username
+   from `postgres.<ref>` to `mm_writer.<ref>`, and put the writer password in place of
+   `[YOUR-DATABASE-PASSWORD]`. Add it to the mini's `.env` as `SUPABASE_DB_URL=...` (never to
+   git or chat).
+5. On the mini: `uv run moneymaker sync --check` (should say it connected over TLS), then
+   `uv run moneymaker sync` for the first copy and `scripts/install_launchd.sh install`.
+
+After pulling a version that adds tables or columns, rerun `deploy/supabase/schema.sql` in the
+SQL editor (it only adds what is missing) before restarting the monitor and sync, or the sync
+fails on the new columns until you do.
+
+Browse it from any computer in Supabase's Table Editor: pick schema `moneymaker`. The database
+accepts logins from any IP, so the writer password and your Supabase login are what protect it.
+
 ## Running on a Mac mini
 
 The Mac mini is the main host. It runs three LaunchAgents, started at login:
