@@ -153,7 +153,8 @@ uv run moneymaker trades --paper --hours 24
 With `AUTO_TRADING=paper` (in `.env` for the launchd monitor) the monitor hands every live edge
 to the executor once its episode has lasted `PAPER_MIN_SIGNAL_AGE_S` (default 2 s), at most once
 per episode and one trade at a time per market. Orders go to simulated venues that wait
-`PAPER_LATENCY_MS` (default 300) and then fill against the live book as it is at that moment,
+`PAPER_PM_LATENCY_MS` (default 200) or `PAPER_KALSHI_LATENCY_MS` (default 100), the measured
+`test-order` medians rounded up to 50 ms, and then fill against the live book as it is at that moment,
 using at most half of each level, with fees from the same model as the monitor. Hand-approved
 and auto-approved pairs trade, under the pilot limits otherwise. Nothing is sent to either
 exchange. Trades go to the `paper_trades` table, and paper halts write `data/HALT.paper`, which

@@ -555,3 +555,15 @@ def test_status_lines_include_paper_results(tmp_path):
     write_status(path, lines)
     assert path.read_text().splitlines() == lines
     assert isinstance(store.db, sqlite3.Connection)
+
+
+def test_paper_trader_waits_each_venues_own_latency():
+    from moneymaker.config import Settings
+    from moneymaker.monitor import attach_paper_trader
+
+    store = MatchStore(":memory:")
+    mon = Monitor(store, clock=Clock())
+    settings = Settings(_env_file=None, paper_pm_latency_ms=200, paper_kalshi_latency_ms=100)
+    trader = attach_paper_trader(mon, store, settings)
+    assert trader.sim[Venue.POLYMARKET_US].latency_s == 0.2
+    assert trader.sim[Venue.KALSHI].latency_s == 0.1

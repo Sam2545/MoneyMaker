@@ -33,7 +33,8 @@ class Settings(BaseSettings):
     pm_short_price_verified: bool = False
     fees_verified: bool = False
     auto_trading: Literal["off", "paper"] = "off"
-    paper_latency_ms: float = 300.0
+    paper_pm_latency_ms: float = 200.0
+    paper_kalshi_latency_ms: float = 100.0
     paper_cash: Decimal = Decimal(1000)
     paper_min_signal_age_s: float = 2.0
     ntfy_topic: SecretStr | None = None

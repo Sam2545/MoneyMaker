@@ -27,9 +27,9 @@ Entering at age `a`:
 
 Below, `l1 = pm`, `l2 = pm + kalshi` and `l3 = 2 * pm + kalshi` (in seconds). Each research
 run also reports `V(a)` at the slowest measured round trips, rounded up the same way (PM 400 ms,
-Kalshi 200 ms), as a stress case. The paper trader keeps `PAPER_LATENCY_MS = 300`, so a 2 s
-paper trade is about 0.25 s more pessimistic than the engine's `a = 2.00`; compare the two with
-that in mind.
+Kalshi 200 ms), as a stress case. The paper trader waits `PAPER_PM_LATENCY_MS = 200` then
+`PAPER_KALSHI_LATENCY_MS = 100`, so its 0.30 s per pair is 0.05 s faster than the engine's
+`l2 = 0.35`; compare the two with that in mind.
 
 ## 2. Statistics
 
