@@ -1,13 +1,15 @@
 #!/bin/bash
 # Manages the MoneyMaker LaunchAgents: the monitor, a nightly database snapshot, a
-# once-a-minute heartbeat check and a 5-minute copy to the online database (a no-op until
-# SUPABASE_DB_URL is set). Commands: install, uninstall, status, render DIR.
+# once-a-minute heartbeat check, a 5-minute copy to the online database (a no-op until
+# SUPABASE_DB_URL is set) and an hourly order-latency probe, the only job allowed to place
+# real orders: 10 resting $0.01 buys per venue, each cancelled.
+# Commands: install, uninstall, status, render DIR.
 # The AI discovery pipeline (moneymaker match) is not scheduled; run it manually.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="com.moneymaker"
-JOBS=(monitor backup healthcheck sync)
+JOBS=(monitor backup healthcheck sync latency)
 AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 MATCH="btc|bitcoin|eth|sol|xrp"
@@ -82,8 +84,25 @@ $(strings /bin/bash "$REPO/scripts/run_job.sh" sync)
     <integer>300</integer>
 EOF
             ;;
+        latency)
+            cat <<EOF
+    <key>ProgramArguments</key>
+    <array>
+$(strings /bin/bash "$REPO/scripts/run_job.sh" latency-probe --orders 10)
+    </array>
+    <key>StartInterval</key>
+    <integer>3600</integer>
+EOF
+            ;;
         *) echo "unknown job $1" >&2; exit 2 ;;
     esac
+}
+
+# Prints extra environment entries for job $1. Only the latency probe may place orders.
+job_env() {
+    if [ "$1" = latency ]; then
+        printf '        <key>LIVE_TRADING</key>\n        <string>true</string>\n'
+    fi
 }
 
 # Prints the LaunchAgent plist of job $1.
@@ -103,6 +122,7 @@ $(job_keys "$job")
     <dict>
         <key>PATH</key>
         <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+$(job_env "$job")
     </dict>
     <key>WorkingDirectory</key>
     <string>${repo}</string>

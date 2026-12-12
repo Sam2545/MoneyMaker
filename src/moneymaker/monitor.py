@@ -172,6 +172,7 @@ class Monitor:
         self.book_samples: list[float] = []
         self.status_path = STATUS_PATH
         self.paper_active = False
+        self.paper_latency_ms: dict[Venue, float] = {}
         self.started_at = clock()
 
     def _store_episode(self, episode: Episode) -> None:
@@ -498,8 +499,11 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
         db = monitor.store.db
         s = summarize_trades(db, "paper_trades", monitor.started_at)
         traded = s["trades"] - s["by_status"].get("refused", 0)
+        lat = monitor.paper_latency_ms
+        delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms"
+                 if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
         lines.append(f"paper since start {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
-                     f"net ${s['net']:,.2f} vs expected ${s['expected_net']:,.2f}")
+                     f"net ${s['net']:,.2f} vs expected ${s['expected_net']:,.2f}{delay}")
         p = summarize_trades(db, "paper_trades", at - timedelta(hours=24))
         comp = "-" if p["completion"] is None else f"{p['completion'] * 100:.0f}%"
         counts = ", ".join(f"{k} {v}" for k, v in sorted(p["by_status"].items())) or "none"
@@ -533,6 +537,28 @@ def cost_fields(monitor: Monitor, updates: int, cpu_s: float) -> dict[str, float
     }
 
 
+def apply_probed_latency(monitor: Monitor, trader, db, now: datetime) -> None:
+    """Sets each simulated venue's delay from its newest latency probe, if one is recent.
+
+    Venues without a probe in the last few hours keep their current delay, which starts at the
+    PAPER_PM_LATENCY_MS / PAPER_KALSHI_LATENCY_MS settings.
+    """
+    from moneymaker.latency_probe import latest_paper_ms
+
+    try:
+        probed = latest_paper_ms(db, now)
+    except Exception as exc:
+        log.warning("monitor.latency_probe_read_failed", error=repr(exc)[:300])
+        return
+    for venue, ms in probed.items():
+        sim = trader.sim.get(venue)
+        if sim is not None and sim.latency_s != ms / 1000:
+            log.info("monitor.paper_latency", venue=venue.value,
+                     old_ms=round(sim.latency_s * 1000), new_ms=ms)
+            sim.latency_s = ms / 1000
+            monitor.paper_latency_ms[venue] = ms
+
+
 def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings):
     """Connects a paper AutoTrader to the monitor's live edges and books.
 
@@ -563,6 +589,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets)
     monitor.on_edge = trader.on_edge
     monitor.paper_active = True
+    monitor.paper_latency_ms = {v: s.latency_s * 1000 for v, s in sim.items()}
+    apply_probed_latency(monitor, trader, store.db, datetime.now(UTC))
     log.info("monitor.paper_trading", pm_latency_ms=settings.paper_pm_latency_ms,
              kalshi_latency_ms=settings.paper_kalshi_latency_ms,
              cash=str(settings.paper_cash))
@@ -718,6 +746,8 @@ async def run_monitor(
                      resubscribed=restarted, matcher_s=round(run.elapsed_s, 1))
         except Exception as exc:
             log.warning("monitor.refresh_failed", error=repr(exc)[:300])
+        if paper is not None:
+            apply_probed_latency(monitor, paper, store.db, datetime.now(UTC))
         try:
             monitor.write_summary(datetime.now(UTC))
         except OSError as exc:
