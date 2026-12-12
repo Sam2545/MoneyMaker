@@ -552,6 +552,59 @@ async def cmd_notify_test() -> None:
     print("sent" if ok else "ntfy did not accept the message; check NTFY_TOPIC and the network")
 
 
+async def cmd_latency_probe(orders: int) -> None:
+    """Times orders resting $0.01 buys on each venue and stores each venue's median round trip.
+
+    Every order is cancelled; any failure sends an urgent phone alert and exits non-zero.
+    """
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from moneymaker.config import get_settings
+    from moneymaker.latency_probe import (
+        candidate_ids,
+        candidate_pairs,
+        last_markets,
+        pick_market,
+        probe_venue,
+        save,
+    )
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.notify import Notifier
+
+    settings = get_settings()
+    store = MatchStore(settings.match_db_path)
+    clients = {Venue.KALSHI: KalshiClient(), Venue.POLYMARKET_US: PolymarketUSClient()}
+    try:
+        pairs = candidate_pairs(store.db, datetime.now(UTC))
+        last = last_markets(store.db)
+        chosen: str | None = None
+        for venue, client in clients.items():
+            ids = candidate_ids(venue, pairs, last.get(venue), chosen)
+            market_id = await pick_market(client, venue, ids)
+            chosen = market_id
+            if venue is Venue.KALSHI:
+                await require_kalshi_shard_cash(client, market_id, Decimal("0.01"))
+            summary = await probe_venue(client, venue, market_id, orders)
+            save(store.db, summary, datetime.now(UTC))
+            print(f"{venue.value} {market_id}: {len(summary.rtts_ms)} orders, median "
+                  f"{summary.median_ms:.1f} ms, mean {summary.mean_ms:.1f} ms, max "
+                  f"{max(summary.rtts_ms):.1f} ms -> paper {summary.paper_ms} ms")
+    except (Exception, SystemExit) as exc:
+        if settings.ntfy_topic is not None:
+            n = Notifier(settings.ntfy_server, settings.ntfy_topic.get_secret_value())
+            try:
+                await n.send("MoneyMaker latency probe failed", str(exc)[:500],
+                             tags="warning", urgent=True)
+            finally:
+                await n.aclose()
+        raise
+    finally:
+        for client in clients.values():
+            await client.aclose()
+        store.close()
+
+
 class PgRemote:
     """Adapts a psycopg connection to the sync's executemany / commit interface."""
 
@@ -734,6 +787,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sub.add_parser("notify-test", help="send a test push notification to NTFY_TOPIC")
 
+    p = sub.add_parser("latency-probe",
+                       help="time resting $0.01 orders on each venue and store the medians")
+    p.add_argument("--orders", type=int, default=10, help="orders per venue (1-20)")
+
     p = sub.add_parser("sync", help="copy new records to the online Postgres copy")
     p.add_argument("--check", action="store_true", help="only test the database login")
 
@@ -827,6 +884,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                                             args.yes))
         elif args.cmd == "sync":
             cmd_sync(args.check)
+        elif args.cmd == "latency-probe":
+            asyncio.run(cmd_latency_probe(max(1, min(args.orders, 20))))
         elif args.cmd == "notify-test":
             asyncio.run(cmd_notify_test())
         elif args.cmd == "trades":
