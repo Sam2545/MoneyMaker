@@ -609,7 +609,8 @@ def attach_survival_recorder(monitor: Monitor, settings: Settings, session_uid: 
         pm_latency_s=settings.survival_pm_latency_ms / 1000,
         kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000,
         recovery_s=settings.survival_recovery_s, keep_min_s=settings.survival_keep_min_s,
-        short_sample=settings.survival_short_sample, queue_max=settings.survival_queue_max)
+        short_sample=settings.survival_short_sample, tick_ms=settings.survival_tick_ms,
+        queue_max=settings.survival_queue_max)
     recorder = SurvivalRecorder(session_uid, TickWriter(settings.match_db_path), config,
                                 fee_model=lambda: monitor.fee_model)
     monitor.evaluate_listeners.append(recorder.on_evaluate)

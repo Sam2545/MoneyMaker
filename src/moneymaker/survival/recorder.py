@@ -9,6 +9,9 @@ share the rows in pair_ticks, and each episode_recordings row gives the window o
 that belongs to it. A tick waits in memory until every recording whose window covers it has
 finished; it is written when at least one of them is kept. Recordings of episodes that end
 before keep_min_s are kept only for a short_sample share of them, picked by their uid.
+
+A pair's tape holds at most one row per tick_ms slot: a later state in the same slot replaces
+the earlier one, except that the states at an episode's open and close are always kept.
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ class RecorderConfig:
     recovery_s: float = 2.0
     keep_min_s: float = 0.25
     short_sample: float = 0.10
+    tick_ms: float = 10.0
     queue_max: int = 50_000
     flush_s: float = 1.0
 
@@ -76,7 +80,8 @@ class RecorderConfig:
         return {"book_depth": self.book_depth, "max_age_s": self.max_age_s,
                 "pm_latency_s": self.pm_latency_s, "kalshi_latency_s": self.kalshi_latency_s,
                 "recovery_s": self.recovery_s, "keep_min_s": self.keep_min_s,
-                "short_sample": self.short_sample, "queue_max": self.queue_max,
+                "short_sample": self.short_sample, "tick_ms": self.tick_ms,
+                "queue_max": self.queue_max,
                 "flush_s": self.flush_s, "post_s": self.post_s, "record_s": self.record_s}
 
 
@@ -113,6 +118,8 @@ class Tape:
 
     last: tuple | None = None
     pending: list[tuple[tuple, list[Recording]]] = field(default_factory=list)
+    slot: int | None = None
+    pinned: bool = False
 
 
 def sampled(uid: str, share: float) -> bool:
@@ -240,6 +247,7 @@ class SurvivalRecorder:
     seq: int = 0
     ticks: int = 0
     written: int = 0
+    coalesced: int = 0
     dropped: int = 0
     skipped: int = 0
     in_flight: int = 0
@@ -278,9 +286,10 @@ class SurvivalRecorder:
         tape = self.tapes.setdefault(pair.key, Tape())
         if state != tape.last or started:
             tape.last = state
-            self._tape(tape, (self.session_uid, self._next_seq(), pair.key[0], pair.key[1],
+            pin = started or any(rec.ended_at == now for rec in covers)
+            self._tape(tape, (self.session_uid, 0, pair.key[0], pair.key[1],
                               now, trigger, edge.label if live else None, net,
-                              float(edge.contracts) if live else None, k, p), covers)
+                              float(edge.contracts) if live else None, k, p), covers, now, pin)
         self.spent.append(time.perf_counter() - t0)
 
     def on_close(self, episode: Episode) -> None:
@@ -346,8 +355,23 @@ class SurvivalRecorder:
         if not waiting and key not in self.recordings:
             del self.tapes[key]
 
-    def _tape(self, tape: Tape, tick: tuple, covers: list[Recording]) -> None:
-        """Holds a tick until its recordings are decided, or drops it when memory is full."""
+    def _tape(self, tape: Tape, tick: tuple, covers: list[Recording], now: datetime,
+              pin: bool) -> None:
+        """Holds a tick until its recordings are decided, or drops it when memory is full.
+
+        A tick in the same tick_ms slot as the tape's last held tick, with the same covering
+        recordings, replaces it unless either is pinned.
+        """
+        ms = self.config.tick_ms
+        slot = int(now.timestamp() * 1000 // ms) if ms > 0 else None
+        last = tape.pending[-1] if tape.pending else None
+        if (slot is not None and last is not None and slot == tape.slot and not tape.pinned
+                and not pin and last[1] == covers):
+            tape.pending[-1] = ((tick[0], last[0][1], *tick[2:]), covers)
+            self.coalesced += 1
+            return
+        tape.slot, tape.pinned = slot, pin
+        tick = (tick[0], self._next_seq(), *tick[2:])
         if self.buffered + len(self.queue) + self.in_flight >= self.config.queue_max:
             for rec in covers:
                 rec.dropped += 1
@@ -423,6 +447,7 @@ class SurvivalRecorder:
         out = {
             "survival_active": self.active, "survival_ticks": self.ticks,
             "survival_written": self.written, "survival_skipped": self.skipped,
+            "survival_coalesced": self.coalesced,
             "survival_dropped": self.dropped, "survival_buffered": self.buffered,
             "survival_queue": len(self.queue), "survival_recording": len(self.by_uid),
             "survival_write_ms": round(self.write_s * 1000, 1),
