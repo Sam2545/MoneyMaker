@@ -387,7 +387,7 @@ whose close times have not passed. Implications are priced only in their safe di
   slippage, capital-days used, and annualized return. **Exit criterion:** ≥ 2 weeks with positive
   net P&L after fees and ≥ 90% second-leg completion before any live trading.
 
-**Implemented (`execution/paper.py`, 2026-12-02).** `SimulatedVenue` sleeps `PAPER_LATENCY_MS`
+**Implemented (`execution/paper.py`, 2026-12-02).** `SimulatedVenue` sleeps its venue's paper latency
 and fills IOCs against the live book at that moment, half of each visible level, so the same
 executor code runs paper and live. `AutoTrader` trades each opportunity episode at most once,
 after `PAPER_MIN_SIGNAL_AGE_S`, one trade at a time per market, because simulated fills do not

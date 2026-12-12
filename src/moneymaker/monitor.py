@@ -529,7 +529,7 @@ def cost_fields(monitor: Monitor, updates: int, cpu_s: float) -> dict[str, float
 def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings):
     """Connects a paper AutoTrader to the monitor's live edges and books.
 
-    Simulated fills use the monitor's books after paper_latency_ms, trades go to the
+    Simulated fills use the monitor's books after that venue's paper latency, trades go to the
     paper_trades table, and paper halts use data/HALT.paper so they never block live trading.
     """
     from moneymaker.execution.executor import Executor
@@ -543,8 +543,9 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
                         min_signal_age_s=settings.paper_min_signal_age_s)
     sim = {
         v: SimulatedVenue(v, monitor.book_for, monitor.market_for, lambda: monitor.fee_model,
-                          latency_s=settings.paper_latency_ms / 1000, cash=settings.paper_cash)
-        for v in (Venue.KALSHI, Venue.POLYMARKET_US)
+                          latency_s=ms / 1000, cash=settings.paper_cash)
+        for v, ms in ((Venue.KALSHI, settings.paper_kalshi_latency_ms),
+                      (Venue.POLYMARKET_US, settings.paper_pm_latency_ms))
     }
     budgets = HorizonBudgets()
     treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
@@ -555,7 +556,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets)
     monitor.on_edge = trader.on_edge
     monitor.paper_active = True
-    log.info("monitor.paper_trading", latency_ms=settings.paper_latency_ms,
+    log.info("monitor.paper_trading", pm_latency_ms=settings.paper_pm_latency_ms,
+             kalshi_latency_ms=settings.paper_kalshi_latency_ms,
              cash=str(settings.paper_cash))
     return trader
 
@@ -653,7 +655,8 @@ async def run_monitor(
     crashed = store.start_session(session_uid, iso(datetime.now(UTC)), code_version(), {
         "scope": scope, "include": include, "refresh_min": refresh_min,
         "min_edge_per_contract": min_edge_per_contract, "auto_trading": settings.auto_trading,
-        "paper_latency_ms": settings.paper_latency_ms,
+        "paper_pm_latency_ms": settings.paper_pm_latency_ms,
+        "paper_kalshi_latency_ms": settings.paper_kalshi_latency_ms,
         "paper_min_signal_age_s": settings.paper_min_signal_age_s,
         "survival": {k: v for k, v in settings.model_dump().items() if k.startswith("survival_")},
     })
