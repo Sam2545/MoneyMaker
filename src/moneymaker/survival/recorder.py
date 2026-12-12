@@ -1,13 +1,20 @@
 """Passive recording of 15-minute episodes' book states for survival research.
 
-The event loop only snapshots the top levels of both books into a bounded in-memory queue;
+The event loop only snapshots the top levels of both books into bounded in-memory buffers;
 a writer thread with its own SQLite connection turns them into rows. Nothing here places
 orders or changes what the monitor or paper trader do.
+
+Book states are taped once per pair, not once per episode: episodes on one pair that overlap
+share the rows in pair_ticks, and each episode_recordings row gives the window of the tape
+that belongs to it. A tick waits in memory until every recording whose window covers it has
+finished; it is written when at least one of them is kept. Recordings of episodes that end
+before keep_min_s are kept only for a short_sample share of them, picked by their uid.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import heapq
 import json
 import sqlite3
@@ -36,17 +43,21 @@ Levels = tuple[tuple[Decimal, Decimal], ...]
 
 @dataclass(frozen=True)
 class RecorderConfig:
-    """How much of each book to keep, for how long, and how much may wait in memory.
+    """How much of each book to keep, for how long, for which episodes, and how much may wait
+    in memory.
 
     pm_latency_s and kalshi_latency_s are one order's round trip on each venue; the post
-    window after an episode ends covers both legs and an unwind plus recovery_s.
+    window after an episode ends covers both legs and an unwind plus recovery_s. Episodes
+    shorter than keep_min_s keep their ticks only for a short_sample share of them.
     """
 
     book_depth: int = 5
-    max_age_s: float = 5.0
+    max_age_s: float = 30.0
     pm_latency_s: float = 0.25
     kalshi_latency_s: float = 0.10
     recovery_s: float = 2.0
+    keep_min_s: float = 0.25
+    short_sample: float = 0.10
     queue_max: int = 50_000
     flush_s: float = 1.0
 
@@ -64,13 +75,18 @@ class RecorderConfig:
         """Returns every setting, including the derived windows."""
         return {"book_depth": self.book_depth, "max_age_s": self.max_age_s,
                 "pm_latency_s": self.pm_latency_s, "kalshi_latency_s": self.kalshi_latency_s,
-                "recovery_s": self.recovery_s, "queue_max": self.queue_max,
+                "recovery_s": self.recovery_s, "keep_min_s": self.keep_min_s,
+                "short_sample": self.short_sample, "queue_max": self.queue_max,
                 "flush_s": self.flush_s, "post_s": self.post_s, "record_s": self.record_s}
 
 
-@dataclass
+@dataclass(eq=False)
 class Recording:
-    """One episode being recorded: its start, end once known, and what was kept or lost."""
+    """One episode being recorded: its start, end once known, and what was seen or lost.
+
+    ticks counts the pair's ticks inside its window, written or not; kept is decided when
+    the window closes.
+    """
 
     uid: str
     key: tuple[str, str]
@@ -79,14 +95,30 @@ class Recording:
     end_reason: str | None = None
     ticks: int = 0
     dropped: int = 0
-    last: tuple | None = None
     truncated: bool = False
+    kept: bool | None = None
 
     def status(self) -> str:
-        """Returns complete, truncated or overflow for a finished recording."""
+        """Returns skipped, overflow, truncated or complete for a finished recording."""
+        if self.kept is False:
+            return "skipped"
         if self.dropped:
             return "overflow"
         return "truncated" if self.truncated else "complete"
+
+
+@dataclass
+class Tape:
+    """One pair's ticks waiting for the recordings that cover them to be decided."""
+
+    last: tuple | None = None
+    pending: list[tuple[tuple, list[Recording]]] = field(default_factory=list)
+
+
+def sampled(uid: str, share: float) -> bool:
+    """Returns whether uid falls in the given share of uids, the same way on every run."""
+    h = int.from_bytes(hashlib.blake2b(uid.encode(), digest_size=4).digest(), "big")
+    return h < share * 2**32
 
 
 def top(levels: dict[Decimal, Decimal], n: int, best_high: bool) -> Levels:
@@ -145,12 +177,11 @@ class TickWriter:
 
 
 TICK_COLUMNS = (
-    "session_uid", "seq", "episode_uid", "received_at", "offset_ms", "phase", "trigger",
-    "direction", "net_cents", "contracts", "k_synced", "pm_synced", "k_seq", "pm_seq",
-    "k_bids", "k_asks", "pm_bids", "pm_asks", "k_exchange_at", "pm_exchange_at", "k_age_ms",
-    "pm_age_ms",
+    "session_uid", "seq", "kalshi_id", "pm_id", "received_at", "trigger", "direction",
+    "net_cents", "contracts", "k_synced", "pm_synced", "k_seq", "pm_seq", "k_bids", "k_asks",
+    "pm_bids", "pm_asks", "k_exchange_at", "pm_exchange_at", "k_age_ms", "pm_age_ms",
 )
-TICK_SQL = (f"INSERT INTO episode_ticks ({', '.join(TICK_COLUMNS)}) "
+TICK_SQL = (f"INSERT INTO pair_ticks ({', '.join(TICK_COLUMNS)}) "
             f"VALUES ({', '.join('?' * len(TICK_COLUMNS))})")
 RECORDING_SQL = (
     "INSERT OR IGNORE INTO episode_recordings (episode_uid, session_uid, kalshi_id, pm_id, "
@@ -174,23 +205,23 @@ def fee_terms(model: FeeModel | None, pair) -> dict[str, str | None]:
 
 
 def tick_row(t: tuple) -> tuple:
-    """Returns a queued tick as episode_ticks values, converting levels and times."""
-    (session, seq, uid, now, offset_ms, phase, trigger, direction, net_cents, contracts,
-     k, p) = t
-    return (session, seq, uid, iso(now), offset_ms, phase, trigger, direction, net_cents,
-            contracts, int(k[0]), int(p[0]), k[1], p[1], levels_json(k[2]), levels_json(k[3]),
+    """Returns a queued tick as pair_ticks values, converting levels and times."""
+    (session, seq, kalshi_id, pm_id, now, trigger, direction, net_cents, contracts, k, p) = t
+    return (session, seq, kalshi_id, pm_id, iso(now), trigger, direction, net_cents, contracts,
+            int(k[0]), int(p[0]), k[1], p[1], levels_json(k[2]), levels_json(k[3]),
             levels_json(p[2]), levels_json(p[3]), iso_or_none(k[4]), iso_or_none(p[4]),
             age_ms(now, k[5]), age_ms(now, p[5]))
 
 
 @dataclass
 class SurvivalRecorder:
-    """Records book states around 15-minute episodes into episode_ticks.
+    """Records book states around 15-minute episodes into pair_ticks.
 
     Recording starts when a 15-minute episode is seen open and stops post_s after it ends, or
-    record_s after it started. A tick is queued only when a book's sync flag or top levels, or
-    the edge, changed; sequence numbers and timestamps alone do not count. A full
-    queue drops ticks, counted on the recording, which then ends as overflow.
+    record_s after it started. A pair's tick is taken when a book's sync flag or top levels,
+    or the edge, changed, and always when a recording starts; sequence numbers and timestamps
+    alone do not count. Ticks beyond queue_max waiting in memory are dropped, counted on the
+    recordings covering them, which then end as overflow.
     """
 
     session_uid: str
@@ -201,52 +232,55 @@ class SurvivalRecorder:
     recordings: dict[tuple[str, str], list[Recording]] = field(
         default_factory=lambda: defaultdict(list))
     by_uid: dict[str, Recording] = field(default_factory=dict)
+    tapes: dict[tuple[str, str], Tape] = field(default_factory=dict)
+    buffered: int = 0
     queue: list[tuple] = field(default_factory=list)
     other: list[tuple[str, tuple]] = field(default_factory=list)
     snapshotted: set[tuple[str, str]] = field(default_factory=set)
     seq: int = 0
     ticks: int = 0
+    written: int = 0
     dropped: int = 0
+    skipped: int = 0
     in_flight: int = 0
     write_s: float = 0.0
     spent: list[float] = field(default_factory=list)
 
     def on_evaluate(self, pair, edge: Edge | None, kb: OrderBook | None, pb: OrderBook | None,
                     trigger: str | None, now: datetime, episode: Episode | None) -> None:
-        """Starts, extends or ends recordings for pair and queues a tick when its state moved.
+        """Starts, extends or ends recordings for pair and tapes a tick when its state moved.
 
         episode is the pair's open episode after this evaluation, if any.
         """
         if not self.active:
             return
         t0 = time.perf_counter()
-        recs = self.recordings.get(pair.key)
+        started = False
         if (episode is not None and episode.horizon == HORIZON and episode.started_at == now
                 and episode.uid not in self.by_uid):
             rec = Recording(episode.uid, pair.key, episode.started_at)
             episode.record_status = "recorded"
             self.by_uid[rec.uid] = rec
             self.recordings[pair.key].append(rec)
-            recs = self.recordings[pair.key]
             self._snapshot(pair, now)
+            started = True
+        recs = self.recordings.get(pair.key)
         if not recs:
+            return
+        covers = [rec for rec in list(recs) if not self._expired(rec, now)]
+        if not covers:
             return
         k = book_state(kb, self.config.book_depth)
         p = book_state(pb, self.config.book_depth)
         live = edge is not None and edge.contracts > 0
         net = round(float(edge.net_per_contract) * 100, 4) if live else None
         state = (k[0], k[2], k[3], p[0], p[2], p[3], net, edge.contracts if live else None)
-        for rec in list(recs):
-            if self._expired(rec, now):
-                continue
-            if state == rec.last:
-                continue
-            rec.last = state
-            phase = "post" if rec.ended_at is not None else "live"
-            offset = round((now - rec.started_at).total_seconds() * 1000, 3)
-            self._queue(rec, (self.session_uid, self._next_seq(), rec.uid, now, offset, phase,
-                              trigger, edge.label if live else None, net,
-                              float(edge.contracts) if live else None, k, p))
+        tape = self.tapes.setdefault(pair.key, Tape())
+        if state != tape.last or started:
+            tape.last = state
+            self._tape(tape, (self.session_uid, self._next_seq(), pair.key[0], pair.key[1],
+                              now, trigger, edge.label if live else None, net,
+                              float(edge.contracts) if live else None, k, p), covers)
         self.spent.append(time.perf_counter() - t0)
 
     def on_close(self, episode: Episode) -> None:
@@ -276,10 +310,17 @@ class SurvivalRecorder:
         return True
 
     def _finish(self, rec: Recording, until: datetime, status: str | None = None) -> None:
-        """Queues rec's recording row and stops tracking it."""
+        """Decides whether rec's ticks are kept, queues its recording row, stops tracking it
+        and releases the pair's ticks that no open recording still covers."""
+        lasted = ((rec.ended_at or until) - rec.started_at).total_seconds()
+        rec.kept = (lasted >= self.config.keep_min_s
+                    or sampled(rec.uid, self.config.short_sample))
+        if not rec.kept:
+            self.skipped += 1
         self.other.append((RECORDING_SQL, (
             rec.uid, self.session_uid, rec.key[0], rec.key[1], iso(rec.started_at),
-            iso_or_none(rec.ended_at), rec.end_reason, iso(until), status or rec.status(),
+            iso_or_none(rec.ended_at), rec.end_reason, iso(until),
+            rec.status() if status is None or not rec.kept else status,
             rec.ticks, rec.dropped)))
         self.by_uid.pop(rec.uid, None)
         recs = self.recordings.get(rec.key)
@@ -287,15 +328,35 @@ class SurvivalRecorder:
             recs.remove(rec)
             if not recs:
                 del self.recordings[rec.key]
+        self._release(rec.key)
 
-    def _queue(self, rec: Recording, tick: tuple) -> None:
-        """Queues a tick, or counts it as dropped when the queue is full."""
-        if len(self.queue) + self.in_flight >= self.config.queue_max:
-            rec.dropped += 1
+    def _release(self, key: tuple[str, str]) -> None:
+        """Queues the pair's decided ticks that a kept recording covers and forgets the rest."""
+        tape = self.tapes.get(key)
+        if tape is None:
+            return
+        waiting = []
+        for tick, covers in tape.pending:
+            if any(c.kept is None for c in covers):
+                waiting.append((tick, covers))
+            elif any(c.kept for c in covers):
+                self.queue.append(tick)
+        self.buffered -= len(tape.pending) - len(waiting)
+        tape.pending = waiting
+        if not waiting and key not in self.recordings:
+            del self.tapes[key]
+
+    def _tape(self, tape: Tape, tick: tuple, covers: list[Recording]) -> None:
+        """Holds a tick until its recordings are decided, or drops it when memory is full."""
+        if self.buffered + len(self.queue) + self.in_flight >= self.config.queue_max:
+            for rec in covers:
+                rec.dropped += 1
             self.dropped += 1
             return
-        self.queue.append(tick)
-        rec.ticks += 1
+        tape.pending.append((tick, covers))
+        self.buffered += 1
+        for rec in covers:
+            rec.ticks += 1
         self.ticks += 1
 
     def _next_seq(self) -> int:
@@ -316,12 +377,16 @@ class SurvivalRecorder:
             iso_or_none(pair.kalshi.close_time), iso_or_none(pair.pm.close_time),
             json.dumps(fee_terms(self.fee_model(), pair), sort_keys=True))))
 
+    def _finish_all(self, now: datetime) -> None:
+        """Ends every open recording as incomplete."""
+        for key in list(self.recordings):
+            for rec in list(self.recordings[key]):
+                self._finish(rec, now, "incomplete")
+
     def set_active(self, active: bool, now: datetime) -> None:
         """Turns recording on or off; turning it off ends open recordings as incomplete."""
         if self.active and not active:
-            for key in list(self.recordings):
-                for rec in list(self.recordings[key]):
-                    self._finish(rec, now, "incomplete")
+            self._finish_all(now)
         self.active = active
 
     async def flush(self) -> None:
@@ -333,13 +398,10 @@ class SurvivalRecorder:
         self.in_flight = len(ticks)
         try:
             self.write_s += await asyncio.to_thread(self.writer.write, ticks, other)
+            self.written += len(ticks)
         except Exception as exc:
             log.warning("survival.write_failed", ticks=len(ticks), error=repr(exc)[:300])
             self.dropped += len(ticks)
-            for t in ticks:
-                rec = self.by_uid.get(t[2])
-                if rec is not None:
-                    rec.dropped += 1
         finally:
             self.in_flight = 0
 
@@ -351,9 +413,7 @@ class SurvivalRecorder:
 
     async def stop(self, now: datetime) -> None:
         """Finishes every open recording as incomplete, flushes, and closes the writer."""
-        for key in list(self.recordings):
-            for rec in list(self.recordings[key]):
-                self._finish(rec, now, "incomplete")
+        self._finish_all(now)
         await self.flush()
         self.writer.close()
 
@@ -362,8 +422,9 @@ class SurvivalRecorder:
         spent = [s * 1e6 for s in self.spent]
         out = {
             "survival_active": self.active, "survival_ticks": self.ticks,
-            "survival_dropped": self.dropped, "survival_queue": len(self.queue),
-            "survival_recording": len(self.by_uid),
+            "survival_written": self.written, "survival_skipped": self.skipped,
+            "survival_dropped": self.dropped, "survival_buffered": self.buffered,
+            "survival_queue": len(self.queue), "survival_recording": len(self.by_uid),
             "survival_write_ms": round(self.write_s * 1000, 1),
             "survival_us_p95": round(percentile(spent, 0.95), 1) if spent else 0.0,
             "survival_us_p99": round(percentile(spent, 0.99), 1) if spent else 0.0,

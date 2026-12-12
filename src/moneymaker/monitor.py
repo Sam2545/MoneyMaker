@@ -605,10 +605,11 @@ def attach_survival_recorder(monitor: Monitor, settings: Settings, session_uid: 
     from moneymaker.survival.recorder import RecorderConfig, SurvivalRecorder, TickWriter
 
     config = RecorderConfig(
-        book_depth=settings.survival_book_depth, max_age_s=settings.survival_max_age_s,
+        book_depth=settings.survival_book_depth, max_age_s=settings.survival_record_age_s,
         pm_latency_s=settings.survival_pm_latency_ms / 1000,
         kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000,
-        recovery_s=settings.survival_recovery_s, queue_max=settings.survival_queue_max)
+        recovery_s=settings.survival_recovery_s, keep_min_s=settings.survival_keep_min_s,
+        short_sample=settings.survival_short_sample, queue_max=settings.survival_queue_max)
     recorder = SurvivalRecorder(session_uid, TickWriter(settings.match_db_path), config,
                                 fee_model=lambda: monitor.fee_model)
     monitor.evaluate_listeners.append(recorder.on_evaluate)

@@ -203,8 +203,12 @@ uv run moneymaker survival --days 7              # latest fit per group and pred
 ```
 
 With `SURVIVAL_ENGINE=on`, the monitor records the top `SURVIVAL_BOOK_DEPTH` (5) levels of both
-books for every 15-minute episode, from its open until 2.6 s after it ends (at most 7.6 s), into
-`episode_ticks`, for the threshold research in [docs/SURVIVAL.md](docs/SURVIVAL.md). It also
+books for every 15-minute episode, from its open until 2.6 s after it ends (at most
+`SURVIVAL_RECORD_AGE_S` (30) s plus 2.6 s), into `pair_ticks`, for the threshold research in
+[docs/SURVIVAL.md](docs/SURVIVAL.md). Each pair's book states are written once even when its
+episodes overlap. Episodes that end within `SURVIVAL_KEEP_MIN_S` (0.25 s) keep their rows only
+for a `SURVIVAL_SHORT_SAMPLE` (10%) sample; the rest are listed in `episode_recordings` as
+`skipped`. Rows recorded before this change are in `episode_ticks`, one copy per episode. It also
 refits Kaplan-Meier survival curves of 15-minute episodes every hour and, for each open one at
 fixed ages, records the predicted chance it lasts the PM leg (0.25 s) and both legs (0.35 s)
 next to what actually happened.

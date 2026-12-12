@@ -200,6 +200,8 @@ As in 2.1, with `censored` stored on the episode.
   ends:
   - `complete`
   - `truncated`: hit `SURVIVAL_RECORD_S`
+  - `skipped`: ended within `SURVIVAL_KEEP_MIN_S` and not in the `SURVIVAL_SHORT_SAMPLE`;
+    its ticks are not kept (unless a kept episode on the same pair covers them)
   - `overflow`: ticks dropped
   - `incomplete`: shutdown or pause during the window
 - A recorded episode with no `episode_recordings` row (crash, or a lost write) counts as
@@ -213,15 +215,27 @@ As in 2.1, with `censored` stored on the episode.
 - Each leg stores its top `SURVIVAL_BOOK_DEPTH` levels (default 5) of YES bids and YES asks,
   which cover both buy and unwind on either side. It also stores its `synced` flag, sequence
   number, exchange time and quote age.
-- Each tick runs from open to `min(end + SURVIVAL_POST_S, open + SURVIVAL_RECORD_S)`:
-  - `SURVIVAL_MAX_AGE_S = 5.0` (largest candidate entry)
+- An episode's window runs from open to `min(end + SURVIVAL_POST_S, open + SURVIVAL_RECORD_S)`:
+  - `SURVIVAL_RECORD_AGE_S = 30.0` (the recorder's own cap; the engine's
+    `SURVIVAL_MAX_AGE_S = 5.0` still bounds candidate entries and the fit)
   - `SURVIVAL_POST_S = l3 + 2.0` (both legs and the unwind, plus recovery)
-  - `SURVIVAL_RECORD_S = SURVIVAL_MAX_AGE_S + SURVIVAL_POST_S`
+  - `SURVIVAL_RECORD_S = SURVIVAL_RECORD_AGE_S + SURVIVAL_POST_S`
+- Ticks are taped per pair in `pair_ticks`, not per episode: when windows on one pair overlap
+  (short episodes often reopen within the post window), each book state is one row. An
+  episode's rows are the pair's rows with `received_at` from its `started_at` to its
+  `recorded_until`. A tick is also taken when an episode opens, so every window starts with a
+  row. `episode_ticks` holds the rows from before this change, one copy per episode.
+- Ticks wait in memory until every episode whose window covers them has finished, then are
+  written if any of those episodes is kept. An episode is kept when it lasted at least
+  `SURVIVAL_KEEP_MIN_S` (0.25 s, the PM leg), or when a hash of its uid falls in
+  `SURVIVAL_SHORT_SAMPLE` (10%). `episode_recordings.ticks` counts the ticks in its window,
+  written or not. Measured before this change, 95% of rows were post-window rows of
+  sub-0.25 s episodes and each state was written about ten times.
 
 ### 3.4 Bounded queue
 
-- The event loop appends ticks to a bounded in-memory queue (`SURVIVAL_QUEUE_MAX`, default
-  50,000 rows).
+- The event loop appends ticks to bounded in-memory buffers (`SURVIVAL_QUEUE_MAX`, default
+  50,000 rows across ticks waiting for a decision and ticks waiting to be written).
 - A writer thread with its own SQLite connection (WAL) drains the queue every second in one
   transaction.
 - When the queue is full, new ticks are dropped and counted, and the episode is marked
@@ -304,6 +318,23 @@ CREATE TABLE IF NOT EXISTS episode_ticks (
 );
 CREATE INDEX IF NOT EXISTS episode_ticks_uid ON episode_ticks (episode_uid, seq);
 
+-- Migration 4: one tape per pair; replaces episode_ticks for new rows.
+CREATE TABLE IF NOT EXISTS pair_ticks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kalshi_id TEXT NOT NULL, pm_id TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    trigger TEXT, direction TEXT, net_cents REAL, contracts REAL,
+    k_synced INTEGER NOT NULL, pm_synced INTEGER NOT NULL,
+    k_seq INTEGER, pm_seq INTEGER,
+    k_bids TEXT NOT NULL, k_asks TEXT NOT NULL,
+    pm_bids TEXT NOT NULL, pm_asks TEXT NOT NULL,
+    k_exchange_at TEXT, pm_exchange_at TEXT,
+    k_age_ms REAL, pm_age_ms REAL
+);
+CREATE INDEX IF NOT EXISTS pair_ticks_pair ON pair_ticks (kalshi_id, pm_id, received_at);
+
 CREATE TABLE IF NOT EXISTS episode_recordings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     episode_uid TEXT NOT NULL UNIQUE,
@@ -311,7 +342,7 @@ CREATE TABLE IF NOT EXISTS episode_recordings (
     kalshi_id TEXT NOT NULL, pm_id TEXT NOT NULL,
     started_at TEXT NOT NULL, ended_at TEXT, end_reason TEXT,
     recorded_until TEXT NOT NULL,
-    status TEXT NOT NULL,               -- complete | truncated | overflow | incomplete
+    status TEXT NOT NULL,               -- complete | truncated | overflow | incomplete | skipped
     ticks INTEGER NOT NULL, dropped INTEGER NOT NULL
 );
 
