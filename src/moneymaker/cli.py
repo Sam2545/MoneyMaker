@@ -456,6 +456,36 @@ def shard_balances_of(balance):
     return shard_balances(balance.raw)
 
 
+def cmd_survival_bench(hours: float) -> None:
+    """Prints monitor cost per minute with survival recording on and off."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.opportunities import iso
+    from moneymaker.survival.measure import bench_summary, render_bench
+
+    store = MatchStore(get_settings().match_db_path)
+    try:
+        since = iso(datetime.now(UTC) - timedelta(hours=hours))
+        print(render_bench(bench_summary(store.db, since)))
+    finally:
+        store.close()
+
+
+def cmd_survival_storage(days: float) -> None:
+    """Prints rows and bytes of the survival recording tables and a projection."""
+    from moneymaker.config import get_settings
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.survival.measure import render_storage, storage_summary
+
+    store = MatchStore(get_settings().match_db_path)
+    try:
+        print(render_storage(storage_summary(store.db, days)))
+    finally:
+        store.close()
+
+
 def cmd_trades(paper: bool, hours: float) -> None:
     """Prints trade counts, money and fill quality from the live or paper journal."""
     from datetime import UTC, datetime, timedelta
@@ -716,6 +746,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--log-dir", type=Path, default=Path("data/logs"),
                    help="directory for the daily opportunity summaries")
 
+    p = sub.add_parser("survival-bench",
+                       help="compare monitor cost with survival recording on and off")
+    p.add_argument("--hours", type=float, default=24.0)
+
+    p = sub.add_parser("survival-storage", help="size of the survival recording tables")
+    p.add_argument("--days", type=float, default=30.0, help="days to project growth over")
+
     p = sub.add_parser("opportunities", help="summarize recorded opportunity episodes")
     p.add_argument("--hours", type=float, default=24.0)
     p.add_argument("--merge-gap", type=float, default=120.0,
@@ -797,6 +834,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.scope, include=args.include, refresh_min=args.refresh_min,
                 duration_s=args.duration_s, log_dir=args.log_dir,
             ))
+        elif args.cmd == "survival-bench":
+            cmd_survival_bench(args.hours)
+        elif args.cmd == "survival-storage":
+            cmd_survival_storage(args.days)
         elif args.cmd == "opportunities":
             from moneymaker.config import get_settings
             from moneymaker.matching.store import MatchStore

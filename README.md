@@ -182,6 +182,22 @@ pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each 5-mi
 `monitor.refresh_timing` with every step in milliseconds and `blocking_ms`, the steps that hold
 the event loop (`fetch_ms` is mostly network waiting and does not).
 
+## Survival recording (research only)
+
+```bash
+SURVIVAL_ENGINE=on uv run moneymaker monitor --scope crypto --match "btc|bitcoin|eth|sol|xrp"
+uv run moneymaker survival-bench --hours 24      # monitor cost with recording on vs off
+uv run moneymaker survival-storage               # rows and bytes of the recording tables
+```
+
+With `SURVIVAL_ENGINE=on`, the monitor records the top `SURVIVAL_BOOK_DEPTH` (5) levels of both
+books for every 15-minute episode, from its open until 2.6 s after it ends (at most 7.6 s), into
+`episode_ticks`, for the threshold research in [docs/SURVIVAL.md](docs/SURVIVAL.md).
+`alternate` switches recording on and off every `SURVIVAL_ALTERNATE_MIN` (60) minutes, so
+`survival-bench` can compare the two. Rows go through a bounded queue to a writer thread with
+its own SQLite connection, and none of this changes what the monitor or paper trader do. The
+recording tables stay local and are not copied to Supabase.
+
 ## Online copy (Supabase)
 
 `moneymaker sync` copies new episodes, paper and live trades, and each status summary to a

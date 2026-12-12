@@ -191,19 +191,28 @@ Every research run stores, for each `a`:
 
 ### 3.2 End reasons
 
-As in 2.1, with `censored` stored on the episode. Each episode also gets a `record_status`:
+As in 2.1, with `censored` stored on the episode.
 
-- `complete`
-- `truncated`: hit `SURVIVAL_RECORD_S`
-- `overflow`: ticks dropped
-- `incomplete`: crash or lost buffer
-- `not_recorded`: not a 15-min pair, or the engine was off
+- `opportunities.record_status` is `recorded` or `not_recorded`. An episode is not recorded
+  when it isn't a 15-min pair, the recorder was off, or it opened while the recorder was off.
+  Recording never starts mid-episode.
+- How complete a recording is goes in `episode_recordings.status`, written once the post window
+  ends:
+  - `complete`
+  - `truncated`: hit `SURVIVAL_RECORD_S`
+  - `overflow`: ticks dropped
+  - `incomplete`: shutdown or pause during the window
+- A recorded episode with no `episode_recordings` row (crash, or a lost write) counts as
+  incomplete.
 
 ### 3.3 Ticks
 
-- One row per change to either leg's recorded state, for both the `live` and `post` phases.
-- Each leg stores its top `SURVIVAL_BOOK_DEPTH` levels (default 5) for the buy side and the
-  unwind side, its `synced` flag, sequence number, exchange time and quote age.
+- One row whenever either leg's `synced` flag or top levels change, or the edge does, for both
+  the `live` and `post` phases. Sequence numbers and timestamps alone don't create a row, but
+  are stored on each one.
+- Each leg stores its top `SURVIVAL_BOOK_DEPTH` levels (default 5) of YES bids and YES asks,
+  which cover both buy and unwind on either side. It also stores its `synced` flag, sequence
+  number, exchange time and quote age.
 - Each tick runs from open to `min(end + SURVIVAL_POST_S, open + SURVIVAL_RECORD_S)`:
   - `SURVIVAL_MAX_AGE_S = 5.0` (largest candidate entry)
   - `SURVIVAL_POST_S = l3 + 2.0` (both legs and the unwind, plus recovery)
@@ -288,14 +297,36 @@ CREATE TABLE IF NOT EXISTS episode_ticks (
     contracts REAL,
     k_synced INTEGER NOT NULL, pm_synced INTEGER NOT NULL,
     k_seq INTEGER, pm_seq INTEGER,
-    k_buy TEXT, k_unwind TEXT,          -- JSON [[price, size], ...], top SURVIVAL_BOOK_DEPTH
-    pm_buy TEXT, pm_unwind TEXT,
+    k_bids TEXT NOT NULL, k_asks TEXT NOT NULL,   -- JSON [[price, size], ...] YES side, best first
+    pm_bids TEXT NOT NULL, pm_asks TEXT NOT NULL,
     k_exchange_at TEXT, pm_exchange_at TEXT,
     k_age_ms REAL, pm_age_ms REAL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS episode_ticks_order ON episode_ticks (session_uid, seq);
 CREATE INDEX IF NOT EXISTS episode_ticks_uid ON episode_ticks (episode_uid, seq);
+
+CREATE TABLE IF NOT EXISTS episode_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    episode_uid TEXT NOT NULL UNIQUE,
+    session_uid TEXT NOT NULL,
+    kalshi_id TEXT NOT NULL, pm_id TEXT NOT NULL,
+    started_at TEXT NOT NULL, ended_at TEXT, end_reason TEXT,
+    recorded_until TEXT NOT NULL,
+    status TEXT NOT NULL,               -- complete | truncated | overflow | incomplete
+    ticks INTEGER NOT NULL, dropped INTEGER NOT NULL
+);
+
+-- One row per heartbeat minute, for the on/off overhead benchmark.
+CREATE TABLE IF NOT EXISTS monitor_heartbeats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT, at TEXT NOT NULL,
+    survival_active INTEGER NOT NULL, updates INTEGER NOT NULL,
+    book_us_p50 REAL, book_us_p95 REAL, book_us_p99 REAL,
+    loop_lag_ms_p95 REAL, loop_lag_ms_p99 REAL,
+    survival_us_p95 REAL, survival_us_p99 REAL, survival_dropped INTEGER
+);
 ```
+
+Step 2 tables stay local; none of them sync to Supabase until storage is measured.
 
 Later migrations (rollout steps 3-4) add the following tables:
 
@@ -345,12 +376,15 @@ Later migrations (rollout steps 3-4) add the following tables:
 
 1. **Episode metadata:** end reasons, `censored`, horizon, open edge, `episode_uid` and sessions.
    No other behavior change.
-2. **Passive tick recording** behind `SURVIVAL_ENGINE=on`, local only:
-   - **Overhead benchmark:** alternate engine on and off in 1-hour blocks over a day. Compare the
+2. **Passive tick recording** behind `SURVIVAL_ENGINE=on` (or `alternate`), local only:
+   - **Overhead benchmark:** `SURVIVAL_ENGINE=alternate` switches recording on and off every
+     `SURVIVAL_ALTERNATE_MIN` (60) minutes, and every heartbeat minute is stored in
+     `monitor_heartbeats`. After a day, `moneymaker survival-bench --hours 24` compares the
      p50, p95 and p99 of `book_us` and `loop_lag_ms`. The engine passes if it adds at most
-     50 µs to the p99 of `book_us` and at most 1 ms to the p99 of loop lag.
-   - **Storage:** after a day, measure local bytes per table, indexes included, with SQLite
-     `dbstat`. Load a 10,000-row sample into a scratch Supabase table and measure
+     50 µs to the p99 of `book_us` and at most 1 ms to the p99 of loop lag, with at least 30
+     minutes of each mode.
+   - **Storage:** after a day, `moneymaker survival-storage` reports local bytes per table,
+     indexes included, from SQLite `dbstat`. Load a 10,000-row sample into a scratch Supabase table and measure
      `pg_total_relation_size` to get Postgres bytes per row, `jsonb` and indexes included.
      Project 30 days, then decide on tick sync and retention.
 3. Fits and predictions, then calibration.

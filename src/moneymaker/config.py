@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0
     supabase_db_url: SecretStr | None = None
+    survival_engine: Literal["off", "on", "alternate"] = "off"
+    survival_alternate_min: float = 60.0
+    survival_book_depth: int = 5
+    survival_max_age_s: float = 5.0
+    survival_pm_latency_ms: float = 250.0
+    survival_kalshi_latency_ms: float = 100.0
+    survival_recovery_s: float = 2.0
+    survival_queue_max: int = 50_000
     pm_fee_theta: Decimal | None = None
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0

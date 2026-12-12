@@ -132,6 +132,80 @@ CREATE TABLE IF NOT EXISTS collector_session_ends (
 );
 """
 
+MIGRATION_2 = """
+CREATE TABLE IF NOT EXISTS pair_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT NOT NULL,
+    kalshi_id TEXT NOT NULL,
+    pm_id TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    status TEXT,
+    template TEXT,
+    asset TEXT,
+    routed TEXT,
+    kalshi_close TEXT,
+    pm_close TEXT,
+    fees TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pair_snapshots_key
+    ON pair_snapshots (session_uid, kalshi_id, pm_id);
+CREATE TABLE IF NOT EXISTS episode_ticks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    episode_uid TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    offset_ms REAL NOT NULL,
+    phase TEXT NOT NULL,
+    trigger TEXT,
+    direction TEXT,
+    net_cents REAL,
+    contracts REAL,
+    k_synced INTEGER NOT NULL,
+    pm_synced INTEGER NOT NULL,
+    k_seq INTEGER,
+    pm_seq INTEGER,
+    k_bids TEXT NOT NULL,
+    k_asks TEXT NOT NULL,
+    pm_bids TEXT NOT NULL,
+    pm_asks TEXT NOT NULL,
+    k_exchange_at TEXT,
+    pm_exchange_at TEXT,
+    k_age_ms REAL,
+    pm_age_ms REAL
+);
+CREATE INDEX IF NOT EXISTS episode_ticks_uid ON episode_ticks (episode_uid, seq);
+CREATE TABLE IF NOT EXISTS episode_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    episode_uid TEXT NOT NULL UNIQUE,
+    session_uid TEXT NOT NULL,
+    kalshi_id TEXT NOT NULL,
+    pm_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    end_reason TEXT,
+    recorded_until TEXT NOT NULL,
+    status TEXT NOT NULL,
+    ticks INTEGER NOT NULL,
+    dropped INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS monitor_heartbeats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT,
+    at TEXT NOT NULL,
+    survival_active INTEGER NOT NULL,
+    updates INTEGER NOT NULL,
+    book_us_p50 REAL,
+    book_us_p95 REAL,
+    book_us_p99 REAL,
+    loop_lag_ms_p95 REAL,
+    loop_lag_ms_p99 REAL,
+    survival_us_p95 REAL,
+    survival_us_p99 REAL,
+    survival_dropped INTEGER
+);
+"""
+
 APPROVED = ("approved_equivalent", "approved_implication")
 USER_STATUSES = (*APPROVED, "rejected", "uncertain")
 
@@ -170,7 +244,7 @@ class MatchStore:
 
     def _migrate(self) -> None:
         """Applies each numbered migration newer than the database's user_version, in order."""
-        migrations = (self._migration_1,)
+        migrations = (self._migration_1, self._migration_2)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, step in enumerate(migrations, start=1):
             if number <= version:
@@ -188,6 +262,21 @@ class MatchStore:
         for statement in MIGRATION_1.split(";"):
             if statement.strip():
                 self.db.execute(statement)
+
+    def _migration_2(self) -> None:
+        """Adds the survival recording tables and per-minute monitor cost samples."""
+        for statement in MIGRATION_2.split(";"):
+            if statement.strip():
+                self.db.execute(statement)
+
+    def add_heartbeat(self, row: dict[str, Any]) -> None:
+        """Stores one minute's monitor cost sample."""
+        cols = ("session_uid", "at", "survival_active", "updates", "book_us_p50", "book_us_p95",
+                "book_us_p99", "loop_lag_ms_p95", "loop_lag_ms_p99", "survival_us_p95",
+                "survival_us_p99", "survival_dropped")
+        with self.db:
+            self.db.execute(f"INSERT INTO monitor_heartbeats ({', '.join(cols)}) "
+                            f"VALUES ({', '.join('?' * len(cols))})", [row.get(c) for c in cols])
 
     def start_session(self, session_uid: str, started_at: str, code_version: str | None,
                       config: dict[str, Any]) -> list[str]:

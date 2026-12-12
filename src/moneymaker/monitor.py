@@ -165,8 +165,11 @@ class Monitor:
         self.evaluations = 0
         self.errors = 0
         self.on_edge: Callable[[MonitoredPair, Edge, datetime, datetime], None] | None = None
+        self.evaluate_listeners: list[Callable[..., None]] = []
+        self.close_listeners: list[Callable[[Episode], None]] = []
         self.book_s = 0.0
         self.book_max_s = 0.0
+        self.book_samples: list[float] = []
         self.status_path = STATUS_PATH
         self.paper_active = False
 
@@ -178,6 +181,11 @@ class Monitor:
                  label=row["label"], duration_s=round(row["duration_s"], 2),
                  max_net=round(row["max_net"], 2), max_contracts=row["max_contracts"],
                  max_cents=round(row["max_cents_per_contract"], 2))
+        for listener in self.close_listeners:
+            try:
+                listener(episode)
+            except Exception as exc:
+                log.warning("monitor.on_close_failed", pair=row["kalshi_id"], error=repr(exc)[:200])
 
     def set_pairs(self, pairs: Sequence[MonitoredPair]) -> tuple[set[str], set[str]]:
         """Replaces the watched pairs, closing episodes of dropped ones; returns needed ids.
@@ -212,6 +220,7 @@ class Monitor:
         spent = time.perf_counter() - t0
         self.book_s += spent
         self.book_max_s = max(self.book_max_s, spent)
+        self.book_samples.append(spent)
 
     def evaluate(self, pair: MonitoredPair, trigger: str | None = None) -> Edge | None:
         """Recomputes a pair's edge from its synced books and feeds it to the episode tracker.
@@ -249,6 +258,11 @@ class Monitor:
                 self.on_edge(pair, edge, episode.started_at, now)
             except Exception as exc:
                 log.warning("monitor.on_edge_failed", pair=pair.key, error=repr(exc)[:200])
+        for listener in self.evaluate_listeners:
+            try:
+                listener(pair, edge, kb, pb, trigger, now, episode)
+            except Exception as exc:
+                log.warning("monitor.on_evaluate_failed", pair=pair.key, error=repr(exc)[:200])
         return edge
 
     def book_for(self, venue: Venue, market_id: str) -> OrderBook | None:
@@ -445,10 +459,14 @@ class LagProbe:
 
     def p99(self) -> float:
         """Returns the 99th-percentile delay in the interval."""
+        return self.quantile(0.99)
+
+    def quantile(self, q: float) -> float:
+        """Returns the q-quantile (0 to 1) delay in the interval, or 0 with no samples."""
         if not self.samples:
             return 0.0
         ordered = sorted(self.samples)
-        return round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))], 1)
+        return round(ordered[min(len(ordered) - 1, int(len(ordered) * q))], 1)
 
     async def run(self) -> None:
         """Wakes every interval_s and records how late each wake-up was."""
@@ -542,6 +560,54 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     return trader
 
 
+def attach_survival_recorder(monitor: Monitor, settings: Settings, session_uid: str):
+    """Connects a passive survival recorder to the monitor's evaluations and closed episodes.
+
+    It writes through its own SQLite connection from a worker thread and never trades.
+    """
+    from moneymaker.survival.recorder import RecorderConfig, SurvivalRecorder, TickWriter
+
+    config = RecorderConfig(
+        book_depth=settings.survival_book_depth, max_age_s=settings.survival_max_age_s,
+        pm_latency_s=settings.survival_pm_latency_ms / 1000,
+        kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000,
+        recovery_s=settings.survival_recovery_s, queue_max=settings.survival_queue_max)
+    recorder = SurvivalRecorder(session_uid, TickWriter(settings.match_db_path), config,
+                                fee_model=lambda: monitor.fee_model)
+    monitor.evaluate_listeners.append(recorder.on_evaluate)
+    monitor.close_listeners.append(recorder.on_close)
+    log.info("monitor.survival_recording", mode=settings.survival_engine, **config.as_dict())
+    return recorder
+
+
+def survival_should_run(mode: str, elapsed_s: float, block_min: float) -> bool:
+    """Returns whether recording is on at elapsed_s: always for on, alternating blocks else."""
+    if mode == "on":
+        return True
+    if mode == "alternate":
+        return int(elapsed_s // (block_min * 60)) % 2 == 0
+    return False
+
+
+def bench_row(monitor: Monitor, probe: LagProbe, recorder, session_uid: str, at: datetime,
+              updates: int, survival: dict) -> dict:
+    """Returns one minute's monitor cost sample for the monitor_heartbeats table."""
+    from moneymaker.opportunities import percentile
+
+    us = [s * 1e6 for s in monitor.book_samples]
+    return {
+        "session_uid": session_uid, "at": iso(at),
+        "survival_active": int(recorder is not None and recorder.active), "updates": updates,
+        "book_us_p50": round(percentile(us, 0.5), 1) if us else None,
+        "book_us_p95": round(percentile(us, 0.95), 1) if us else None,
+        "book_us_p99": round(percentile(us, 0.99), 1) if us else None,
+        "loop_lag_ms_p95": probe.quantile(0.95), "loop_lag_ms_p99": probe.quantile(0.99),
+        "survival_us_p95": survival.get("survival_us_p95"),
+        "survival_us_p99": survival.get("survival_us_p99"),
+        "survival_dropped": survival.get("survival_dropped"),
+    }
+
+
 async def run_monitor(
     scope: str,
     *,
@@ -569,10 +635,13 @@ async def run_monitor(
         "min_edge_per_contract": min_edge_per_contract, "auto_trading": settings.auto_trading,
         "paper_latency_ms": settings.paper_latency_ms,
         "paper_min_signal_age_s": settings.paper_min_signal_age_s,
+        "survival": {k: v for k, v in settings.model_dump().items() if k.startswith("survival_")},
     })
     log.info("monitor.session", session=session_uid, crashed_before=crashed)
     monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir,
                       session_uid=session_uid)
+    recorder = (attach_survival_recorder(monitor, settings, session_uid)
+                if settings.survival_engine != "off" else None)
     paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
         else None
     streams = Streams(
@@ -587,6 +656,7 @@ async def run_monitor(
     last_updates = 0
     probe = LagProbe()
     probe_task = asyncio.create_task(probe.run())
+    recorder_task = asyncio.create_task(recorder.run()) if recorder is not None else None
     updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
@@ -631,13 +701,23 @@ async def run_monitor(
                 refreshing = asyncio.create_task(refresh())
                 next_refresh = now + refresh_min * 60
             monitor.sweep()
+            if recorder is not None:
+                wall = datetime.now(UTC)
+                recorder.set_active(survival_should_run(
+                    settings.survival_engine, now - started, settings.survival_alternate_min),
+                    wall)
+                recorder.expire(wall)
             tick = datetime.now(UTC)
             if tick.astimezone().date() != last_tick.astimezone().date():
                 with contextlib.suppress(OSError):
                     monitor.write_summary(last_tick)
             last_tick = tick
             if now >= next_beat:
-                log.info("monitor.heartbeat", pairs=len(monitor.pairs),
+                survival = recorder.heartbeat() if recorder is not None else {}
+                with contextlib.suppress(Exception):
+                    store.add_heartbeat(bench_row(monitor, probe, recorder, session_uid, tick,
+                                                  monitor.updates - last_updates, survival))
+                log.info("monitor.heartbeat", **survival, pairs=len(monitor.pairs),
                          books_synced=monitor.synced_books(), books=len(monitor.books),
                          open_episodes=len(monitor.tracker.open),
                          episodes_closed=monitor.tracker.closed,
@@ -652,6 +732,7 @@ async def run_monitor(
                 probe.reset()
                 last_cpu = time.process_time()
                 monitor.book_s = monitor.book_max_s = 0.0
+                monitor.book_samples = []
                 if heartbeat_path is not None:
                     touch_heartbeat(heartbeat_path, tick)
                 last_updates = monitor.updates
@@ -672,9 +753,16 @@ async def run_monitor(
         if paper is not None:
             await paper.drain()
         monitor.tracker.close_all(datetime.now(UTC))
+        if recorder is not None and recorder_task is not None:
+            recorder_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await recorder_task
+            await recorder.stop(datetime.now(UTC))
         with contextlib.suppress(OSError):
             monitor.write_summary(datetime.now(UTC))
-        store.end_session(session_uid, iso(datetime.now(UTC)))
+        store.end_session(session_uid, iso(datetime.now(UTC)),
+                          ticks=None if recorder is None else recorder.ticks,
+                          dropped=None if recorder is None else recorder.dropped)
         await kalshi.aclose()
         await pm.aclose()
         store.close()
