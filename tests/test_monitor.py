@@ -541,8 +541,10 @@ def test_status_lines_include_paper_results(tmp_path):
     assert len(lines) == 2 and "12 episodes" in lines[1]
     TradeJournal(store.db, "paper_trades")
     mon.paper_active = True
+    mon.started_at = T0 - timedelta(hours=1)
     lines = status_lines(mon, summary, T0)
-    assert lines[2].startswith("paper 24h: 0 trades") and len(lines) == 3
+    assert lines[2] == "paper since start Nov 07 11:00 UTC: 0 traded · net $0.00 vs expected $0.00"
+    assert lines[3].startswith("paper 24h: 0 trades") and len(lines) == 4
     store.db.execute(
         "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
         "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, 'k', 'p', 'L', "
@@ -550,7 +552,17 @@ def test_status_lines_include_paper_results(tmp_path):
         ((T0 - timedelta(minutes=5)).isoformat(), '{"plan": {"horizon": "15min"}, '
          '"leg1": {"contracts": "5"}, "leg2": {"contracts": "5"}, "timings": {}}'))
     lines = status_lines(mon, summary, T0)
-    assert lines[3] == "  15min: 1 traded, net $0.15 · 0 refused ($0.00 expected)"
+    assert lines[2].endswith(": 1 traded · net $0.15 vs expected $0.20")
+    assert lines[4] == "  15min: 1 traded, net $0.15 · 0 refused ($0.00 expected)"
+    store.db.execute(
+        "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
+        "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, 'k', 'p', 'L', "
+        "'hedged', '', 5, 0.3, 0.25, 0, 0, ?)",
+        ((T0 - timedelta(hours=2)).isoformat(), '{"plan": {"horizon": "15min"}, '
+         '"leg1": {"contracts": "5"}, "leg2": {"contracts": "5"}, "timings": {}}'))
+    lines = status_lines(mon, summary, T0)
+    assert lines[2].endswith(": 1 traded · net $0.15 vs expected $0.20")
+    assert lines[3].startswith("paper 24h: 2 trades") and "net $0.40" in lines[3]
     path = tmp_path / "status.txt"
     write_status(path, lines)
     assert path.read_text().splitlines() == lines

@@ -172,6 +172,7 @@ class Monitor:
         self.book_samples: list[float] = []
         self.status_path = STATUS_PATH
         self.paper_active = False
+        self.started_at = clock()
 
     def _store_episode(self, episode: Episode) -> None:
         """Writes a closed episode to the opportunities table and logs it."""
@@ -480,9 +481,10 @@ class LagProbe:
 def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     """Returns the short status text sent with each liveness ping.
 
-    It holds today's opportunity counts and, when paper trading, the last 24 hours of paper
-    trades: count by status, net against expected, second-leg completion, and one line per
-    capital class with trades, net, and what refusals were expected to make.
+    It holds today's opportunity counts and, when paper trading, paper results since this
+    monitor started, then the last 24 hours: count by status, net against expected, second-leg
+    completion, and one line per capital class with trades, net, and what refusals were
+    expected to make.
     """
     from moneymaker.execution.journal import summarize_trades
 
@@ -493,7 +495,12 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
         f">= {summary['min_seconds']:g} s, ${summary['filtered_total_net']:,.2f} max $",
     ]
     if monitor.paper_active:
-        p = summarize_trades(monitor.store.db, "paper_trades", at - timedelta(hours=24))
+        db = monitor.store.db
+        s = summarize_trades(db, "paper_trades", monitor.started_at)
+        traded = s["trades"] - s["by_status"].get("refused", 0)
+        lines.append(f"paper since start {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
+                     f"net ${s['net']:,.2f} vs expected ${s['expected_net']:,.2f}")
+        p = summarize_trades(db, "paper_trades", at - timedelta(hours=24))
         comp = "-" if p["completion"] is None else f"{p['completion'] * 100:.0f}%"
         counts = ", ".join(f"{k} {v}" for k, v in sorted(p["by_status"].items())) or "none"
         lines.append(f"paper 24h: {p['trades']} trades ({counts}) · net ${p['net']:,.2f} vs "
