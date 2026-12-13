@@ -27,3 +27,9 @@ min_examples = 1
 polarity_min = 0.90
 same_event_margin = 0.15
 same_event_floor = 0.25
+# Kalshi series never auto-approved. KXXRP15M: Kalshi rounds XRP to 4 decimals and counts a tie as
+# Up, PM rounds to 5, so a flat window can settle Up on Kalshi and Down on PM; 6 of 25 paper
+# hedges through 2026-12-13 lost both legs.
+# KXXRP: XRP ranges; Kalshi bounds use 4 decimals (0.7000-0.7199), PM rounds to 5 (0.71999), so a
+# settlement between the two upper bounds lands in different ranges.
+blocked_kalshi_series = ["KXXRP15M", "KXXRP"]

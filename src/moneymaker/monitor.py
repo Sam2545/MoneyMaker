@@ -484,7 +484,8 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     """Returns the short status text sent with each liveness ping.
 
     It holds today's opportunity counts and, when paper trading, paper results since this
-    monitor started, then the last 24 hours: count by status, net against expected, second-leg
+    monitor started, what those trades actually made once their markets settled, then the last
+    24 hours: count by status, net against expected, second-leg
     completion, and one line per capital class with trades, net, and what refusals were
     expected to make.
     """
@@ -507,6 +508,12 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
                  f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
         lines.append(f"paper since start {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
                      f"net ${s['net']:,.2f} vs expected ${s['expected_net']:,.2f}{delay}")
+        from moneymaker.execution.settlement import settled_totals
+
+        st = settled_totals(db, monitor.started_at)
+        broke = f" · {st['broken_hedges']} hedges paid nothing" if st["broken_hedges"] else ""
+        lines.append(f"  settled since start: {st['settled']} trades, actual "
+                     f"${st['settled_net']:,.2f} vs reported ${st['reported_net']:,.2f}{broke}")
         p = summarize_trades(db, "paper_trades", at - timedelta(hours=24))
         comp = "-" if p["completion"] is None else f"{p['completion'] * 100:.0f}%"
         counts = ", ".join(f"{k} {v}" for k, v in sorted(p["by_status"].items())) or "none"
@@ -754,6 +761,15 @@ async def run_monitor(
             log.warning("monitor.refresh_failed", error=repr(exc)[:300])
         if paper is not None:
             apply_probed_latency(monitor, paper, store.db, datetime.now(UTC))
+            try:
+                from moneymaker.execution.settlement import settle_paper
+
+                done = await settle_paper(store.db, kalshi, pm, datetime.now(UTC))
+                if done:
+                    log.info("monitor.paper_settled", trades=len(done),
+                             net=float(sum(s.settled_net for s in done)))
+            except Exception as exc:
+                log.warning("monitor.paper_settle_failed", error=repr(exc)[:300])
         try:
             monitor.write_summary(datetime.now(UTC))
         except OSError as exc:

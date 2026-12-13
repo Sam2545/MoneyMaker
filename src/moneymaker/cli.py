@@ -552,6 +552,32 @@ async def cmd_notify_test() -> None:
     print("sent" if ok else "ntfy did not accept the message; check NTFY_TOPIC and the network")
 
 
+async def cmd_paper_settle() -> None:
+    """Settles closed paper trades against real market results and prints the totals."""
+    from datetime import UTC, datetime
+
+    from moneymaker.config import get_settings
+    from moneymaker.execution.settlement import settle_paper, settled_totals
+    from moneymaker.matching.store import MatchStore
+
+    store = MatchStore(get_settings().match_db_path)
+    kalshi, pm = KalshiClient(), PolymarketUSClient()
+    try:
+        total = 0
+        while done := await settle_paper(store.db, kalshi, pm, datetime.now(UTC)):
+            total += len(done)
+            if len(done) < 60:
+                break
+        t = settled_totals(store.db)
+        print(f"settled {total} new; all settled: {t['settled']} trades, actual "
+              f"${t['settled_net']:,.2f} vs reported ${t['reported_net']:,.2f}, "
+              f"{t['broken_hedges']} hedges paid nothing")
+    finally:
+        await kalshi.aclose()
+        await pm.aclose()
+        store.close()
+
+
 async def cmd_latency_probe(orders: int) -> None:
     """Times resting $0.01 buys on each venue and stores each venue's median round trip.
 
@@ -800,6 +826,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sub.add_parser("notify-test", help="send a test push notification to NTFY_TOPIC")
 
+    sub.add_parser("paper-settle", help="settle closed paper trades against real results")
+
     p = sub.add_parser("latency-probe",
                        help="time resting $0.01 orders on each venue and store the medians")
     p.add_argument("--orders", type=int, default=10, help="orders per venue (1-20)")
@@ -897,6 +925,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                                             args.yes))
         elif args.cmd == "sync":
             cmd_sync(args.check)
+        elif args.cmd == "paper-settle":
+            asyncio.run(cmd_paper_settle())
         elif args.cmd == "latency-probe":
             asyncio.run(cmd_latency_probe(max(1, min(args.orders, 20))))
         elif args.cmd == "notify-test":
