@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import structlog
@@ -106,15 +108,18 @@ def usable_fingerprints(approver: AutoApprover) -> tuple[set[str], set[str]]:
 def target_series(store: MatchStore, kalshi_fps: set[str]) -> set[str]:
     """Returns the Kalshi series of stored markets that carry a usable fingerprint.
 
-    Series of user-approved pairs are included as well.
+    Series of user-approved pairs are included as well. Every stored Kalshi market is parsed
+    (about 280,000, some 15 s of CPU), so the scan is skipped when there are no fingerprints
+    to look for; callers on the event loop should use target_series_off_loop.
     """
     out = set()
-    rows = store.db.execute("SELECT market_id, snapshot FROM markets WHERE venue = ?",
-                            (str(Venue.KALSHI),))
-    for row in rows:
-        rules = json.loads(row["snapshot"]).get("rules") or ""
-        if rules_fingerprint(rules) in kalshi_fps:
-            out.add(series_ticker(row["market_id"]))
+    if kalshi_fps:
+        rows = store.db.execute("SELECT market_id, snapshot FROM markets WHERE venue = ?",
+                                (str(Venue.KALSHI),))
+        for row in rows:
+            rules = json.loads(row["snapshot"]).get("rules") or ""
+            if rules_fingerprint(rules) in kalshi_fps:
+                out.add(series_ticker(row["market_id"]))
     approved = store.db.execute(
         f"SELECT kalshi_id FROM matches WHERE decided_by = 'user' "
         f"AND status IN ({','.join('?' * len(APPROVED))})",
@@ -122,6 +127,24 @@ def target_series(store: MatchStore, kalshi_fps: set[str]) -> set[str]:
     )
     out.update(series_ticker(r["kalshi_id"]) for r in approved)
     return out
+
+
+async def target_series_off_loop(store: MatchStore, kalshi_fps: set[str]) -> set[str]:
+    """Runs target_series on a worker thread through its own read-only connection, so the
+    scan does not stall the event loop and the live book feeds; in place for a memory store."""
+    path = store.db.execute("PRAGMA database_list").fetchone()[2]
+    if not path or not kalshi_fps:
+        return target_series(store, kalshi_fps)
+
+    def scan() -> set[str]:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        db.row_factory = sqlite3.Row
+        try:
+            return target_series(SimpleNamespace(db=db), kalshi_fps)
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(scan)
 
 
 def index_kalshi(
@@ -323,7 +346,7 @@ class TemplateMatcher:
         approver = AutoApprover.from_store(self.store, self.thresholds)
         kalshi_fps, _ = usable_fingerprints(approver)
         if self.series is None:
-            self.series = target_series(self.store, kalshi_fps)
+            self.series = await target_series_off_loop(self.store, kalshi_fps)
         due = self.last_full is not None and started - self.last_full >= self.full_refresh_s
         full = force_full or not self.series or due
         watch.lap("prepare_ms")

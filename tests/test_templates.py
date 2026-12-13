@@ -238,3 +238,40 @@ def test_user_implications_price_only_the_safe_direction():
     routed = Routed("approved_implication", "implication", "same", "pm_broader")
     plan = legs_for("approved_implication", routed, Candidate(k, p, 1.0, Check("ok")), kb, pb)
     assert isinstance(plan, tuple) and plan[0] == "K-NO + PM-YES (implication)"
+
+
+def test_target_series_skips_the_market_scan_without_fingerprints():
+    """With no fingerprints the stored snapshots should not be read at all, so even an
+    unreadable one cannot slow or break a full refresh."""
+    store = store_with((BTC_K, BTC_P, "approved_equivalent", None))
+    store.db.execute("INSERT INTO markets (venue, market_id, snapshot, updated_at) "
+                     "VALUES ('kalshi', 'KXJUNK-1', 'not json', 'x')")
+    assert target_series(store, set()) == {"KXBTCD"}
+    with pytest.raises(ValueError):
+        target_series(store, {"any-fingerprint"})
+
+
+async def test_the_startup_scan_runs_off_the_loop_with_the_same_answer(tmp_path):
+    """On a file database the scan should run on a worker thread and match the in-loop one."""
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.matching.templates import rules_fingerprint, target_series_off_loop
+
+    store = MatchStore(tmp_path / "m.db")
+    k = market(BTC_K)
+    store.put_markets([k, market(ETH_K)])
+    fps = {rules_fingerprint(k.rules)}
+    main = __import__("threading").get_ident()
+    seen = []
+    real = target_series.__globals__["target_series"]
+
+    def spy(st, f):
+        seen.append(__import__("threading").get_ident())
+        return real(st, f)
+
+    target_series.__globals__["target_series"] = spy
+    try:
+        found = await target_series_off_loop(store, fps)
+    finally:
+        target_series.__globals__["target_series"] = real
+    assert found == real(store, fps) and "KXBTCD" in found
+    assert seen and seen[0] != main
