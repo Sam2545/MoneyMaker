@@ -99,3 +99,20 @@ def test_unsettled_trades_from_the_window_show_as_pending(tmp_path):
     title, body = build(db, END, log_dir=tmp_path)
     assert title.endswith("settled +$0.20")
     assert body.splitlines()[2] == "SETTLED +$0.20 on 1 trades · 1 pending · 0 broken hedges"
+
+
+def test_report_reads_a_file_database_read_only(tmp_path):
+    """The report's connection should refuse writes and still build from existing tables."""
+    import pytest
+
+    from moneymaker.daily_report import open_read_only
+
+    path = tmp_path / "m.db"
+    src = sqlite3.connect(path)
+    src.executescript(JOURNAL_SCHEMA.format(table="paper_trades"))
+    src.close()
+    db = open_read_only(path)
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute("CREATE TABLE x (a)")
+    title, _ = build(db, END, log_dir=tmp_path)
+    assert title.endswith("nothing settled")

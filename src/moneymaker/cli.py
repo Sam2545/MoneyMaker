@@ -553,24 +553,27 @@ async def cmd_notify_test() -> None:
 
 
 async def cmd_daily_report(send: bool) -> None:
-    """Prints the 24-hour paper summary and, with send, pushes it to NTFY_TOPIC quietly."""
+    """Prints the 24-hour paper summary and, with send, pushes it to NTFY_TOPIC quietly.
+
+    It runs as its own process from the launchd daily job, apart from the monitor, and opens
+    the database read-only.
+    """
     import tomllib
     from datetime import UTC, datetime
 
     from moneymaker.config import get_settings
-    from moneymaker.daily_report import build
-    from moneymaker.matching.store import MatchStore
+    from moneymaker.daily_report import build, open_read_only
     from moneymaker.notify import Notifier
 
     s = get_settings()
     thresholds = Path(__file__).parent / "matching" / "thresholds.toml"
     blocked = tuple(tomllib.loads(thresholds.read_text()).get("auto", {})
                     .get("blocked_kalshi_series", ()))
-    store = MatchStore(s.match_db_path)
+    db = open_read_only(s.match_db_path)
     try:
-        title, body = build(store.db, datetime.now(UTC), blocked_series=blocked)
+        title, body = build(db, datetime.now(UTC), blocked_series=blocked)
     finally:
-        store.close()
+        db.close()
     print(title)
     print(body)
     if not send:

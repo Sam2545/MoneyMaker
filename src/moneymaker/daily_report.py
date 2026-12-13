@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from moneymaker.execution.settlement import HORIZON_ORDER, is_stale_refusal, lifetime_totals
+from moneymaker.execution.settlement import HORIZON_ORDER, is_stale_refusal
 
 WINDOW = timedelta(hours=24)
 PROBES_EXPECTED = 24
@@ -137,9 +137,20 @@ def ts(at: datetime) -> str:
     return at.isoformat(timespec="milliseconds")
 
 
+def open_read_only(path: Path | str) -> sqlite3.Connection:
+    """Opens the database read-only, so the report never writes or takes a write lock that the
+    monitor would wait on."""
+    db = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True, timeout=5)
+    db.execute("PRAGMA query_only = ON")
+    return db
+
+
 def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
           blocked_series: tuple[str, ...] = ()) -> tuple[str, str]:
-    """Returns the notification title and body for the 24 hours before end (aware UTC)."""
+    """Returns the notification title and body for the 24 hours before end (aware UTC).
+
+    It only reads: tables that do not exist yet count as empty.
+    """
     start = end - WINDOW
     lo, hi = ts(start), ts(end)
     trades = query(db, "SELECT kalshi_id, status, reason, expected_net, locked_net, "
@@ -174,10 +185,11 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
                f"{len(broken)} broken hedges")
     cap = f" → {capture:.0%} captured" if capture is not None else ""
     out.append(f"Locked {money(net)} on {len(done)} trades · expected ${expected:,.2f}{cap}")
-    life = lifetime_totals(db)
-    if life["first"] is not None:
-        all_net = life["total"]["settled_net"]
-        line = f"All-time settled {money(all_net)} since {life['first']:%b %d}"
+    first = query(db, "SELECT MIN(started_at) FROM paper_trades")
+    if first and first[0][0]:
+        all_net = query(db, "SELECT COALESCE(SUM(settled_net), 0) FROM paper_settlements")
+        line = (f"All-time settled {money(all_net[0][0] if all_net else 0.0)} since "
+                f"{datetime.fromisoformat(first[0][0]):%b %d}")
         if blocked_series:
             pattern = " AND ".join("t.kalshi_id NOT LIKE ?" for _ in blocked_series)
             row = query(db, "SELECT COALESCE(SUM(s.settled_net), 0) FROM paper_settlements s "
