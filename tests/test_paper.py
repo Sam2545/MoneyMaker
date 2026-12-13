@@ -137,6 +137,24 @@ async def test_episode_trades_once_after_min_age_and_is_journaled(tmp_path):
     assert status == "hedged" and n == 5.0
 
 
+async def test_trades_record_the_depth_the_books_offered(tmp_path):
+    """Each journaled trade should keep the contracts available at >= 1c an edge and what
+    20 and 50 of them were expected to make, while the trade itself stays at its size."""
+    import json
+
+    b = OrderBook(P, "pm")
+    b.replace([(D("0.50"), D(100)), (D("0.42"), D(100))], [(D("0.51"), D(100))])
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": b}
+    t, db = trader(books, tmp_path)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    [(planned, detail)] = db.execute("SELECT planned, detail FROM paper_trades").fetchall()
+    avail = json.loads(detail)["available"]
+    assert planned == 5.0
+    assert avail["contracts"] == 50.0 and avail["levels"] == [[0.4, 0.5, 50.0]]
+    assert 0 < avail["at_size"]["20"] < avail["at_size"]["50"] == avail["net"]
+
+
 async def test_new_episode_trades_again_but_busy_markets_and_bad_status_do_not(tmp_path):
     """A later episode may trade; a busy market or a disallowed status should not."""
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
