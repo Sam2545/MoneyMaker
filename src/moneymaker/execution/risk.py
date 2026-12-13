@@ -25,6 +25,7 @@ class RiskLimits:
     max_unhedged_notional: Decimal = Decimal(5)
     max_daily_loss: Decimal = Decimal(10)
     min_signal_age_s: float = 2.0
+    max_book_age_s: float | None = 10.0
     min_edge_per_contract: Decimal = Decimal("0.01")
     allowed_statuses: frozenset[str] = frozenset({"approved_equivalent"})
     hedge_retries: int = 2

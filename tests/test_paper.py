@@ -270,3 +270,28 @@ async def test_long_dated_pairs_are_journaled_as_refused_not_traded(tmp_path):
         assert t.sim[P].positions == {}
     finally:
         KM, PM = saved
+
+
+async def test_a_stale_book_is_refused_and_journaled(tmp_path):
+    """A leg whose book has not changed for longer than max_book_age_s should not trade."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db = trader(books, tmp_path)
+    signal = T0 + timedelta(seconds=3)
+    books["KX"].updated_ts = signal - timedelta(seconds=10.5)
+    books["pm"].updated_ts = signal
+    t.on_edge(pair(), live_edge(books), T0, signal)
+    await t.drain()
+    [(status, reason)] = db.execute("SELECT status, reason FROM paper_trades").fetchall()
+    assert status == "refused" and reason == "kalshi book 10.5 s old (limit 10 s)"
+
+
+async def test_a_book_within_the_age_limit_trades(tmp_path):
+    """A quiet book younger than max_book_age_s should still trade."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _ = trader(books, tmp_path)
+    signal = T0 + timedelta(seconds=3)
+    books["KX"].updated_ts = signal - timedelta(seconds=8)
+    books["pm"].updated_ts = signal
+    t.on_edge(pair(), live_edge(books), T0, signal)
+    await t.drain()
+    assert [r.status for r in t.results] == ["hedged"]
