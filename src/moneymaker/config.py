@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     pm_fee_theta: Decimal | None = None
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0
+    kalshi_ws_silence_s: float = 30.0
+    feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
 
     @property
