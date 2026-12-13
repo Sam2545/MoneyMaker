@@ -177,7 +177,7 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
 
     title = (f"MoneyMaker daily · {end.astimezone():%b %d}: settled {money(s_net)}"
              if settled else f"MoneyMaker daily · {end.astimezone():%b %d}: nothing settled")
-    out = [f"{start.astimezone():%b %d %-I%p} → {end.astimezone():%b %d %-I%p %Z}", ""]
+    out = [f"{start.astimezone():%b %d %-I:%M%p} → {end.astimezone():%b %d %-I:%M%p %Z}", ""]
 
     pending = sum(1 for r in trades if r[1] != "refused") - len(settled)
     wait = f" · {pending} pending" if pending > 0 else ""

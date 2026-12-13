@@ -184,6 +184,7 @@ class Monitor:
         self.paper_latency_ms: dict[Venue, float] = {}
         self.paper_latency_probed: datetime | None = None
         self.started_at = clock()
+        self.status_window = timedelta(hours=2)
 
     def _store_episode(self, episode: Episode) -> None:
         """Writes a closed episode to the opportunities table and logs it."""
@@ -570,12 +571,12 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     """Returns the short status text sent with each liveness ping.
 
     It holds today's episode counts and, when paper trading, results since this monitor
-    started, then results since the first paper trade in total and per capital class: trades,
-    what the edges were seen to be worth (taken plus refused, stale-book refusals left out),
-    locked net, and what settled trades actually made.
+    started, then the last status_window (the ping interval) in total and per capital class:
+    trades, locked net against expected, and refusals with what they were expected to make,
+    stale-book refusals left out. Longer views are in the 8am daily report.
     """
     from moneymaker.execution.journal import summarize_trades
-    from moneymaker.execution.settlement import lifetime_totals, settled_totals
+    from moneymaker.execution.settlement import settled_totals
 
     lines = [
         f"{iso(at)} pairs {len(monitor.pairs)} · books {monitor.synced_books()}/"
@@ -597,18 +598,17 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     lines.append(f"since restart {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
                  f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
-    life = lifetime_totals(db)
-    if life["first"] is None:
-        return lines
-    t = life["total"]
-    broke = f" · {t['broken_hedges']} hedges paid nothing" if t["broken_hedges"] else ""
-    lines.append(f"since {life['first']:%b %d}: {t['traded']} traded · seen "
-                 f"${t['taken'] + t['refused']:,.2f} (taken ${t['taken']:,.2f} + refused "
-                 f"${t['refused']:,.2f}) · net ${t['net']:,.2f} · settled "
-                 f"${t['settled_net']:,.2f} on {t['settled']}{broke}")
-    for name, g in life["by_horizon"].items():
-        lines.append(f"  {name}: {g['traded']} traded · seen ${g['taken'] + g['refused']:,.2f} · "
-                     f"net ${g['net']:,.2f} · settled ${g['settled_net']:,.2f}")
+    hours = monitor.status_window.total_seconds() / 3600
+    w = summarize_trades(db, "paper_trades", at - monitor.status_window)
+    w_traded = w["trades"] - w["by_status"].get("refused", 0)
+    refused = sum(h["refused"] for h in w["by_horizon"].values())
+    refused_exp = sum(h["refused_expected"] for h in w["by_horizon"].values())
+    lines.append(f"last {hours:g}h: {w_traded} traded · net ${w['net']:,.2f} (expected "
+                 f"${w['expected_net']:,.2f}) · {refused:.0f} refused "
+                 f"(${refused_exp:,.2f} expected)")
+    for name, h in w["by_horizon"].items():
+        lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
+                     f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
     return lines
 
 
@@ -826,6 +826,7 @@ async def run_monitor(
     engine_task = (asyncio.create_task(engine.run(lambda: monitor.tracker.open.values(),
                                                   lambda: datetime.now(UTC)))
                    if engine is not None else None)
+    monitor.status_window = timedelta(hours=settings.notify_every_hours)
     updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)

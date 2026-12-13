@@ -529,7 +529,8 @@ async def test_lag_probe_catches_a_short_stall():
 
 def test_status_lines_include_paper_results(tmp_path):
     """The ping status should hold today's episodes and, when paper trading, results since the
-    restart and since the first trade, per class, leaving stale-book refusals out of seen."""
+    restart and over the last ping interval per class, leaving stale-book refusals out."""
+    import json
     import sqlite3
 
     from moneymaker.execution.journal import TradeJournal
@@ -542,37 +543,36 @@ def test_status_lines_include_paper_results(tmp_path):
     assert lines == [lines[0], "today: 12 episodes, 3 lasting >= 2 s"]
     TradeJournal(store.db, "paper_trades")
     mon.paper_active = True
-    mon.started_at = T0 - timedelta(hours=1)
+    mon.started_at = T0 - timedelta(hours=5)
     lines = status_lines(mon, summary, T0)
-    assert lines[2] == ("since restart Nov 07 11:00 UTC: 0 traded · net $0.00 (expected $0.00) "
+    assert lines[2] == ("since restart Nov 07 07:00 UTC: 0 traded · net $0.00 (expected $0.00) "
                         "· settled $0.00 on 0")
-    assert len(lines) == 3
+    assert lines[3] == "last 2h: 0 traded · net $0.00 (expected $0.00) · 0 refused ($0.00 expected)"
+    assert len(lines) == 4
 
     def add(at, status, reason, exp, locked, horizon):
-        cur = store.db.execute(
+        store.db.execute(
             "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, "
             "planned, expected_net, locked_net, realized_loss, unhedged, detail) VALUES "
             "(?, 'k', 'p', 'L', ?, ?, 5, ?, ?, 0, 0, ?)",
             (at.isoformat(), status, reason, exp, locked,
              json.dumps({"plan": {"horizon": horizon}, "leg1": {"contracts": "5"},
                          "leg2": {"contracts": "5"}, "timings": {}})))
-        return cur.lastrowid
 
     add(T0 - timedelta(minutes=5), "hedged", "", 0.2, 0.15, "15min")
-    old = add(T0 - timedelta(days=3), "hedged", "", 0.3, 0.25, "hourly")
-    add(T0 - timedelta(days=2), "refused", "15min: market already traded 5 times", 0.5, 0, "15min")
-    add(T0 - timedelta(days=2), "refused", "kalshi book 42.0 s old (limit 10 s)", 9.0, 0, "15min")
-    from moneymaker.execution.settlement import SCHEMA
-    store.db.executescript(SCHEMA)
-    store.db.execute("INSERT INTO paper_settlements VALUES (?, 'yes', 'no', 5, 0.25, 'x')",
-                     (old,))
+    add(T0 - timedelta(minutes=50), "hedged", "", 0.1, 0.1, "hourly")
+    add(T0 - timedelta(hours=3), "hedged", "", 0.3, 0.25, "hourly")
+    add(T0 - timedelta(minutes=10), "refused", "15min: market already traded 5 times", 0.5, 0,
+        "15min")
+    add(T0 - timedelta(minutes=10), "refused", "kalshi book 42.0 s old (limit 10 s)", 9.0, 0,
+        "15min")
     lines = status_lines(mon, summary, T0)
-    assert lines[2].startswith("since restart Nov 07 11:00 UTC: 1 traded · net $0.15 "
-                               "(expected $0.20)")
-    assert lines[3] == ("since Nov 04: 2 traded · seen $1.00 (taken $0.50 + refused $0.50) · "
-                        "net $0.40 · settled $0.25 on 1")
-    assert lines[4] == "  15min: 1 traded · seen $0.70 · net $0.15 · settled $0.00"
-    assert lines[5] == "  hourly: 1 traded · seen $0.30 · net $0.25 · settled $0.25"
+    assert lines[2].startswith("since restart Nov 07 07:00 UTC: 3 traded · net $0.50 "
+                               "(expected $0.60)")
+    assert lines[3] == ("last 2h: 2 traded · net $0.25 (expected $0.30) · 2 refused "
+                        "($0.50 expected)")
+    assert lines[4] == "  15min: 1 traded, net $0.15 · 2 refused ($0.50 expected)"
+    assert lines[5] == "  hourly: 1 traded, net $0.10 · 0 refused ($0.00 expected)"
     assert len(lines) == 6
     path = tmp_path / "status.txt"
     write_status(path, lines)
