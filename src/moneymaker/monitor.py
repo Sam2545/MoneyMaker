@@ -569,45 +569,46 @@ class LagProbe:
 def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     """Returns the short status text sent with each liveness ping.
 
-    It holds today's opportunity counts and, when paper trading, paper results since this
-    monitor started, what those trades actually made once their markets settled, then the last
-    24 hours: count by status, net against expected, second-leg
-    completion, and one line per capital class with trades, net, and what refusals were
-    expected to make.
+    It holds today's episode counts and, when paper trading, results since this monitor
+    started, then results since the first paper trade in total and per capital class: trades,
+    what the edges were seen to be worth (taken plus refused, stale-book refusals left out),
+    locked net, and what settled trades actually made.
     """
     from moneymaker.execution.journal import summarize_trades
+    from moneymaker.execution.settlement import lifetime_totals, settled_totals
 
     lines = [
         f"{iso(at)} pairs {len(monitor.pairs)} · books {monitor.synced_books()}/"
         f"{len(monitor.books)} synced",
         f"today: {summary['episodes']} episodes, {summary['filtered_episodes']} lasting "
-        f">= {summary['min_seconds']:g} s, ${summary['filtered_total_net']:,.2f} max $",
+        f">= {summary['min_seconds']:g} s",
     ]
-    if monitor.paper_active:
-        db = monitor.store.db
-        s = summarize_trades(db, "paper_trades", monitor.started_at)
-        traded = s["trades"] - s["by_status"].get("refused", 0)
-        lat = monitor.paper_latency_ms
-        probed = monitor.paper_latency_probed
-        source = f"probed {probed:%H:%M} UTC" if probed else "from settings, no recent probe"
-        delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
-                 f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
-        lines.append(f"paper since start {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
-                     f"net ${s['net']:,.2f} vs expected ${s['expected_net']:,.2f}{delay}")
-        from moneymaker.execution.settlement import settled_totals
-
-        st = settled_totals(db, monitor.started_at)
-        broke = f" · {st['broken_hedges']} hedges paid nothing" if st["broken_hedges"] else ""
-        lines.append(f"  settled since start: {st['settled']} trades, actual "
-                     f"${st['settled_net']:,.2f} vs reported ${st['reported_net']:,.2f}{broke}")
-        p = summarize_trades(db, "paper_trades", at - timedelta(hours=24))
-        comp = "-" if p["completion"] is None else f"{p['completion'] * 100:.0f}%"
-        counts = ", ".join(f"{k} {v}" for k, v in sorted(p["by_status"].items())) or "none"
-        lines.append(f"paper 24h: {p['trades']} trades ({counts}) · net ${p['net']:,.2f} vs "
-                     f"expected ${p['expected_net']:,.2f} · completion {comp}")
-        for name, h in p["by_horizon"].items():
-            lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
-                         f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
+    if not monitor.paper_active:
+        return lines
+    db = monitor.store.db
+    s = summarize_trades(db, "paper_trades", monitor.started_at)
+    traded = s["trades"] - s["by_status"].get("refused", 0)
+    st = settled_totals(db, monitor.started_at)
+    lat = monitor.paper_latency_ms
+    probed = monitor.paper_latency_probed
+    source = f"probed {probed:%H:%M} UTC" if probed else "from settings, no recent probe"
+    delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
+             f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
+    lines.append(f"since restart {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
+                 f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
+                 f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
+    life = lifetime_totals(db)
+    if life["first"] is None:
+        return lines
+    t = life["total"]
+    broke = f" · {t['broken_hedges']} hedges paid nothing" if t["broken_hedges"] else ""
+    lines.append(f"since {life['first']:%b %d}: {t['traded']} traded · seen "
+                 f"${t['taken'] + t['refused']:,.2f} (taken ${t['taken']:,.2f} + refused "
+                 f"${t['refused']:,.2f}) · net ${t['net']:,.2f} · settled "
+                 f"${t['settled_net']:,.2f} on {t['settled']}{broke}")
+    for name, g in life["by_horizon"].items():
+        lines.append(f"  {name}: {g['traded']} traded · seen ${g['taken'] + g['refused']:,.2f} · "
+                     f"net ${g['net']:,.2f} · settled ${g['settled_net']:,.2f}")
     return lines
 
 

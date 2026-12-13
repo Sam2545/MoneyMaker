@@ -528,7 +528,8 @@ async def test_lag_probe_catches_a_short_stall():
 
 
 def test_status_lines_include_paper_results(tmp_path):
-    """The ping status should hold today's episodes and, when paper trading, paper results."""
+    """The ping status should hold today's episodes and, when paper trading, results since the
+    restart and since the first trade, per class, leaving stale-book refusals out of seen."""
     import sqlite3
 
     from moneymaker.execution.journal import TradeJournal
@@ -538,32 +539,41 @@ def test_status_lines_include_paper_results(tmp_path):
     summary = {"episodes": 12, "filtered_episodes": 3, "min_seconds": 2.0,
                "filtered_total_net": 4.5}
     lines = status_lines(mon, summary, T0)
-    assert len(lines) == 2 and "12 episodes" in lines[1]
+    assert lines == [lines[0], "today: 12 episodes, 3 lasting >= 2 s"]
     TradeJournal(store.db, "paper_trades")
     mon.paper_active = True
     mon.started_at = T0 - timedelta(hours=1)
     lines = status_lines(mon, summary, T0)
-    assert lines[2] == "paper since start Nov 07 11:00 UTC: 0 traded · net $0.00 vs expected $0.00"
-    assert lines[3] == "  settled since start: 0 trades, actual $0.00 vs reported $0.00"
-    assert lines[4].startswith("paper 24h: 0 trades") and len(lines) == 5
-    store.db.execute(
-        "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
-        "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, 'k', 'p', 'L', "
-        "'hedged', '', 5, 0.2, 0.15, 0, 0, ?)",
-        ((T0 - timedelta(minutes=5)).isoformat(), '{"plan": {"horizon": "15min"}, '
-         '"leg1": {"contracts": "5"}, "leg2": {"contracts": "5"}, "timings": {}}'))
+    assert lines[2] == ("since restart Nov 07 11:00 UTC: 0 traded · net $0.00 (expected $0.00) "
+                        "· settled $0.00 on 0")
+    assert len(lines) == 3
+
+    def add(at, status, reason, exp, locked, horizon):
+        cur = store.db.execute(
+            "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, "
+            "planned, expected_net, locked_net, realized_loss, unhedged, detail) VALUES "
+            "(?, 'k', 'p', 'L', ?, ?, 5, ?, ?, 0, 0, ?)",
+            (at.isoformat(), status, reason, exp, locked,
+             json.dumps({"plan": {"horizon": horizon}, "leg1": {"contracts": "5"},
+                         "leg2": {"contracts": "5"}, "timings": {}})))
+        return cur.lastrowid
+
+    add(T0 - timedelta(minutes=5), "hedged", "", 0.2, 0.15, "15min")
+    old = add(T0 - timedelta(days=3), "hedged", "", 0.3, 0.25, "hourly")
+    add(T0 - timedelta(days=2), "refused", "15min: market already traded 5 times", 0.5, 0, "15min")
+    add(T0 - timedelta(days=2), "refused", "kalshi book 42.0 s old (limit 10 s)", 9.0, 0, "15min")
+    from moneymaker.execution.settlement import SCHEMA
+    store.db.executescript(SCHEMA)
+    store.db.execute("INSERT INTO paper_settlements VALUES (?, 'yes', 'no', 5, 0.25, 'x')",
+                     (old,))
     lines = status_lines(mon, summary, T0)
-    assert lines[2].endswith(": 1 traded · net $0.15 vs expected $0.20")
-    assert lines[5] == "  15min: 1 traded, net $0.15 · 0 refused ($0.00 expected)"
-    store.db.execute(
-        "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
-        "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, 'k', 'p', 'L', "
-        "'hedged', '', 5, 0.3, 0.25, 0, 0, ?)",
-        ((T0 - timedelta(hours=2)).isoformat(), '{"plan": {"horizon": "15min"}, '
-         '"leg1": {"contracts": "5"}, "leg2": {"contracts": "5"}, "timings": {}}'))
-    lines = status_lines(mon, summary, T0)
-    assert lines[2].endswith(": 1 traded · net $0.15 vs expected $0.20")
-    assert lines[4].startswith("paper 24h: 2 trades") and "net $0.40" in lines[4]
+    assert lines[2].startswith("since restart Nov 07 11:00 UTC: 1 traded · net $0.15 "
+                               "(expected $0.20)")
+    assert lines[3] == ("since Nov 04: 2 traded · seen $1.00 (taken $0.50 + refused $0.50) · "
+                        "net $0.40 · settled $0.25 on 1")
+    assert lines[4] == "  15min: 1 traded · seen $0.70 · net $0.15 · settled $0.00"
+    assert lines[5] == "  hourly: 1 traded · seen $0.30 · net $0.25 · settled $0.25"
+    assert len(lines) == 6
     path = tmp_path / "status.txt"
     write_status(path, lines)
     assert path.read_text().splitlines() == lines
