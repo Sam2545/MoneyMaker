@@ -170,6 +170,7 @@ class AutoApprover:
         self.polarity_min = float(settings.get("polarity_min", 0.90))
         self.same_event_margin = float(settings.get("same_event_margin", 0.15))
         self.same_event_floor = float(settings.get("same_event_floor", 0.25))
+        self.blocked_series = tuple(settings.get("blocked_kalshi_series", ()))
 
     @classmethod
     def from_store(cls, store: MatchStore, thresholds: Thresholds) -> AutoApprover:
@@ -227,6 +228,9 @@ class AutoApprover:
         if tpl is None or tpl.count == 0:
             return AutoDecision(False, None, ["no approved template"])
         refuse: list[str] = []
+        series = kalshi.venue_market_id.split("-", 1)[0]
+        if series in self.blocked_series:
+            refuse.append(f"Kalshi series {series} is blocked in thresholds.toml")
         if tpl.conflicted:
             refuse.append("template conflicted by a user rejection or polarity")
         if tpl.count < self.min_examples:

@@ -275,3 +275,22 @@ def test_pipeline_keeps_user_decisions():
     assert routed.status == "uncertain"
     assert store.upsert_routed(ETH_K, ETH_P, "h", 0.9, routed) == "uncertain"
     assert store.get_match(ETH_K, ETH_P)["decided_by"] == "user"
+
+
+def test_refuses_a_blocked_kalshi_series():
+    """When the Kalshi market's series is in blocked_kalshi_series, it should refuse."""
+    store = store_with((BTC_K, BTC_P, "approved_equivalent", None))
+    approver = AutoApprover.from_store(store, T)
+    k, p = market(ETH_K), market(ETH_P)
+    approver.blocked_series = (ETH_K.split("-", 1)[0],)
+    d = approver.check(k, p, shape(k, p), uncertain())
+    assert not d.approved
+    assert any("is blocked" in r for r in d.reasons)
+
+
+def test_shipped_thresholds_block_xrp_15_minute_and_range_pairs():
+    """The shipped thresholds should keep XRP 15-minute and XRP range pairs from auto-approving."""
+    from moneymaker.matching.routing import Thresholds
+
+    blocked = Thresholds.load().data["auto"]["blocked_kalshi_series"]
+    assert "KXXRP15M" in blocked and "KXXRP" in blocked
