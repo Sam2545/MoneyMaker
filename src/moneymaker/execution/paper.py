@@ -220,6 +220,10 @@ class AutoTrader:
             settle = settles_at(pair.kalshi, pair.pm)
             horizon = classify(None if settle is None else settle - now,
                                self.budgets.horizons)
+            stale = self.stale_leg(pair, now)
+            if stale:
+                self._refuse(ctx, edge, fees, age, now, stale, horizon.name)
+                return
             self.budgets.release(now)
             allowed, why = self.budgets.max_contracts(
                 horizon, pair.key, {c.venue: c.per_contract for c in costs}, now)
@@ -247,6 +251,25 @@ class AutoTrader:
             log.warning("paper.trade_failed", pair=pair.key, error=repr(exc)[:300])
         finally:
             self.busy -= markets
+
+    def stale_leg(self, pair, now: datetime) -> str | None:
+        """Returns why a leg's book is too old to trade on, or None when both are fresh.
+
+        A book's age is the time since it last changed at any level; max_book_age_s None
+        turns the check off.
+        """
+        limit = self.limits.max_book_age_s
+        if limit is None:
+            return None
+        for venue, market_id in ((Venue.KALSHI, pair.kalshi.venue_market_id),
+                                 (Venue.POLYMARKET_US, pair.pm.venue_market_id)):
+            book = self.sim[venue].books(venue, market_id)
+            if book is None or book.updated_ts is None:
+                return f"{venue.value} book has no update time"
+            age = (now - book.updated_ts).total_seconds()
+            if age > limit:
+                return f"{venue.value} book {age:.1f} s old (limit {limit:g} s)"
+        return None
 
     def _refuse(self, ctx: PairContext, edge: Edge, fees: FeeModel, age: float, now: datetime,
                 reason: str, horizon: str) -> None:

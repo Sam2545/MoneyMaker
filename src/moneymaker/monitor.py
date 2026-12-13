@@ -167,7 +167,7 @@ class Monitor:
         self.books: dict[BookKey, OrderBook] = {}
         self.feed_stale_s = feed_stale_s
         self.venue_seen: dict[str, datetime] = {}
-        self.stale: set[str] = set()
+        self.stale: dict[str, datetime] = {}
         self.stale_events = 0
         self.tracker = EpisodeTracker(self._store_episode, session_uid)
         self.updates = 0
@@ -228,8 +228,9 @@ class Monitor:
         self.updates += 1
         self.venue_seen[venue] = self.clock()
         if venue in self.stale:
-            self.stale.discard(venue)
-            log.info("monitor.feed_resumed", venue=venue)
+            since = self.stale.pop(venue)
+            log.info("monitor.feed_resumed", venue=venue,
+                     silent_s=round((self.venue_seen[venue] - since).total_seconds(), 1))
         self.books[key] = book
         for pair in self.by_book.get(key, ()):
             self.evaluate(pair, trigger=venue)
@@ -294,6 +295,12 @@ class Monitor:
             return None
         return pairs[0].kalshi if venue is Venue.KALSHI else pairs[0].pm
 
+    def expect_feeds(self, venues: Sequence[str], now: datetime, grace_s: float) -> None:
+        """Starts the silence clock for venues that have not sent a book yet, allowing grace_s
+        for the first subscription, so a feed that never connects is caught too."""
+        for venue in venues:
+            self.venue_seen.setdefault(venue, now + timedelta(seconds=grace_s))
+
     def stale_feed(self, now: datetime) -> str | None:
         """Returns a venue that has sent no book update for feed_stale_s, if any.
 
@@ -301,15 +308,16 @@ class Monitor:
         """
         if self.feed_stale_s is None:
             return None
+        found = None
         for venue, seen in self.venue_seen.items():
             if (now - seen).total_seconds() > self.feed_stale_s:
                 if venue not in self.stale:
-                    self.stale.add(venue)
+                    self.stale[venue] = seen
                     self.stale_events += 1
                     log.warning("monitor.feed_stale", venue=venue,
                                 silent_s=round((now - seen).total_seconds(), 1))
-                return venue
-        return None
+                found = found or venue
+        return found
 
     def sweep(self) -> None:
         """Closes open episodes whose pair is gone, has closed, lost a synced book, or whose
@@ -404,13 +412,19 @@ class Streams:
 
 
 HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"))
+VENUE_NAMES = {"kalshi": "Kalshi", "pm": "Polymarket US"}
+FEED_ALERT_AFTER_S = 30.0
+FEED_ALERT_GAP_S = 600.0
+FEED_START_GRACE_S = 60.0
 
 
 class PhoneUpdates:
     """Pushes the status summary to ntfy every interval and an urgent alert on any halt.
 
     The first update goes out once the first refresh has written the status file; a halt file
-    alerts once when it appears and again only after it has been removed and reappears.
+    alerts once when it appears and again only after it has been removed and reappears. A
+    venue feed silent for FEED_ALERT_AFTER_S sends an urgent alert, at most once per venue
+    every FEED_ALERT_GAP_S, and a follow-up when that venue's updates resume.
     """
 
     def __init__(self, notifier, status_path: Path, every_s: float,
@@ -422,6 +436,8 @@ class PhoneUpdates:
         self.max_lag_ms = 0.0
         self.alerted: set[Path] = set()
         self.tasks: set[asyncio.Task] = set()
+        self.down: dict[str, datetime] = {}
+        self.down_alerted_at: dict[str, datetime] = {}
 
     @classmethod
     def from_settings(cls, settings: Settings, status_path: Path) -> PhoneUpdates:
@@ -459,6 +475,35 @@ class PhoneUpdates:
             self._send(title, body, tags="chart_with_upwards_trend")
             self.next_at = now + timedelta(seconds=self.every_s)
             self.max_lag_ms = 0.0
+
+    def feeds(self, now: datetime, stale: dict[str, datetime]) -> None:
+        """Alerts on venues silent for FEED_ALERT_AFTER_S and on their recovery.
+
+        stale maps each stale venue to its last update time.
+        """
+        if self.notifier is None:
+            return
+        for venue, since in stale.items():
+            silent = (now - since).total_seconds()
+            if venue in self.down or silent < FEED_ALERT_AFTER_S:
+                continue
+            last = self.down_alerted_at.get(venue)
+            if last is not None and (now - last).total_seconds() < FEED_ALERT_GAP_S:
+                continue
+            self.down[venue] = since
+            self.down_alerted_at[venue] = now
+            name = VENUE_NAMES.get(venue, venue)
+            self._send(f"MoneyMaker: {name} feed down",
+                       f"No {name} book updates for {silent:,.0f} s (since "
+                       f"{since.astimezone():%H:%M:%S}). Its books are not used for trading "
+                       f"until it recovers.", tags="warning", urgent=True)
+        for venue in [v for v in self.down if v not in stale]:
+            since = self.down.pop(venue)
+            name = VENUE_NAMES.get(venue, venue)
+            self._send(f"MoneyMaker: {name} feed back",
+                       f"{name} book updates resumed after about "
+                       f"{(now - since).total_seconds():,.0f} s without updates.",
+                       tags="white_check_mark")
 
     def _send(self, title: str, body: str, **kw) -> None:
         """Sends without blocking the event loop."""
@@ -620,7 +665,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     from moneymaker.treasury import Treasury, TreasuryConfig
 
     limits = RiskLimits(allowed_statuses=frozenset({"approved_equivalent", "auto_approved"}),
-                        min_signal_age_s=settings.paper_min_signal_age_s)
+                        min_signal_age_s=settings.paper_min_signal_age_s,
+                        max_book_age_s=settings.paper_max_book_age_s or None)
     sim = {
         v: SimulatedVenue(v, monitor.book_for, monitor.market_for, lambda: monitor.fee_model,
                           latency_s=ms / 1000, cash=settings.paper_cash)
@@ -757,6 +803,7 @@ async def run_monitor(
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
+    monitor.expect_feeds(("kalshi", "pm"), datetime.now(UTC), FEED_START_GRACE_S)
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     with contextlib.suppress(NotImplementedError, RuntimeError):
@@ -825,6 +872,7 @@ async def run_monitor(
                 refreshing = asyncio.create_task(refresh())
                 next_refresh = now + refresh_min * 60
             monitor.sweep()
+            updates.feeds(datetime.now(UTC), monitor.stale)
             if recorder is not None and engine is not None:
                 wall = datetime.now(UTC)
                 running = survival_should_run(

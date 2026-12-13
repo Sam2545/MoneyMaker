@@ -31,7 +31,7 @@ def test_a_silent_venue_closes_episodes_as_feed_stale():
     assert set(mon.tracker.open) == {(ETH_K, ETH_P)}
     clock.advance(11)
     mon.sweep()
-    assert not mon.tracker.open and mon.stale == {"kalshi"}
+    assert not mon.tracker.open and set(mon.stale) == {"kalshi", "pm"}
     [opp] = store.opportunities_between("0", "9")
     assert opp["end_reason"] == "feed_stale" and opp["censored"] == 1
     assert mon.on_book("pm", pm_book("0.50")) is None and not mon.tracker.open
@@ -44,7 +44,7 @@ def test_a_resumed_venue_trades_again():
     mon.on_book("pm", pm_book("0.50"))
     clock.advance(11)
     mon.on_book("pm", pm_book("0.50"))
-    assert mon.stale == {"kalshi"} and not mon.tracker.open
+    assert set(mon.stale) == {"kalshi"} and not mon.tracker.open
     mon.on_book("kalshi", kalshi_book("0.40"))
     assert not mon.stale and set(mon.tracker.open) == {(ETH_K, ETH_P)}
     assert mon.stale_events == 1
@@ -153,3 +153,70 @@ def test_kalshi_errors_without_a_subscription_do_not_reconnect(monkeypatch):
 
     asyncio.run(run())
     assert len(connects) == 1
+
+
+class Sent:
+    """A notifier that records what it was asked to send."""
+
+    def __init__(self) -> None:
+        """Starts with nothing sent."""
+        self.sent: list[tuple[str, bool]] = []
+
+    async def send(self, title: str, body: str, *, tags: str = "", urgent: bool = False) -> bool:
+        """Records the title and urgency."""
+        self.sent.append((title, urgent))
+        return True
+
+
+def alerts(steps) -> list[tuple[str, bool]]:
+    """Runs (seconds after T0, stale map) steps through PhoneUpdates.feeds; returns sends."""
+    from datetime import timedelta
+
+    from test_monitor import T0
+
+    from moneymaker.monitor import PhoneUpdates
+
+    note = Sent()
+
+    async def run():
+        phone = PhoneUpdates(note, __import__("pathlib").Path("/nonexistent"), 3600)
+        for at, stale in steps:
+            phone.feeds(T0 + timedelta(seconds=at),
+                        {v: T0 + timedelta(seconds=s) for v, s in stale.items()})
+        await asyncio.sleep(0)
+    asyncio.run(run())
+    return note.sent
+
+
+def test_a_feed_down_for_30_s_alerts_once_then_reports_recovery():
+    """A venue silent 30 s should send one urgent alert and one recovery message."""
+    sent = alerts([(15, {"kalshi": 0}), (31, {"kalshi": 0}), (60, {"kalshi": 0}), (90, {})])
+    assert sent == [("MoneyMaker: Kalshi feed down", True),
+                    ("MoneyMaker: Kalshi feed back", False)]
+
+
+def test_short_silences_do_not_alert():
+    """A venue stale for under 30 s, as around a resubscribe, should send nothing."""
+    assert alerts([(12, {"pm": 0}), (25, {"pm": 0}), (26, {})]) == []
+
+
+def test_a_flapping_feed_alerts_at_most_every_ten_minutes():
+    """A second outage within ten minutes of the first alert should not alert again."""
+    sent = alerts([(31, {"kalshi": 0}), (40, {}), (300, {"kalshi": 200}), (400, {}),
+                   (700, {"kalshi": 650}), (720, {})])
+    assert [t for t, _ in sent] == ["MoneyMaker: Kalshi feed down", "MoneyMaker: Kalshi feed back",
+                                    "MoneyMaker: Kalshi feed down", "MoneyMaker: Kalshi feed back"]
+
+
+def test_a_feed_that_never_connects_goes_stale_after_the_grace():
+    """A venue that sends nothing after startup should go stale once the grace has passed."""
+    mon, clock, _ = guarded()
+    mon.expect_feeds(("kalshi", "pm"), clock(), 60)
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(65)
+    mon.on_book("pm", pm_book("0.50"))
+    assert mon.stale_feed(clock()) is None
+    clock.advance(10)
+    mon.on_book("pm", pm_book("0.50"))
+    mon.sweep()
+    assert set(mon.stale) == {"kalshi"}
