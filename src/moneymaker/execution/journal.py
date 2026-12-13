@@ -46,6 +46,8 @@ class TradeJournal:
             "signal_age_s": plan.signal_age_s,
             "horizon": plan.horizon,
         }, **result.summary()}
+        if plan.available is not None:
+            detail["available"] = plan.available
         self.db.execute(
             f"INSERT INTO {self.table} (started_at, kalshi_id, pm_id, label, status, reason, "
             "planned, expected_net, locked_net, realized_loss, unhedged, detail) "

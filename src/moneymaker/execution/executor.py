@@ -67,6 +67,7 @@ class PairPlan:
     signal_age_s: float
     detected_at: datetime
     horizon: str = ""
+    available: dict | None = None
 
     def leg(self, venue: Venue) -> LegPlan:
         """Returns the plan's leg on venue."""

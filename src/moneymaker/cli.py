@@ -552,6 +552,43 @@ async def cmd_notify_test() -> None:
     print("sent" if ok else "ntfy did not accept the message; check NTFY_TOPIC and the network")
 
 
+async def cmd_daily_report(send: bool) -> None:
+    """Prints the 24-hour paper summary and, with send, pushes it to NTFY_TOPIC quietly.
+
+    It runs as its own process from the launchd daily job, apart from the monitor, and opens
+    the database read-only.
+    """
+    import tomllib
+    from datetime import UTC, datetime
+
+    from moneymaker.config import get_settings
+    from moneymaker.daily_report import build, open_read_only
+    from moneymaker.notify import Notifier
+
+    s = get_settings()
+    thresholds = Path(__file__).parent / "matching" / "thresholds.toml"
+    blocked = tuple(tomllib.loads(thresholds.read_text()).get("auto", {})
+                    .get("blocked_kalshi_series", ()))
+    db = open_read_only(s.match_db_path)
+    try:
+        title, body = build(db, datetime.now(UTC), blocked_series=blocked)
+    finally:
+        db.close()
+    print(title)
+    print(body)
+    if not send:
+        return
+    if s.ntfy_topic is None:
+        raise SystemExit("set NTFY_TOPIC in .env first")
+    n = Notifier(s.ntfy_server, s.ntfy_topic.get_secret_value())
+    try:
+        ok = await n.send(title, body, tags="bar_chart")
+    finally:
+        await n.aclose()
+    if not ok:
+        raise SystemExit("ntfy did not accept the daily report")
+
+
 async def cmd_paper_settle() -> None:
     """Settles closed paper trades against real market results and prints the totals."""
     from datetime import UTC, datetime
@@ -827,6 +864,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     sub.add_parser("notify-test", help="send a test push notification to NTFY_TOPIC")
 
     sub.add_parser("paper-settle", help="settle closed paper trades against real results")
+    p = sub.add_parser("daily-report", help="print the 24-hour paper summary")
+    p.add_argument("--send", action="store_true", help="also push it to NTFY_TOPIC")
 
     p = sub.add_parser("latency-probe",
                        help="time resting $0.01 orders on each venue and store the medians")
@@ -927,6 +966,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_sync(args.check)
         elif args.cmd == "paper-settle":
             asyncio.run(cmd_paper_settle())
+        elif args.cmd == "daily-report":
+            asyncio.run(cmd_daily_report(args.send))
         elif args.cmd == "latency-probe":
             asyncio.run(cmd_latency_probe(max(1, min(args.orders, 20))))
         elif args.cmd == "notify-test":

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -28,6 +28,39 @@ from moneymaker.portfolio import Balance, Fill, Order, Position
 from moneymaker.treasury import leg_costs
 
 log = structlog.get_logger(__name__)
+
+SCALE_SIZES = (20, 50)
+
+
+def available_depth(ctx: PairContext, edge: Edge, fees: FeeModel, min_edge: Decimal, age: float,
+                    now: datetime) -> dict:
+    """Returns what the books offered when the trader decided, for sizing studies.
+
+    contracts counts the pairs, at the monitor's half-depth of each level, whose own edge after
+    fees is at least min_edge; net is what all of them would make; at_size holds the expected
+    net of the first 20 and 50 of them (fewer when fewer were there); levels lists each
+    matched piece as [kalshi price, pm price, contracts].
+    """
+    rate_k, rate_p = fees.rate(ctx.kalshi), fees.rate(ctx.pm)
+    one = Decimal(1)
+    n = Decimal(0)
+    levels = []
+    for (pk, ck), (pp, _) in zip(edge.fills_a, edge.fills_b, strict=False):
+        marginal = one - pk - pp - rate_k * pk * (one - pk) - rate_p * pp * (one - pp)
+        if marginal < min_edge:
+            break
+        n += ck
+        levels.append([float(pk), float(pp), float(ck)])
+    whole = n.to_integral_value(rounding="ROUND_FLOOR")
+
+    def net_at(size: Decimal) -> float:
+        if size < 1:
+            return 0.0
+        return float(trimmed_plan(ctx, edge, size, fees, age, now).expected_net)
+
+    return {"contracts": float(n), "net": net_at(whole),
+            "at_size": {str(k): net_at(min(Decimal(k), whole)) for k in SCALE_SIZES},
+            "levels": levels}
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
@@ -237,7 +270,8 @@ class AutoTrader:
                              f"{horizon.name}: sized to 0 (bound by {sizing.binding})",
                              horizon.name)
                 return
-            plan = trimmed_plan(ctx, edge, contracts, fees, age, now, horizon.name)
+            plan = replace(trimmed_plan(ctx, edge, contracts, fees, age, now, horizon.name),
+                           available=self.available(ctx, edge, fees, age, now))
             result = await self.executor.execute(plan)
             self.results.append(result)
             if result.leg1.contracts > 0:
@@ -271,13 +305,23 @@ class AutoTrader:
                 return f"{venue.value} book {age:.1f} s old (limit {limit:g} s)"
         return None
 
+    def available(self, ctx: PairContext, edge: Edge, fees: FeeModel, age: float,
+                  now: datetime) -> dict | None:
+        """Returns the books' depth at decision time, or None when it cannot be worked out."""
+        try:
+            return available_depth(ctx, edge, fees, self.limits.min_edge_per_contract, age, now)
+        except Exception as exc:
+            log.warning("paper.available_failed", error=repr(exc)[:200])
+            return None
+
     def _refuse(self, ctx: PairContext, edge: Edge, fees: FeeModel, age: float, now: datetime,
                 reason: str, horizon: str) -> None:
         """Journals a trade the budgets or caps blocked, with what it was expected to make."""
         n = min(edge.contracts, self.limits.max_contracts).to_integral_value(rounding="ROUND_FLOOR")
         if n < 1 or self.executor.journal is None:
             return
-        plan = trimmed_plan(ctx, edge, n, fees, age, now, horizon)
+        plan = replace(trimmed_plan(ctx, edge, n, fees, age, now, horizon),
+                       available=self.available(ctx, edge, fees, age, now))
         result = TradeResult("refused", reason)
         self.results.append(result)
         self.executor.journal(plan, result)
