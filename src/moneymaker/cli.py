@@ -553,15 +553,18 @@ async def cmd_notify_test() -> None:
 
 
 async def cmd_latency_probe(orders: int) -> None:
-    """Times orders resting $0.01 buys on each venue and stores each venue's median round trip.
+    """Times resting $0.01 buys on each venue and stores each venue's median round trip.
 
-    Every order is cancelled; any failure sends an urgent phone alert and exits non-zero.
+    Each venue is probed on its own, so one failing does not skip the other; a failed venue keeps
+    its previous delay and the run exits non-zero. Only an order that could not be cancelled
+    sends a phone alert (urgent) and stops the run.
     """
     from datetime import UTC, datetime
     from decimal import Decimal
 
     from moneymaker.config import get_settings
     from moneymaker.latency_probe import (
+        CancelFailed,
         candidate_ids,
         candidate_pairs,
         last_markets,
@@ -575,22 +578,30 @@ async def cmd_latency_probe(orders: int) -> None:
     settings = get_settings()
     store = MatchStore(settings.match_db_path)
     clients = {Venue.KALSHI: KalshiClient(), Venue.POLYMARKET_US: PolymarketUSClient()}
+    failed: list[str] = []
     try:
         pairs = candidate_pairs(store.db, datetime.now(UTC))
         last = last_markets(store.db)
         chosen: str | None = None
         for venue, client in clients.items():
-            ids = candidate_ids(venue, pairs, last.get(venue), chosen)
-            market_id = await pick_market(client, venue, ids)
-            chosen = market_id
-            if venue is Venue.KALSHI:
-                await require_kalshi_shard_cash(client, market_id, Decimal("0.01"))
-            summary = await probe_venue(client, venue, market_id, orders)
+            try:
+                ids = candidate_ids(venue, pairs, last.get(venue), chosen)
+                market_id, side = await pick_market(client, venue, ids)
+                chosen = market_id
+                if venue is Venue.KALSHI:
+                    await require_kalshi_shard_cash(client, market_id, Decimal("0.01"))
+                summary = await probe_venue(client, venue, market_id, side, orders)
+            except CancelFailed:
+                raise
+            except (Exception, SystemExit) as exc:
+                failed.append(f"{venue.value}: {exc}")
+                print(f"error: {venue.value}: {exc}")
+                continue
             save(store.db, summary, datetime.now(UTC))
-            print(f"{venue.value} {market_id}: {len(summary.rtts_ms)} orders, median "
+            print(f"{venue.value} {market_id} {side.value}: {len(summary.rtts_ms)} orders, median "
                   f"{summary.median_ms:.1f} ms, mean {summary.mean_ms:.1f} ms, max "
                   f"{max(summary.rtts_ms):.1f} ms -> paper {summary.paper_ms} ms")
-    except (Exception, SystemExit) as exc:
+    except CancelFailed as exc:
         if settings.ntfy_topic is not None:
             n = Notifier(settings.ntfy_server, settings.ntfy_topic.get_secret_value())
             try:
@@ -603,6 +614,8 @@ async def cmd_latency_probe(orders: int) -> None:
         for client in clients.values():
             await client.aclose()
         store.close()
+    if failed:
+        raise SystemExit("latency probe failed for " + "; ".join(failed))
 
 
 class PgRemote:
