@@ -168,7 +168,8 @@ per episode and one trade at a time per market. Orders go to simulated venues th
 `PAPER_PM_LATENCY_MS` (default 200) or `PAPER_KALSHI_LATENCY_MS` (default 100), the measured
 `test-order` medians rounded up to 50 ms, and then fill against the live book as it is at that moment,
 using at most half of each level, with fees from the same model as the monitor. Hand-approved
-and auto-approved pairs trade, under the pilot limits otherwise. Nothing is sent to either
+and auto-approved pairs trade, at up to 10 contracts, $20 per pair and a $10 first leg, under
+the pilot limits otherwise. Nothing is sent to either
 exchange. Trades go to the `paper_trades` table, and paper halts write `data/HALT.paper`, which
 never blocks live trading. Simulated cash starts at `PAPER_CASH` ($1,000 per venue). When a
 market closes, its simulated position is released and its cost credited back, so cash and the
@@ -179,8 +180,8 @@ Trades are classed by the time left until the earlier of the two markets' close 
 because that is how long their capital is locked: 15min (up to 30 min), hourly (2 h), daily
 (36 h), weekly (8 days) and long (beyond, or unknown). Each class has its own per-venue
 budget, $50 / $35 / $25 / $15, and long-dated pairs are not traded but still recorded. A
-market takes at most 5 trades and $25 at least 30 s apart in the 15min class, and 2 trades
-and $10 in hourly and 3 and $15 in daily and weekly, at least 60 s apart. Anything a budget or cap blocks is journaled as `refused` with its
+market takes at most 5 trades and $50 at least 30 s apart in the 15min class, and 2 trades
+and $20 in hourly and 3 and $30 in daily and weekly, at least 60 s apart. Anything a budget or cap blocks is journaled as `refused` with its
 reason and expected profit, so `trades --paper` shows per class what was traded, its net, and
 what the limits gave up (`execution/horizons.py`).
 
