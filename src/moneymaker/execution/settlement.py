@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -185,3 +186,55 @@ def settled_totals(db: sqlite3.Connection, start: datetime | None = None) -> dic
         "WHERE t.started_at >= ?", (since,)).fetchone()
     return {"settled": n, "settled_net": round(net, 4), "reported_net": round(locked, 4),
             "broken_hedges": broke}
+
+
+STALE_BOOK_REASON = re.compile(r"book (?:\d+(?:\.\d+)? s old|has no update time)")
+HORIZON_ORDER = ("15min", "hourly", "daily", "weekly", "long")
+
+
+def is_stale_refusal(reason: str | None) -> bool:
+    """Returns True when a refusal was for a stale book, whose edge was likely never real."""
+    return bool(reason and STALE_BOOK_REASON.search(reason))
+
+
+def lifetime_totals(db: sqlite3.Connection) -> dict:
+    """Returns paper results since the first paper trade, in total and per capital class.
+
+    Each group holds traded count, seen (expected of trades taken plus refusals, leaving out
+    stale-book refusals), taken (expected of trades taken), refused (expected of refusals),
+    net (locked minus unwind losses), settled count, settled actual and hedges that paid
+    nothing. Trades from before classes existed fall under "unclassed".
+    """
+    from moneymaker.execution.journal import SCHEMA as JOURNAL_SCHEMA
+
+    db.executescript(JOURNAL_SCHEMA.format(table="paper_trades"))
+    db.executescript(SCHEMA)
+    rows = db.execute(
+        "SELECT t.started_at, t.status, t.reason, t.expected_net, t.locked_net, "
+        "t.realized_loss, t.detail, s.settled_net, s.payout "
+        "FROM paper_trades t LEFT JOIN paper_settlements s ON s.trade_id = t.id").fetchall()
+
+    def group() -> dict:
+        return {"traded": 0, "taken": 0.0, "refused": 0.0, "net": 0.0, "settled": 0,
+                "settled_net": 0.0, "broken_hedges": 0}
+
+    total, by = group(), {}
+    first = None
+    for started, status, reason, exp, locked, loss, detail, s_net, payout in rows:
+        first = started if first is None or started < first else first
+        name = json.loads(detail).get("plan", {}).get("horizon") or "unclassed"
+        for g in (total, by.setdefault(name, group())):
+            if status == "refused":
+                if not is_stale_refusal(reason):
+                    g["refused"] += exp
+                continue
+            g["traded"] += 1
+            g["taken"] += exp
+            g["net"] += locked - loss
+            if s_net is not None:
+                g["settled"] += 1
+                g["settled_net"] += s_net
+                g["broken_hedges"] += int(status == "hedged" and payout == 0)
+    order = {h: i for i, h in enumerate(HORIZON_ORDER)}
+    return {"first": datetime.fromisoformat(first) if first else None, "total": total,
+            "by_horizon": dict(sorted(by.items(), key=lambda kv: order.get(kv[0], 99)))}
