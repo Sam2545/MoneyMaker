@@ -31,7 +31,7 @@ class Horizon:
 
 
 DEFAULT_HORIZONS = (
-    Horizon("15min", timedelta(minutes=30), Decimal(50), 2, Decimal(10)),
+    Horizon("15min", timedelta(minutes=30), Decimal(50), 5, Decimal(25), 30.0),
     Horizon("hourly", timedelta(hours=2), Decimal(35), 2, Decimal(10)),
     Horizon("daily", timedelta(hours=36), Decimal(25), 3, Decimal(15)),
     Horizon("weekly", timedelta(days=8), Decimal(15), 3, Decimal(15)),

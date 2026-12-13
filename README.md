@@ -179,8 +179,8 @@ Trades are classed by the time left until the earlier of the two markets' close 
 because that is how long their capital is locked: 15min (up to 30 min), hourly (2 h), daily
 (36 h), weekly (8 days) and long (beyond, or unknown). Each class has its own per-venue
 budget, $50 / $35 / $25 / $15, and long-dated pairs are not traded but still recorded. A
-market takes at most 2 trades and $10 in the 15min and hourly classes, 3 and $15 in daily and
-weekly, at least 60 s apart. Anything a budget or cap blocks is journaled as `refused` with its
+market takes at most 5 trades and $25 at least 30 s apart in the 15min class, and 2 trades
+and $10 in hourly and 3 and $15 in daily and weekly, at least 60 s apart. Anything a budget or cap blocks is journaled as `refused` with its
 reason and expected profit, so `trades --paper` shows per class what was traded, its net, and
 what the limits gave up (`execution/horizons.py`).
 

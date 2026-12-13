@@ -226,21 +226,30 @@ def test_budgets_cap_each_market_and_each_class():
     b = HorizonBudgets()
     cost = {K: D("0.47"), P: D("0.52")}
     n, why = b.max_contracts(fifteen, ("a", "x"), cost, T0)
-    assert why is None and n == D(10)
-    b.record(fifteen, ("a", "x"), {K: D("2.35"), P: D("2.60")}, T0 + timedelta(minutes=5), T0)
-    assert "less than 60 s" in b.max_contracts(fifteen, ("a", "x"), cost,
-                                               T0 + timedelta(seconds=30))[1]
-    n, _ = b.max_contracts(fifteen, ("a", "x"), cost, T0 + timedelta(seconds=61))
-    assert n == D(5)
-    b.record(fifteen, ("a", "x"), {K: D("2.35"), P: D("2.60")}, T0 + timedelta(minutes=5), T0)
-    assert "already traded 2 times" in b.max_contracts(fifteen, ("a", "x"), cost,
+    assert why is None and n == D(25)
+    spend = {K: D("2.35"), P: D("2.60")}
+    b.record(fifteen, ("a", "x"), spend, T0 + timedelta(minutes=5), T0)
+    assert "less than 30 s" in b.max_contracts(fifteen, ("a", "x"), cost,
+                                               T0 + timedelta(seconds=15))[1]
+    n, _ = b.max_contracts(fifteen, ("a", "x"), cost, T0 + timedelta(seconds=31))
+    assert n == D(20)
+    for _ in range(4):
+        b.record(fifteen, ("a", "x"), spend, T0 + timedelta(minutes=5), T0)
+    assert "already traded 5 times" in b.max_contracts(fifteen, ("a", "x"), cost,
+                                                       T0 + timedelta(minutes=2))[1]
+    hourly = DEFAULT_HORIZONS[1]
+    b.record(hourly, ("h", "x"), spend, T0 + timedelta(hours=1), T0)
+    assert "less than 60 s" in b.max_contracts(hourly, ("h", "x"), cost,
+                                               T0 + timedelta(seconds=45))[1]
+    b.record(hourly, ("h", "x"), spend, T0 + timedelta(hours=1), T0)
+    assert "already traded 2 times" in b.max_contracts(hourly, ("h", "x"), cost,
                                                        T0 + timedelta(minutes=2))[1]
     for i in range(9):
         b.record(fifteen, (f"m{i}", "y"), {K: D("4.70"), P: D("5.20")},
                  T0 + timedelta(minutes=5), T0)
     assert "budget is full" in b.max_contracts(fifteen, ("new", "z"), cost, T0)[1]
     b.release(T0 + timedelta(minutes=6))
-    assert b.max_contracts(fifteen, ("new", "z"), cost, T0 + timedelta(minutes=6))[0] == D(10)
+    assert b.max_contracts(fifteen, ("new", "z"), cost, T0 + timedelta(minutes=6))[0] == D(25)
     assert "not taken" in b.max_contracts(DEFAULT_HORIZONS[-1], ("l", "q"), cost, T0)[1]
 
 
