@@ -416,6 +416,11 @@ VENUE_NAMES = {"kalshi": "Kalshi", "pm": "Polymarket US"}
 FEED_ALERT_AFTER_S = 30.0
 FEED_ALERT_GAP_S = 600.0
 FEED_START_GRACE_S = 60.0
+# Paper trades are sized up from the live pilot's RiskLimits defaults (5 contracts, $10 pair,
+# $5 unhedged); manual live trades keep those defaults.
+PAPER_MAX_CONTRACTS = Decimal(10)
+PAPER_MAX_PAIR_NOTIONAL = Decimal(20)
+PAPER_MAX_UNHEDGED_NOTIONAL = Decimal(10)
 
 
 class PhoneUpdates:
@@ -666,7 +671,10 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
 
     limits = RiskLimits(allowed_statuses=frozenset({"approved_equivalent", "auto_approved"}),
                         min_signal_age_s=settings.paper_min_signal_age_s,
-                        max_book_age_s=settings.paper_max_book_age_s or None)
+                        max_book_age_s=settings.paper_max_book_age_s or None,
+                        max_contracts=PAPER_MAX_CONTRACTS,
+                        max_pair_notional=PAPER_MAX_PAIR_NOTIONAL,
+                        max_unhedged_notional=PAPER_MAX_UNHEDGED_NOTIONAL)
     sim = {
         v: SimulatedVenue(v, monitor.book_for, monitor.market_for, lambda: monitor.fee_model,
                           latency_s=ms / 1000, cash=settings.paper_cash)

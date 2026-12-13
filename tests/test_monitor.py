@@ -599,3 +599,20 @@ def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
                "filtered_total_net": 0.0}
     assert status_lines(mon, summary, now)[2].endswith(
         f" · delay PM 200 / Kalshi 150 ms (probed {now:%H:%M} UTC)")
+
+
+def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path):
+    """Paper trades should size to 10 contracts, $20 a pair and a $10 first leg; live keeps 5."""
+    from moneymaker.execution.risk import RiskLimits
+    from moneymaker.monitor import (
+        PAPER_MAX_CONTRACTS,
+        PAPER_MAX_PAIR_NOTIONAL,
+        PAPER_MAX_UNHEDGED_NOTIONAL,
+    )
+
+    assert D(10) == PAPER_MAX_CONTRACTS
+    assert D(20) == PAPER_MAX_PAIR_NOTIONAL
+    assert D(10) == PAPER_MAX_UNHEDGED_NOTIONAL
+    live = RiskLimits()
+    assert (live.max_contracts, live.max_pair_notional, live.max_unhedged_notional) == (
+        D(5), D(10), D(5))
