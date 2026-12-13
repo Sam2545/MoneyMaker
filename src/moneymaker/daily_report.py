@@ -1,8 +1,9 @@
 """Builds the once-a-day paper trading summary sent to the phone.
 
-It covers the 24 hours before `end`: what settled and what it actually made, what was locked
-against what was expected, results per capital class, why trades were refused, the health of
-the feeds and the latency probe, and a few suggestions when a rule or a fault stands out.
+It covers the trades made in the 24 hours before `end`: what those that have settled actually
+made and how many are still pending, what was locked against what was expected, results per
+capital class, why trades were refused, the health of the feeds and the latency probe, and a
+few suggestions when a rule or a fault stands out.
 """
 
 from __future__ import annotations
@@ -146,13 +147,13 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
                    "WHERE started_at >= ? AND started_at < ?", (lo, hi))
     settled = query(db, "SELECT t.kalshi_id, t.status, t.detail, s.settled_net, s.payout "
                     "FROM paper_settlements s JOIN paper_trades t ON t.id = s.trade_id "
-                    "WHERE s.checked_at >= ? AND s.checked_at < ?", (lo, hi))
+                    "WHERE t.started_at >= ? AND t.started_at < ?", (lo, hi))
     health = read_health(log_dir, start, end)
 
     def horizon(detail: str) -> str:
         return json.loads(detail).get("plan", {}).get("horizon") or "unclassed"
 
-    # Settled in the window, whenever the trade was made.
+    # Trades made in the window that have settled since.
     s_net = sum(r[3] for r in settled)
     broken = [r for r in settled if r[1] == "hedged" and r[4] == 0]
     # Trades made in the window.
@@ -167,7 +168,9 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
              if settled else f"MoneyMaker daily · {end.astimezone():%b %d}: nothing settled")
     out = [f"{start.astimezone():%b %d %-I%p} → {end.astimezone():%b %d %-I%p %Z}", ""]
 
-    out.append(f"SETTLED {money(s_net)} on {len(settled)} trades · "
+    pending = sum(1 for r in trades if r[1] != "refused") - len(settled)
+    wait = f" · {pending} pending" if pending > 0 else ""
+    out.append(f"SETTLED {money(s_net)} on {len(settled)} trades{wait} · "
                f"{len(broken)} broken hedges")
     cap = f" → {capture:.0%} captured" if capture is not None else ""
     out.append(f"Locked {money(net)} on {len(done)} trades · expected ${expected:,.2f}{cap}")
@@ -184,7 +187,7 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
                 line += f" (without blocked series {money(row[0][0])})"
         out.append(line)
 
-    out += ["", "BY CLASS (made in window · settled in window)"]
+    out += ["", "BY CLASS"]
     classes: dict[str, dict] = {}
     for r in done:
         c = classes.setdefault(horizon(r[7]), {"traded": 0, "net": 0.0, "settled": 0.0, "n": 0})
