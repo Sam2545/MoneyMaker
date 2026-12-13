@@ -74,6 +74,10 @@ class KalshiSeqGap(Exception):
     pass
 
 
+class KalshiFeedLost(Exception):
+    """The WebSocket is open but its book feed has stopped: a subscription error or silence."""
+
+
 def _ts(v: str | None) -> datetime | None:
     """Parses an ISO-8601 timestamp, returning None for empty values."""
     return datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None
@@ -499,6 +503,7 @@ class KalshiClient:
         """
         assert self.signer is not None
         books = {t: OrderBook(self.venue, t) for t in venue_market_ids}
+        silence_s = self.settings.kalshi_ws_silence_s
         ws_url = self.settings.kalshi_ws_url
         ws_path = urlparse(ws_url).path
         WS_ALLOWLIST.check("GET", ws_path)
@@ -517,11 +522,19 @@ class KalshiClient:
                         "cmd": "subscribe",
                         "params": {"channels": ["orderbook_delta"], "market_tickers": list(books)},
                     }))
-                    async for raw in ws:
+                    while True:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=silence_s)
+                        except TimeoutError:
+                            raise KalshiFeedLost(f"no frame for {silence_s:g} s") from None
                         frame = json.loads(raw)
                         kind = frame.get("type")
                         if kind == "error":
                             log.error("kalshi.ws_error", frame=frame)
+                            if frame.get("sid") is not None:
+                                # A subscription-level error (such as code 25, buffer overflow)
+                                # ends that subscription's deltas while the socket stays open.
+                                raise KalshiFeedLost(f"subscription error: {frame.get('msg')}")
                             continue
                         if kind not in ("orderbook_snapshot", "orderbook_delta"):
                             continue
@@ -543,7 +556,8 @@ class KalshiClient:
                             continue
                         attempt = 0
                         yield book
-            except (OSError, TimeoutError, websockets.WebSocketException, KalshiSeqGap) as exc:
+            except (OSError, TimeoutError, websockets.WebSocketException, KalshiSeqGap,
+                    KalshiFeedLost) as exc:
                 delay = backoff_delay(attempt, cap=self.settings.reconnect_max_backoff_s)
                 log.warning("kalshi.ws_reconnect", error=repr(exc), delay=round(delay, 2))
                 for book in books.values():

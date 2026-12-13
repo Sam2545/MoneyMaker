@@ -1,0 +1,155 @@
+"""Stale-feed protection: the monitor's venue-silence guard and Kalshi feed loss handling."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from test_monitor import ETH_K, ETH_P, Clock, kalshi_book, monitored, pm_book
+
+from moneymaker.config import Settings
+from moneymaker.matching.store import MatchStore
+from moneymaker.monitor import Monitor
+from moneymaker.venues.kalshi import client as kalshi_client
+
+
+def guarded(stale_s: float | None = 10.0) -> tuple[Monitor, Clock, MatchStore]:
+    """Returns a monitor on the ETH pair with the feed guard at stale_s, and its clock."""
+    store = MatchStore(":memory:")
+    clock = Clock()
+    mon = Monitor(store, clock=clock, feed_stale_s=stale_s)
+    mon.set_pairs([monitored()])
+    return mon, clock, store
+
+
+def test_a_silent_venue_closes_episodes_as_feed_stale():
+    """With Kalshi silent past the limit, the open episode should close as censored feed_stale
+    and a PM update should not reopen it."""
+    mon, clock, store = guarded()
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    assert set(mon.tracker.open) == {(ETH_K, ETH_P)}
+    clock.advance(11)
+    mon.sweep()
+    assert not mon.tracker.open and mon.stale == {"kalshi"}
+    [opp] = store.opportunities_between("0", "9")
+    assert opp["end_reason"] == "feed_stale" and opp["censored"] == 1
+    assert mon.on_book("pm", pm_book("0.50")) is None and not mon.tracker.open
+
+
+def test_a_resumed_venue_trades_again():
+    """An update from the silent venue should clear the stale flag and allow episodes."""
+    mon, clock, _ = guarded()
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(11)
+    mon.on_book("pm", pm_book("0.50"))
+    assert mon.stale == {"kalshi"} and not mon.tracker.open
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    assert not mon.stale and set(mon.tracker.open) == {(ETH_K, ETH_P)}
+    assert mon.stale_events == 1
+
+
+def test_quiet_within_the_limit_is_not_stale():
+    """A venue quiet for less than the limit should keep its episodes open."""
+    mon, clock, _ = guarded()
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(9)
+    mon.sweep()
+    assert set(mon.tracker.open) == {(ETH_K, ETH_P)} and not mon.stale
+
+
+def test_the_guard_can_be_turned_off():
+    """With feed_stale_s None, silence alone should never close an episode."""
+    mon, clock, _ = guarded(None)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(600)
+    mon.sweep()
+    assert set(mon.tracker.open) == {(ETH_K, ETH_P)}
+
+
+SNAPSHOT = {"type": "orderbook_snapshot", "sid": 1, "seq": 1,
+            "msg": {"market_ticker": ETH_K, "yes_dollars_fp": [["0.39", "100"]],
+                    "no_dollars_fp": [["0.60", "100"]]}}
+OVERFLOW = {"type": "error", "sid": 1, "seq": 2,
+            "msg": {"code": 25, "msg": "Subscription buffer overflow"}}
+
+
+class FakeWS:
+    """A WebSocket that replays frames, then stays silent."""
+
+    def __init__(self, frames: list[dict]) -> None:
+        """Stores the frames to return from recv."""
+        self.frames = [json.dumps(f) for f in frames]
+
+    async def __aenter__(self):
+        """Returns itself as the open socket."""
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        """Closes nothing."""
+
+    async def send(self, _: str) -> None:
+        """Accepts the subscribe command."""
+
+    async def recv(self) -> str:
+        """Returns the next frame, or waits forever once they run out."""
+        if self.frames:
+            return self.frames.pop(0)
+        await asyncio.sleep(3600)
+        raise AssertionError("unreachable")
+
+
+def stream(monkeypatch, sessions: list[list[dict]], silence_s: float = 30.0):
+    """Returns a Kalshi book stream over fake sockets, one per connection, and the connect log."""
+    connects: list[int] = []
+
+    def connect(*_a, **_k):
+        connects.append(1)
+        return FakeWS(sessions[len(connects) - 1])
+
+    monkeypatch.setattr(kalshi_client.websockets, "connect", connect)
+    monkeypatch.setattr(kalshi_client, "backoff_delay", lambda *a, **k: 0)
+    client = kalshi_client.KalshiClient(Settings(_env_file=None, kalshi_ws_silence_s=silence_s))
+    client.signer = SimpleNamespace(headers=lambda *a: {})
+    return client._stream_ws([ETH_K]), connects
+
+
+@pytest.mark.parametrize("frames,silence_s", [([SNAPSHOT, OVERFLOW], 30.0), ([SNAPSHOT], 0.05)])
+def test_kalshi_reconnects_when_its_feed_is_lost(monkeypatch, frames, silence_s):
+    """A subscription error, or silence past the limit, should unsync the books and
+    reconnect, and the new snapshot should sync them again."""
+    books, connects = stream(monkeypatch, [frames, [SNAPSHOT]], silence_s)
+
+    async def run():
+        first = await anext(books)
+        assert first.synced
+        seen = []
+        orig = first.invalidate
+
+        def invalidate():
+            seen.append(first.synced)
+            orig()
+        first.invalidate = invalidate
+        again = await asyncio.wait_for(anext(books), 5)
+        await books.aclose()
+        return first, again, seen
+
+    first, again, seen = asyncio.run(run())
+    assert seen == [True] and again is first and again.synced and len(connects) == 2
+
+
+def test_kalshi_errors_without_a_subscription_do_not_reconnect(monkeypatch):
+    """An error not tied to a subscription should be logged and the feed kept."""
+    plain = {"type": "error", "msg": {"code": 8, "msg": "Unknown command"}}
+    books, connects = stream(monkeypatch, [[SNAPSHOT, plain, {**SNAPSHOT, "seq": 2}]])
+
+    async def run():
+        await anext(books)
+        await asyncio.wait_for(anext(books), 5)
+        await books.aclose()
+
+    asyncio.run(run())
+    assert len(connects) == 1

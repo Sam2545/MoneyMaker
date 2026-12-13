@@ -150,8 +150,13 @@ class Monitor:
         log_dir: Path = Path("data/logs"),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         session_uid: str | None = None,
+        feed_stale_s: float | None = 10.0,
     ) -> None:
-        """Stores the store, fee model, pricing threshold, summary directory, clock and session."""
+        """Stores the store, fee model, pricing threshold, summary directory, clock and session.
+
+        feed_stale_s is how long a venue may send no book update before all its books are
+        treated as stale; None turns the guard off.
+        """
         self.store = store
         self.fee_model = fee_model or make_fee_model()
         self.min_edge_per_contract = min_edge_per_contract
@@ -160,6 +165,10 @@ class Monitor:
         self.pairs: dict[tuple[str, str], MonitoredPair] = {}
         self.by_book: dict[BookKey, list[MonitoredPair]] = defaultdict(list)
         self.books: dict[BookKey, OrderBook] = {}
+        self.feed_stale_s = feed_stale_s
+        self.venue_seen: dict[str, datetime] = {}
+        self.stale: set[str] = set()
+        self.stale_events = 0
         self.tracker = EpisodeTracker(self._store_episode, session_uid)
         self.updates = 0
         self.evaluations = 0
@@ -217,6 +226,10 @@ class Monitor:
         t0 = time.perf_counter()
         key = (venue, book.venue_market_id)
         self.updates += 1
+        self.venue_seen[venue] = self.clock()
+        if venue in self.stale:
+            self.stale.discard(venue)
+            log.info("monitor.feed_resumed", venue=venue)
         self.books[key] = book
         for pair in self.by_book.get(key, ()):
             self.evaluate(pair, trigger=venue)
@@ -238,7 +251,9 @@ class Monitor:
         reason: str | None = "book_unsynced"
         if kb is not None and pb is not None and kb.synced and pb.synced:
             reason = "market_closed"
-            if not pair.closes_by(now):
+            if self.stale_feed(now) is not None:
+                reason = "feed_stale"
+            elif not pair.closes_by(now):
                 reason = None
                 try:
                     edge = price_edge(pair.status, pair.routed, pair.kalshi, pair.pm, kb, pb,
@@ -279,9 +294,28 @@ class Monitor:
             return None
         return pairs[0].kalshi if venue is Venue.KALSHI else pairs[0].pm
 
+    def stale_feed(self, now: datetime) -> str | None:
+        """Returns a venue that has sent no book update for feed_stale_s, if any.
+
+        A venue that never sent an update has no books yet, so it is left to the sync checks.
+        """
+        if self.feed_stale_s is None:
+            return None
+        for venue, seen in self.venue_seen.items():
+            if (now - seen).total_seconds() > self.feed_stale_s:
+                if venue not in self.stale:
+                    self.stale.add(venue)
+                    self.stale_events += 1
+                    log.warning("monitor.feed_stale", venue=venue,
+                                silent_s=round((now - seen).total_seconds(), 1))
+                return venue
+        return None
+
     def sweep(self) -> None:
-        """Closes open episodes whose pair is gone, has closed, or lost a synced book."""
+        """Closes open episodes whose pair is gone, has closed, lost a synced book, or whose
+        venue feed has gone quiet."""
         now = self.clock()
+        stale = self.stale_feed(now)
         for key in list(self.tracker.open):
             pair = self.pairs.get(key)
             kb = self.books.get(("kalshi", key[0]))
@@ -292,6 +326,8 @@ class Monitor:
                 self.tracker.close(key, now, reason="market_closed")
             elif kb is None or pb is None or not kb.synced or not pb.synced:
                 self.tracker.close(key, now, reason="book_unsynced")
+            elif stale is not None:
+                self.tracker.close(key, now, reason="feed_stale")
 
     def synced_books(self) -> int:
         """Returns how many tracked books are currently synced."""
@@ -710,6 +746,7 @@ async def run_monitor(
     })
     log.info("monitor.session", session=session_uid, crashed_before=crashed)
     monitor = Monitor(store, min_edge_per_contract=min_edge_per_contract, log_dir=log_dir,
+                      feed_stale_s=settings.feed_stale_s or None,
                       session_uid=session_uid)
     recorder = engine = None
     if settings.survival_engine != "off":
@@ -810,6 +847,8 @@ async def run_monitor(
                                                   monitor.updates - last_updates, survival))
                 log.info("monitor.heartbeat", **survival, pairs=len(monitor.pairs),
                          books_synced=monitor.synced_books(), books=len(monitor.books),
+                         feed_stale=",".join(sorted(monitor.stale)) or None,
+                         feed_stale_events=monitor.stale_events,
                          open_episodes=len(monitor.tracker.open),
                          episodes_closed=monitor.tracker.closed,
                          updates=monitor.updates - last_updates, errors=monitor.errors,

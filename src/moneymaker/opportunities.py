@@ -29,7 +29,8 @@ LEGEND = (
 
 
 TERMINATIONS = frozenset({"edge_gone", "depth_gone", "market_closed"})
-CENSORINGS = frozenset({"book_unsynced", "price_error", "pair_removed", "shutdown"})
+CENSORINGS = frozenset({"book_unsynced", "feed_stale", "price_error", "pair_removed",
+                        "shutdown"})
 END_REASONS = TERMINATIONS | CENSORINGS
 
 
