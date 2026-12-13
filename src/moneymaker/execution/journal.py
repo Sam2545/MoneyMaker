@@ -74,21 +74,24 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
     """Returns counts, money and fill-quality figures for trades started at or after start.
 
     completion is second-leg contracts over first-leg contracts; net is locked net on hedged
-    contracts minus realized unwind losses.
+    contracts minus realized unwind losses. refused_expected leaves out stale-book refusals,
+    whose edges were likely never there.
     """
     import statistics
+
+    from moneymaker.execution.settlement import is_stale_refusal
 
     if table not in TABLES:
         raise ValueError(f"unknown trade table {table}")
     db.executescript(SCHEMA.format(table=table))
     rows = db.execute(f"SELECT status, locked_net, realized_loss, unhedged, expected_net, "
-                      f"detail FROM {table} WHERE started_at >= ?",
+                      f"detail, reason FROM {table} WHERE started_at >= ?",
                       (start.isoformat(timespec="milliseconds"),)).fetchall()
     by_status: dict[str, int] = {}
     leg1 = leg2 = locked = loss = expected = 0.0
     acks: dict[str, list[float]] = {"leg1_ack": [], "leg2_0_ack": []}
     by_horizon: dict[str, dict[str, float]] = {}
-    for status, ln, rl, _, exp, detail in rows:
+    for status, ln, rl, _, exp, detail, reason in rows:
         by_status[status] = by_status.get(status, 0) + 1
         locked, loss = locked + ln, loss + rl
         d = json.loads(detail)
@@ -97,7 +100,8 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
                                    "refused_expected": 0.0})
         if status == "refused":
             h["refused"] += 1
-            h["refused_expected"] = round(h["refused_expected"] + exp, 4)
+            if not is_stale_refusal(reason):
+                h["refused_expected"] = round(h["refused_expected"] + exp, 4)
         else:
             h["traded"] += 1
             h["net"] = round(h["net"] + ln - rl, 4)
