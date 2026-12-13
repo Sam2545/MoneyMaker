@@ -173,6 +173,7 @@ class Monitor:
         self.status_path = STATUS_PATH
         self.paper_active = False
         self.paper_latency_ms: dict[Venue, float] = {}
+        self.paper_latency_probed: datetime | None = None
         self.started_at = clock()
 
     def _store_episode(self, episode: Episode) -> None:
@@ -500,8 +501,10 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
         s = summarize_trades(db, "paper_trades", monitor.started_at)
         traded = s["trades"] - s["by_status"].get("refused", 0)
         lat = monitor.paper_latency_ms
-        delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms"
-                 if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
+        probed = monitor.paper_latency_probed
+        source = f"probed {probed:%H:%M} UTC" if probed else "from settings, no recent probe"
+        delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
+                 f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
         lines.append(f"paper since start {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
                      f"net ${s['net']:,.2f} vs expected ${s['expected_net']:,.2f}{delay}")
         p = summarize_trades(db, "paper_trades", at - timedelta(hours=24))
@@ -550,13 +553,14 @@ def apply_probed_latency(monitor: Monitor, trader, db, now: datetime) -> None:
     except Exception as exc:
         log.warning("monitor.latency_probe_read_failed", error=repr(exc)[:300])
         return
-    for venue, ms in probed.items():
+    for venue, (ms, _) in probed.items():
         sim = trader.sim.get(venue)
         if sim is not None and sim.latency_s != ms / 1000:
             log.info("monitor.paper_latency", venue=venue.value,
                      old_ms=round(sim.latency_s * 1000), new_ms=ms)
             sim.latency_s = ms / 1000
             monitor.paper_latency_ms[venue] = ms
+    monitor.paper_latency_probed = min((at for _, at in probed.values()), default=None)
 
 
 def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings):

@@ -596,4 +596,5 @@ def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
     assert trader.sim[Venue.POLYMARKET_US].latency_s == 0.2
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
-    assert status_lines(mon, summary, now)[2].endswith(" · delay PM 200 / Kalshi 150 ms")
+    assert status_lines(mon, summary, now)[2].endswith(
+        f" · delay PM 200 / Kalshi 150 ms (probed {now:%H:%M} UTC)")

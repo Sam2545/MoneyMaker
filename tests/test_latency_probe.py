@@ -5,6 +5,7 @@ from decimal import Decimal as D
 import pytest
 
 from moneymaker.latency_probe import (
+    CancelFailed,
     ProbeSummary,
     latest_paper_ms,
     paper_ms,
@@ -43,7 +44,7 @@ def test_latest_paper_ms_uses_the_newest_recent_row_per_venue():
     save(db, ProbeSummary(Venue.KALSHI, "k", [80.0, 82.0, 140.0]), T0 - timedelta(hours=2))
     save(db, ProbeSummary(Venue.KALSHI, "k", [120.0, 130.0, 125.0]), T0 - timedelta(hours=1))
     save(db, ProbeSummary(Venue.POLYMARKET_US, "p", [150.0]), T0 - timedelta(hours=7))
-    assert latest_paper_ms(db, T0) == {Venue.KALSHI: 150}
+    assert latest_paper_ms(db, T0) == {Venue.KALSHI: (150, T0 - timedelta(hours=1))}
     row = db.execute("SELECT orders, median_ms, mean_ms, max_ms FROM latency_probes "
                      "WHERE venue = 'kalshi' ORDER BY id DESC LIMIT 1").fetchone()
     assert row == (3, 125.0, 125.0, 130.0)
@@ -58,7 +59,9 @@ class FakeClient:
         self.placed, self.cancelled = [], []
 
     async def get_orderbook(self, market_id):
-        return OrderBook(Venue.KALSHI, market_id, yes_asks={self.asks[market_id]: D(10)})
+        yes_ask, no_ask = self.asks[market_id]
+        return OrderBook(Venue.KALSHI, market_id, yes_asks={yes_ask: D(10)},
+                         yes_bids={D(1) - no_ask: D(10)})
 
     async def place_order(self, req):
         self.placed.append(req)
@@ -73,25 +76,27 @@ class FakeClient:
         self.cancelled.append(order_id)
 
 
-async def test_pick_market_skips_books_where_a_cent_is_near_the_ask():
-    client = FakeClient({"a": D("0.02"), "b": D("0.30")})
-    assert await pick_market(client, Venue.KALSHI, ["a", "b"], gap_s=0) == "b"
+async def test_pick_market_bids_on_the_side_with_the_dearer_ask():
+    client = FakeClient({"far": (D("0.02"), D("0.97")), "mid": (D("0.40"), D("0.62")),
+                         "thin": (D("0.03"), D("0.04"))})
+    assert await pick_market(client, Venue.KALSHI, ["far"], gap_s=0) == ("far", Side.NO)
+    assert await pick_market(client, Venue.KALSHI, ["thin", "mid"], gap_s=0) == ("mid", Side.NO)
     with pytest.raises(RuntimeError):
-        await pick_market(client, Venue.KALSHI, ["a"], gap_s=0)
+        await pick_market(client, Venue.KALSHI, ["thin"], gap_s=0)
     with pytest.raises(RuntimeError):
-        await pick_market(client, Venue.KALSHI, ["a", "b"], gap_s=0, tries=1)
+        await pick_market(client, Venue.KALSHI, ["thin", "mid"], gap_s=0, tries=1)
 
 
 async def test_probe_venue_places_and_cancels_each_cent_order():
     client = FakeClient()
-    s = await probe_venue(client, Venue.KALSHI, "k", 3, pause_s=0)
+    s = await probe_venue(client, Venue.KALSHI, "k", Side.NO, 3, pause_s=0)
     assert len(s.rtts_ms) == 3 and client.cancelled == ["o1", "o2", "o3"]
-    assert all(r.price == D("0.01") and r.side is Side.YES and r.contracts == 1
+    assert all(r.price == D("0.01") and r.side is Side.NO and r.contracts == 1
                for r in client.placed)
 
 
 async def test_probe_venue_stops_and_names_an_order_it_could_not_cancel():
     client = FakeClient(cancel_fails=True)
-    with pytest.raises(RuntimeError, match="o1"):
-        await probe_venue(client, Venue.KALSHI, "k", 3, pause_s=0)
+    with pytest.raises(CancelFailed, match="o1"):
+        await probe_venue(client, Venue.KALSHI, "k", Side.YES, 3, pause_s=0)
     assert len(client.placed) == 1

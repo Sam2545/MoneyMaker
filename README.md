@@ -88,12 +88,14 @@ LIVE_TRADING=true uv run moneymaker test-order polymarket_us <slug> yes 0.05
 ## Latency probe (real orders, hourly, nothing fills)
 
 `moneymaker latency-probe` (the hourly `com.moneymaker.latency` agent, the only scheduled job
-with `LIVE_TRADING=true`) places 10 resting 1-contract $0.01 YES buys per venue, one at a time,
-in a long-dated market whose best ask is at least $0.05, and cancels each. It stores one row per
+with `LIVE_TRADING=true`) places 10 resting 1-contract $0.01 buys per venue, one at a time,
+in a long-dated market, on whichever side has the dearer best ask (at least $0.05), and
+cancels each. Each venue is probed separately. It stores one row per
 venue in `latency_probes` (median, mean and max order round trip) with the median rounded up to
 the next 50 ms. On each refresh the monitor sets that venue's paper delay from its newest row
-under 6 hours old; otherwise it keeps the `PAPER_*_LATENCY_MS` settings. A failed run, including
-a cancel that fails, sends an urgent phone alert.
+under 6 hours old; otherwise it keeps the `PAPER_*_LATENCY_MS` settings, and the status ping
+shows whether the delay was probed or came from settings. Only a cancel that fails sends a
+phone alert (urgent); other failures are logged and the venue keeps its previous delay.
 
 ## Fee check (real orders, up to 10 contracts)
 
