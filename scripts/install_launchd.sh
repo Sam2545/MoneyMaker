@@ -2,19 +2,21 @@
 # Manages the MoneyMaker LaunchAgents: the monitor, a nightly database snapshot, a
 # once-a-minute heartbeat check, a 5-minute copy to the online database (a no-op until
 # SUPABASE_DB_URL is set) and an hourly order-latency probe, the only job allowed to place
-# real orders: 10 resting $0.01 buys per venue, each cancelled.
+# real orders: 10 resting $0.01 buys per venue, each cancelled, and an 8am daily summary
+# pushed to the phone.
 # Commands: install, uninstall, status, render DIR.
 # The AI discovery pipeline (moneymaker match) is not scheduled; run it manually.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="com.moneymaker"
-JOBS=(monitor backup healthcheck sync latency)
+JOBS=(monitor backup healthcheck sync latency daily)
 AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 MATCH="btc|bitcoin|eth|sol|xrp"
 BACKUP_HOUR=3
 BACKUP_MINUTE=17
+DAILY_HOUR=8
 
 # Prints $1 with XML special characters escaped.
 xml_escape() {
@@ -92,6 +94,21 @@ $(strings /bin/bash "$REPO/scripts/run_job.sh" latency-probe --orders 10)
     </array>
     <key>StartInterval</key>
     <integer>3600</integer>
+EOF
+            ;;
+        daily)
+            cat <<EOF
+    <key>ProgramArguments</key>
+    <array>
+$(strings /bin/bash "$REPO/scripts/run_job.sh" daily-report --send)
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>${DAILY_HOUR}</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
 EOF
             ;;
         *) echo "unknown job $1" >&2; exit 2 ;;

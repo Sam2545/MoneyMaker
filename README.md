@@ -316,7 +316,10 @@ pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing
    `uv run moneymaker notify-test` sends a test and, after `scripts/install_launchd.sh install`,
    the monitor pushes the status summary (opportunities, paper trades, worst event-loop delay)
    once at start and every `NOTIFY_EVERY_HOURS` (default 2), plus an urgent alert whenever
-   `data/HALT` or `data/HALT.paper` appears.
+   `data/HALT` or `data/HALT.paper` appears. At 8am local time the `com.moneymaker.daily` agent
+   sends the 24-hour summary (`moneymaker daily-report`, add `--send` to push it): settled
+   profit, locked against expected, each capital class, refusals by reason, feed and latency
+   probe health, and up to three suggestions.
 9. **Check.** `scripts/install_launchd.sh status` shows each agent's state, the heartbeat age
    and the newest snapshots. Logs go to `data/logs/monitor-YYYY-MM-DD.log` and
    `data/logs/launchd-<job>.log`, daily summaries to
