@@ -235,7 +235,7 @@ def test_budgets_cap_each_market_and_each_class():
     b.record(fifteen, ("a", "x"), {K: D("2.35"), P: D("2.60")}, T0 + timedelta(minutes=5), T0)
     assert "already traded 2 times" in b.max_contracts(fifteen, ("a", "x"), cost,
                                                        T0 + timedelta(minutes=2))[1]
-    for i in range(4):
+    for i in range(9):
         b.record(fifteen, (f"m{i}", "y"), {K: D("4.70"), P: D("5.20")},
                  T0 + timedelta(minutes=5), T0)
     assert "budget is full" in b.max_contracts(fifteen, ("new", "z"), cost, T0)[1]
