@@ -22,7 +22,8 @@ LONG_SQL = (
     "FROM opportunities WHERE horizon = '15min' AND started_at >= ? GROUP BY 1"
 )
 RECORDING_TABLES = {"pair_ticks": "received_at", "episode_ticks": "received_at",
-                    "episode_recordings": "started_at", "pair_snapshots": "seen_at"}
+                    "episode_recordings": "started_at", "pair_snapshots": "seen_at",
+                    "episode_paths": "started_at"}
 
 
 def bench_summary(db: sqlite3.Connection, since: str) -> dict[str, Any]:

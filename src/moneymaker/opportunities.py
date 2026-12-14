@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import statistics
+import sys
 import uuid
+from array import array
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -70,6 +72,80 @@ def iso_or_none(t: datetime | None) -> str | None:
     return None if t is None else iso(t)
 
 
+PATH_FORMAT = 1
+PATH_MAX_POINTS = 500_000
+
+
+@dataclass
+class SizePath:
+    """An episode's tradeable size over time: a point each time contracts or edge changed.
+
+    Each point is (ms since the episode opened, contracts available, net cents per contract),
+    where contracts is what both books could fill at a profit using half the visible depth and
+    cents is the average net over those contracts. A point's values hold until the next point,
+    and the last point's until the episode ends. Points stop at PATH_MAX_POINTS and the path
+    is marked truncated.
+    """
+
+    ms: array = field(default_factory=lambda: array("I"))
+    contracts: array = field(default_factory=lambda: array("f"))
+    cents: array = field(default_factory=lambda: array("f"))
+    last: tuple[float, float] | None = None
+    truncated: bool = False
+
+    def add(self, offset_s: float, contracts: float, cents: float) -> None:
+        """Adds a point when contracts or cents differ from the last point."""
+        value = (contracts, round(cents, 3))
+        if value == self.last:
+            return
+        if len(self.ms) >= PATH_MAX_POINTS:
+            self.truncated = True
+            return
+        self.last = value
+        self.ms.append(max(0, round(offset_s * 1000)))
+        self.contracts.append(contracts)
+        self.cents.append(value[1])
+
+    def __len__(self) -> int:
+        """Returns the number of points."""
+        return len(self.ms)
+
+    def encode(self) -> bytes:
+        """Returns the points as format-1 bytes: little-endian uint32 ms[n], then float32
+        contracts[n], then float32 cents[n]."""
+        parts = []
+        for a in (self.ms, self.contracts, self.cents):
+            if sys.byteorder == "big":
+                a = array(a.typecode, a)
+                a.byteswap()
+            parts.append(a.tobytes())
+        return b"".join(parts)
+
+
+def decode_path(blob: bytes, points: int) -> list[tuple[int, float, float]]:
+    """Returns a format-1 path as (ms since open, contracts, cents) tuples."""
+    out = []
+    for code, start in (("I", 0), ("f", 4 * points), ("f", 8 * points)):
+        a = array(code)
+        a.frombytes(blob[start:start + 4 * points])
+        if sys.byteorder == "big":
+            a.byteswap()
+        out.append(a)
+    return list(zip(out[0], out[1], out[2], strict=True))
+
+
+def size_duration(path: list[tuple[int, float, float]], duration_s: float,
+                  size: float) -> float:
+    """Returns how long from open at least size contracts stayed available, in seconds.
+
+    0 when the episode opened with fewer; duration_s when it never fell below size.
+    """
+    for ms, contracts, _ in path:
+        if contracts < size:
+            return ms / 1000
+    return duration_s
+
+
 @dataclass
 class Episode:
     """One continuous stretch during which a pair had a sized, profitable edge."""
@@ -98,22 +174,33 @@ class Episode:
     open_cents: float | None = None
     open_contracts: float | None = None
     record_status: str = "not_recorded"
+    path: SizePath = field(default_factory=SizePath, repr=False)
 
-    def observe(self, edge: Edge) -> None:
-        """Folds one live edge into the episode's maxima, keeping the first edge's size."""
+    def observe(self, edge: Edge, now: datetime | None = None) -> None:
+        """Folds one live edge into the episode's maxima, keeping the first edge's size, and
+        adds it to the size path at now (the start time when now is not given)."""
         self.updates += 1
+        cents = float(edge.net_per_contract) * 100
+        contracts = float(edge.contracts)
         if self.updates == 1:
-            self.open_cents = float(edge.net_per_contract) * 100
-            self.open_contracts = float(edge.contracts)
-        self.max_cents_per_contract = max(
-            self.max_cents_per_contract, float(edge.net_per_contract) * 100
-        )
-        self.max_contracts = max(self.max_contracts, float(edge.contracts))
+            self.open_cents = cents
+            self.open_contracts = contracts
+        self.max_cents_per_contract = max(self.max_cents_per_contract, cents)
+        self.max_contracts = max(self.max_contracts, contracts)
+        offset = 0.0 if now is None else (now - self.started_at).total_seconds()
+        self.path.add(offset, contracts, cents)
         if self.updates == 1 or float(edge.net) > self.max_net:
             self.max_net = float(edge.net)
             self.label = edge.label
             self.capital_at_max = float(edge.capital)
             self.annualized_at_max = None if edge.annualized is None else float(edge.annualized)
+
+    def path_row(self) -> dict[str, Any]:
+        """Returns the size path as a dict keyed by the episode_paths table columns."""
+        return {"episode_uid": self.uid, "session_uid": self.session_uid,
+                "started_at": iso(self.started_at), "format": PATH_FORMAT,
+                "points": len(self.path), "truncated": int(self.path.truncated),
+                "path": self.path.encode()}
 
     def row(self) -> dict[str, Any]:
         """Returns the episode as a dict keyed by the opportunities table columns."""
@@ -182,7 +269,7 @@ class EpisodeTracker:
                     session_uid=self.session_uid, seconds_to_close=left,
                     horizon=None if horizon is None else horizon(left),
                 )
-            episode.observe(edge)
+            episode.observe(edge, now)
         elif episode is not None:
             self.close(key, now, trigger, reason or lapse_reason(edge))
 

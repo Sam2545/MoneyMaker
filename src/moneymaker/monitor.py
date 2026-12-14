@@ -201,7 +201,7 @@ class Monitor:
                 log.warning("monitor.on_close_failed", pair=episode.kalshi_id,
                             error=repr(exc)[:200])
         row = episode.row()
-        self.store.add_opportunity(row)
+        self.store.add_opportunity(row, episode.path_row())
         log.info("monitor.episode", pair=f"{row['kalshi_id']} / {row['pm_id']}",
                  label=row["label"], duration_s=round(row["duration_s"], 2),
                  max_net=round(row["max_net"], 2), max_contracts=row["max_contracts"],

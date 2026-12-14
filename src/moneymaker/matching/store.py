@@ -288,6 +288,22 @@ HEARTBEAT_FIELDS_6 = (
     ("pm_lag_ms_p95", "REAL"), ("listen_ms", "REAL"), ("gc_ms", "REAL"), ("gc_runs", "INTEGER"),
 )
 
+MIGRATION_7 = """
+CREATE TABLE IF NOT EXISTS episode_paths (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    episode_uid TEXT NOT NULL UNIQUE,
+    session_uid TEXT,
+    started_at TEXT NOT NULL,
+    format INTEGER NOT NULL,
+    points INTEGER NOT NULL,
+    truncated INTEGER NOT NULL,
+    path BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS episode_paths_started ON episode_paths (started_at);
+"""
+PATH_FIELDS = ("episode_uid", "session_uid", "started_at", "format", "points", "truncated",
+               "path")
+
 APPROVED = ("approved_equivalent", "approved_implication")
 USER_STATUSES = (*APPROVED, "rejected", "uncertain")
 
@@ -327,7 +343,8 @@ class MatchStore:
     def _migrate(self) -> None:
         """Applies each numbered migration newer than the database's user_version, in order."""
         migrations = (self._migration_1, self._migration_2, self._migration_3,
-                      self._migration_4, self._migration_5, self._migration_6)
+                      self._migration_4, self._migration_5, self._migration_6,
+                      self._migration_7)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, step in enumerate(migrations, start=1):
             if number <= version:
@@ -374,6 +391,12 @@ class MatchStore:
         for name, kind in HEARTBEAT_FIELDS_6:
             if name not in have:
                 self.db.execute(f"ALTER TABLE monitor_heartbeats ADD COLUMN {name} {kind}")
+
+    def _migration_7(self) -> None:
+        """Adds episode_paths: each episode's tradeable size and edge over time."""
+        for statement in MIGRATION_7.split(";"):
+            if statement.strip():
+                self.db.execute(statement)
 
     def add_heartbeat(self, row: dict[str, Any]) -> None:
         """Stores one minute's monitor cost sample."""
@@ -619,13 +642,20 @@ class MatchStore:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
         self.db.commit()
 
-    def add_opportunity(self, row: dict[str, Any]) -> None:
-        """Stores one closed opportunity episode given as a dict of OPPORTUNITY_FIELDS."""
+    def add_opportunity(self, row: dict[str, Any], path: dict[str, Any] | None = None) -> None:
+        """Stores one closed opportunity episode given as a dict of OPPORTUNITY_FIELDS, and its
+        size path as a dict of PATH_FIELDS when given, in one transaction."""
         self.db.execute(
             f"INSERT INTO opportunities ({', '.join(OPPORTUNITY_FIELDS)}) "
             f"VALUES ({', '.join('?' * len(OPPORTUNITY_FIELDS))})",
             [row.get(k) for k in OPPORTUNITY_FIELDS],
         )
+        if path is not None:
+            self.db.execute(
+                f"INSERT OR IGNORE INTO episode_paths ({', '.join(PATH_FIELDS)}) "
+                f"VALUES ({', '.join('?' * len(PATH_FIELDS))})",
+                [path[k] for k in PATH_FIELDS],
+            )
         self.db.commit()
 
     def opportunities_between(self, start: str, end: str) -> list[dict[str, Any]]:
