@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import heapq
 import json
 import sqlite3
 import threading
@@ -128,18 +127,12 @@ def sampled(uid: str, share: float) -> bool:
     return h < share * 2**32
 
 
-def top(levels: dict[Decimal, Decimal], n: int, best_high: bool) -> Levels:
-    """Returns the n best levels of one book side, best first."""
-    pick = heapq.nlargest if best_high else heapq.nsmallest
-    return tuple(pick(n, levels.items()))
-
-
 def book_state(book: OrderBook | None, n: int) -> tuple:
     """Returns the parts of a book a tick keeps: synced, seq, top bids and asks, times."""
     if book is None:
         return (False, None, (), (), None, None)
-    return (book.synced, book.seq, top(book.yes_bids, n, True), top(book.yes_asks, n, False),
-            book.exchange_ts, book.updated_ts)
+    bids, asks = book.top(n)
+    return (book.synced, book.seq, bids, asks, book.exchange_ts, book.updated_ts)
 
 
 def levels_json(levels: Levels) -> str:
@@ -293,11 +286,19 @@ class SurvivalRecorder:
         self.spent.append(time.perf_counter() - t0)
 
     def on_close(self, episode: Episode) -> None:
-        """Marks a recording's episode as ended so later ticks are in its post window."""
+        """Marks a recording's episode as ended so later ticks are in its post window, and
+        sets the episode's record_status to skipped when its ticks will not be kept."""
         rec = self.by_uid.get(episode.uid)
         if rec is not None:
             rec.ended_at = episode.ended_at
             rec.end_reason = episode.end_reason
+            if not self._keeps(rec, rec.ended_at):
+                episode.record_status = "skipped"
+
+    def _keeps(self, rec: Recording, until: datetime) -> bool:
+        """Returns whether rec's ticks are kept: it lasted keep_min_s or is in the sample."""
+        lasted = ((rec.ended_at or until) - rec.started_at).total_seconds()
+        return lasted >= self.config.keep_min_s or sampled(rec.uid, self.config.short_sample)
 
     def expire(self, now: datetime) -> None:
         """Finishes recordings whose window has passed, even with no book update since."""
@@ -321,9 +322,7 @@ class SurvivalRecorder:
     def _finish(self, rec: Recording, until: datetime, status: str | None = None) -> None:
         """Decides whether rec's ticks are kept, queues its recording row, stops tracking it
         and releases the pair's ticks that no open recording still covers."""
-        lasted = ((rec.ended_at or until) - rec.started_at).total_seconds()
-        rec.kept = (lasted >= self.config.keep_min_s
-                    or sampled(rec.uid, self.config.short_sample))
+        rec.kept = self._keeps(rec, until)
         if not rec.kept:
             self.skipped += 1
         self.other.append((RECORDING_SQL, (

@@ -191,10 +191,73 @@ def test_bench_compares_on_and_off_minutes(tmp_path):
                              "updates": 100, "book_us_p50": 20, "book_us_p95": 40,
                              "book_us_p99": 60 + 10 * on, "loop_lag_ms_p95": 1,
                              "loop_lag_ms_p99": 2 + 0.5 * on, "survival_us_p99": 8,
-                             "survival_dropped": 0})
+                             "survival_dropped": 0, "k_lag_ms_p50": 50, "k_lag_ms_p95": 80 + 2 * on,
+                             "pm_lag_ms_p50": 60, "pm_lag_ms_p95": 90, "listen_ms": 5 * on,
+                             "gc_ms": 1, "gc_runs": 3})
+    add_episodes(store, recorded=(40, 2), not_recorded=(40, 2))
     s = bench_summary(store.db, "2026-12-12")
     assert s["delta"]["book_us_p99"] == 10 and s["delta"]["loop_lag_ms_p99"] == 0.5
+    assert s["delta"]["k_lag_ms_p95"] == 2 and s["long_ratio"] == 1.0
     assert s["enough"] and s["passed"] and "PASS" in render_bench(s)
+
+
+def add_episodes(store, **groups):
+    """Adds 15-minute episodes as status=(count, how many lasted 1 s) per record status."""
+    for status, (n, long) in groups.items():
+        for i in range(n):
+            store.add_opportunity({
+                "kalshi_id": f"{status}{i}", "pm_id": "p", "label": "L",
+                "started_at": "2026-12-12T00:10:00Z", "ended_at": "2026-12-12T00:10:01Z",
+                "duration_s": 1.0 if i < long else 0.05, "max_cents_per_contract": 1.0,
+                "max_contracts": 5.0, "max_net": 0.05, "capital_at_max": 4.9, "updates": 2,
+                "horizon": "15min", "record_status": status})
+
+
+def test_bench_fails_when_recording_slows_the_feed_or_stretches_episodes(tmp_path):
+    """Recording that adds feed lag or makes episodes look longer should fail the bench."""
+    from moneymaker.survival.measure import bench_summary, render_bench
+
+    store = MatchStore(tmp_path / "b.db")
+    for i in range(60):
+        on = i % 2
+        store.add_heartbeat({"at": f"2026-12-12T00:{i:02d}:00", "survival_active": on,
+                             "updates": 100, "book_us_p99": 60, "loop_lag_ms_p99": 2,
+                             "k_lag_ms_p95": 80 + 30 * on, "pm_lag_ms_p95": 90})
+    add_episodes(store, recorded=(40, 6), not_recorded=(40, 2))
+    s = bench_summary(store.db, "2026-12-12")
+    assert s["long_ratio"] == 3.0 and not s["passed"]
+    assert {k for k, ok in s["checks"].items() if not ok} == {"k_lag_ms_p95", "long_ratio"}
+    assert "FAIL: k_lag_ms_p95, long_ratio" in render_bench(s)
+
+
+def test_monitor_records_feed_lag_once_per_exchange_update(tmp_path):
+    """Feed lag should be sampled per new exchange time, and listener time totalled."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.monitor import GcProbe, LagProbe, bench_row
+
+    mon, clock, store, rec = setup(tmp_path)
+    book = kalshi_book("0.40")
+    book.exchange_ts = datetime.now(UTC) - timedelta(milliseconds=200)
+    book.updated_ts = book.exchange_ts + timedelta(milliseconds=40)
+    mon.on_book("kalshi", book)
+    mon.on_book("kalshi", book)
+    mon.on_book("pm", pm_book("0.50"))
+    assert [round(v) for v in mon.feed_lag_ms["kalshi"]] == [40]
+    assert mon.feed_lag_ms["pm"] == [] and mon.listen_s > 0
+    gc_probe = GcProbe()
+    gc_probe.install()
+    try:
+        import gc
+        gc.collect()
+    finally:
+        gc_probe.remove()
+    assert gc_probe.runs >= 1
+    row = bench_row(mon, LagProbe(), rec, "s1", clock(), 3, {}, gc_probe)
+    assert row["k_lag_ms_p50"] == 40.0 and row["pm_lag_ms_p50"] is None
+    store.add_heartbeat(row)
+    got = store.db.execute("SELECT k_lag_ms_p95, gc_runs FROM monitor_heartbeats").fetchone()
+    assert got[0] == 40.0 and got[1] >= 1
 
 
 def test_storage_counts_recorded_rows(tmp_path):
@@ -246,6 +309,8 @@ def test_short_episodes_are_skipped_unless_sampled(tmp_path):
     [r] = recordings(store)
     assert (r["status"], r["ticks"]) == ("skipped", 2)
     assert rec.buffered == 0 and rec.tapes == {}
+    [opp] = store.opportunities_between("0", "9")
+    assert opp["record_status"] == "skipped"
 
 
 def test_sampled_short_episodes_are_kept(tmp_path):
@@ -257,6 +322,30 @@ def test_sampled_short_episodes_are_kept(tmp_path):
     rec.expire(clock())
     asyncio.run(rec.flush())
     assert len(ticks(store)) == 2 and recordings(store)[0]["status"] == "complete"
+    assert store.opportunities_between("0", "9")[0]["record_status"] == "recorded"
+
+
+def test_migration_marks_old_skipped_recordings(tmp_path):
+    """Opening a database made before the fix should relabel skipped recordings' episodes."""
+    path = tmp_path / "old.db"
+    store = MatchStore(path)
+    base = {"pm_id": "p", "label": "L", "started_at": "2026-12-12T00:00:01Z",
+            "ended_at": "2026-12-12T00:00:01.1Z", "duration_s": 0.1,
+            "max_cents_per_contract": 1.0, "max_contracts": 5.0, "max_net": 0.05,
+            "capital_at_max": 4.9, "updates": 2, "session_uid": "s1", "horizon": "15min",
+            "record_status": "recorded"}
+    for uid, status in (("kept", "complete"), ("dropped", "skipped")):
+        store.add_opportunity({**base, "kalshi_id": uid, "episode_uid": uid})
+        store.db.execute(
+            "INSERT INTO episode_recordings (episode_uid, session_uid, kalshi_id, pm_id, "
+            "started_at, recorded_until, status, ticks, dropped) "
+            "VALUES (?, 's1', ?, 'p', 'a', 'b', ?, 1, 0)", (uid, uid, status))
+    store.db.execute("PRAGMA user_version = 4")
+    store.db.commit()
+    store.close()
+    store = MatchStore(path)
+    got = dict(store.db.execute("SELECT episode_uid, record_status FROM opportunities"))
+    assert got == {"kept": "recorded", "dropped": "skipped"}
 
 
 def test_a_kept_episode_keeps_ticks_it_shares_with_a_skipped_one(tmp_path):
