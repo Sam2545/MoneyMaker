@@ -25,6 +25,20 @@ async def test_notifier_posts_title_tags_and_body():
 
 
 @respx.mock
+async def test_notifier_sends_non_ascii_titles_encoded():
+    """A title with a non-ASCII character such as "·" should be sent RFC 2047-encoded."""
+    from email.header import decode_header
+
+    route = respx.post("https://ntfy.sh/mm-secret").mock(return_value=httpx.Response(200))
+    n = Notifier("https://ntfy.sh", "mm-secret")
+    assert await n.send("MoneyMaker daily · Dec 14: settled +$1.48", "body → ok")
+    raw, charset = decode_header(route.calls[0].request.headers["Title"])[0]
+    assert raw.decode(charset) == "MoneyMaker daily · Dec 14: settled +$1.48"
+    assert route.calls[0].request.content == "body → ok".encode()
+    await n.aclose()
+
+
+@respx.mock
 async def test_notifier_failures_return_false_without_logging_the_topic():
     """Errors should return False, and no log line may contain the topic."""
     route = respx.post("https://ntfy.sh/mm-secret")

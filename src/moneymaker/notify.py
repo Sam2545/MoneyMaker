@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from base64 import b64encode
+
 import httpx
 import structlog
 
@@ -19,7 +21,7 @@ class Notifier:
 
     async def send(self, title: str, body: str, *, tags: str = "", urgent: bool = False) -> bool:
         """Posts one notification and returns True when ntfy accepted it."""
-        headers = {"Title": title}
+        headers = {"Title": header_value(title)}
         if tags:
             headers["Tags"] = tags
         if urgent:
@@ -37,3 +39,14 @@ class Notifier:
     async def aclose(self) -> None:
         """Closes the HTTP client."""
         await self._http.aclose()
+
+
+def header_value(text: str) -> str:
+    """Returns text as is when it is ASCII, else RFC 2047-encoded, which ntfy decodes.
+
+    HTTP headers must be ASCII: a title such as "daily · Dec 14" would otherwise raise
+    before the request is sent.
+    """
+    if text.isascii():
+        return text
+    return f"=?UTF-8?B?{b64encode(text.encode()).decode()}?="
