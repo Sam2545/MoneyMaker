@@ -69,3 +69,27 @@ def test_snapshot_ordering():
     snap = make_book().snapshot()
     assert [lvl.price for lvl in snap.yes_bids] == [D("0.40"), D("0.38")]
     assert [lvl.price for lvl in snap.yes_asks] == [D("0.43"), D("0.45")]
+
+
+def test_cached_top_levels_match_a_full_rank_after_any_change():
+    """top(n) should always equal ranking every level, whatever changed and wherever."""
+    import heapq
+    import random
+
+    rng = random.Random(7)
+    book = OrderBook(Venue.KALSHI, "K")
+    book.replace([(D("0.40"), D(5))], [(D("0.60"), D(5))])
+    for step in range(5000):
+        side = rng.choice(("bid", "ask"))
+        price = D(rng.randint(1, 99)) / 100
+        if rng.random() < 0.5:
+            book.set_level(side, price, D(rng.choice((0, 0, 1, 3, 10))))
+        else:
+            book.apply_delta(side, price, D(rng.randint(-5, 5)))
+        if step % 997 == 0:
+            book.invalidate()
+            book.replace([(D("0.30"), D(1))], [(D("0.70"), D(1))])
+        n = rng.choice((1, 3, 5))
+        expect = (tuple(heapq.nlargest(n, book.yes_bids.items())),
+                  tuple(heapq.nsmallest(n, book.yes_asks.items())))
+        assert book.top(n) == expect, step

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +50,8 @@ class OrderBook:
     exchange_ts: datetime | None = None
     updated_ts: datetime | None = None
     synced: bool = False
+    version: int = field(default=0, compare=False, repr=False)
+    _top: tuple | None = field(default=None, init=False, compare=False, repr=False)
 
     def invalidate(self) -> None:
         """Clears the book and marks it unsynced until the next full snapshot."""
@@ -56,6 +59,36 @@ class OrderBook:
         self.yes_asks.clear()
         self.seq = None
         self.synced = False
+        self.version += 1
+        self._top = None
+
+    def top(self, n: int) -> tuple[tuple[tuple[Decimal, Decimal], ...],
+                                   tuple[tuple[Decimal, Decimal], ...]]:
+        """Returns the n best YES bids and asks as (price, size), best first.
+
+        The result is cached until a change reaches the cached levels: a change deeper than
+        the nth best level of a full side leaves the top n as it was.
+        """
+        cached = self._top
+        if cached is not None and cached[0] == n:
+            return cached[1]
+        got = (tuple(heapq.nlargest(n, self.yes_bids.items())),
+               tuple(heapq.nsmallest(n, self.yes_asks.items())))
+        self._top = (n, got)
+        return got
+
+    def _level_changed(self, book_side: str, price: Decimal) -> None:
+        """Drops the cached top levels unless price is deeper than the cached nth level."""
+        cached = self._top
+        if cached is None:
+            return
+        n, (bids, asks) = cached
+        if book_side == "bid":
+            if len(bids) == n and price < bids[-1][0]:
+                return
+        elif len(asks) == n and price > asks[-1][0]:
+            return
+        self._top = None
 
     def replace(
         self,
@@ -71,6 +104,7 @@ class OrderBook:
         self.yes_asks = {p: s for p, s in yes_asks if s > 0}
         self.seq = seq
         self.synced = True
+        self._top = None
         self._touch(exchange_ts)
 
     def check_seq(self, seq: int | None) -> None:
@@ -91,6 +125,7 @@ class OrderBook:
         """Sets absolute size at a level of 'bid' or 'ask'; size 0 removes it."""
         self.check_seq(seq)
         levels = self._levels(book_side)
+        self._level_changed(book_side, price)
         if size <= 0:
             levels.pop(price, None)
         else:
@@ -110,6 +145,7 @@ class OrderBook:
         """Adds delta contracts at a level of 'bid' or 'ask'; non-positive results remove it."""
         self.check_seq(seq)
         levels = self._levels(book_side)
+        self._level_changed(book_side, price)
         new_size = levels.get(price, ZERO) + delta
         if new_size <= 0:
             levels.pop(price, None)
@@ -183,3 +219,4 @@ class OrderBook:
         if exchange_ts is not None:
             self.exchange_ts = exchange_ts
         self.updated_ts = datetime.now(UTC)
+        self.version += 1

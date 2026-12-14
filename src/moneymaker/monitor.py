@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import signal
 import subprocess
 import time
@@ -179,6 +180,9 @@ class Monitor:
         self.book_s = 0.0
         self.book_max_s = 0.0
         self.book_samples: list[float] = []
+        self.listen_s = 0.0
+        self.feed_lag_ms: dict[str, list[float]] = defaultdict(list)
+        self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
         self.paper_active = False
         self.paper_latency_ms: dict[Venue, float] = {}
@@ -187,18 +191,21 @@ class Monitor:
         self.status_window = timedelta(hours=2)
 
     def _store_episode(self, episode: Episode) -> None:
-        """Writes a closed episode to the opportunities table and logs it."""
+        """Hands a closed episode to the close listeners, then writes it to the opportunities
+        table and logs it. Listeners run first so the row carries what they set, such as
+        record_status."""
+        for listener in self.close_listeners:
+            try:
+                listener(episode)
+            except Exception as exc:
+                log.warning("monitor.on_close_failed", pair=episode.kalshi_id,
+                            error=repr(exc)[:200])
         row = episode.row()
         self.store.add_opportunity(row)
         log.info("monitor.episode", pair=f"{row['kalshi_id']} / {row['pm_id']}",
                  label=row["label"], duration_s=round(row["duration_s"], 2),
                  max_net=round(row["max_net"], 2), max_contracts=row["max_contracts"],
                  max_cents=round(row["max_cents_per_contract"], 2))
-        for listener in self.close_listeners:
-            try:
-                listener(episode)
-            except Exception as exc:
-                log.warning("monitor.on_close_failed", pair=row["kalshi_id"], error=repr(exc)[:200])
 
     def set_pairs(self, pairs: Sequence[MonitoredPair]) -> tuple[set[str], set[str]]:
         """Replaces the watched pairs, closing episodes of dropped ones; returns needed ids.
@@ -233,6 +240,10 @@ class Monitor:
             log.info("monitor.feed_resumed", venue=venue,
                      silent_s=round((self.venue_seen[venue] - since).total_seconds(), 1))
         self.books[key] = book
+        xts = book.exchange_ts
+        if xts is not None and book.updated_ts is not None and xts != self.last_exchange.get(key):
+            self.last_exchange[key] = xts
+            self.feed_lag_ms[venue].append((book.updated_ts - xts).total_seconds() * 1000)
         for pair in self.by_book.get(key, ()):
             self.evaluate(pair, trigger=venue)
         spent = time.perf_counter() - t0
@@ -278,11 +289,15 @@ class Monitor:
                 self.on_edge(pair, edge, episode.started_at, now)
             except Exception as exc:
                 log.warning("monitor.on_edge_failed", pair=pair.key, error=repr(exc)[:200])
-        for listener in self.evaluate_listeners:
-            try:
-                listener(pair, edge, kb, pb, trigger, now, episode)
-            except Exception as exc:
-                log.warning("monitor.on_evaluate_failed", pair=pair.key, error=repr(exc)[:200])
+        if self.evaluate_listeners:
+            t0 = time.perf_counter()
+            for listener in self.evaluate_listeners:
+                try:
+                    listener(pair, edge, kb, pb, trigger, now, episode)
+                except Exception as exc:
+                    log.warning("monitor.on_evaluate_failed", pair=pair.key,
+                                error=repr(exc)[:200])
+            self.listen_s += time.perf_counter() - t0
         return edge
 
     def book_for(self, venue: Venue, market_id: str) -> OrderBook | None:
@@ -546,6 +561,37 @@ class PhoneUpdates:
         await self.notifier.aclose()
 
 
+class GcProbe:
+    """Totals the time Python's garbage collector pauses the process, through gc.callbacks."""
+
+    def __init__(self) -> None:
+        """Starts with nothing counted; call install to begin."""
+        self.reset()
+        self._t0 = 0.0
+
+    def reset(self) -> None:
+        """Starts a new measurement interval."""
+        self.total_s = 0.0
+        self.runs = 0
+
+    def _callback(self, phase: str, info: dict) -> None:
+        """Times each collection from its start to its stop."""
+        if phase == "start":
+            self._t0 = time.perf_counter()
+        else:
+            self.total_s += time.perf_counter() - self._t0
+            self.runs += 1
+
+    def install(self) -> None:
+        """Registers the callback."""
+        gc.callbacks.append(self._callback)
+
+    def remove(self) -> None:
+        """Unregisters the callback."""
+        with contextlib.suppress(ValueError):
+            gc.callbacks.remove(self._callback)
+
+
 class LagProbe:
     """Measures how late the event loop runs a task that asks to wake every interval_s.
 
@@ -770,13 +816,32 @@ def survival_should_run(mode: str, elapsed_s: float, block_min: float) -> bool:
     return False
 
 
+def lag_quantiles(samples: list[float]) -> tuple[float | None, float | None]:
+    """Returns the median and 95th percentile of feed lags in ms, or None with no samples."""
+    from moneymaker.opportunities import percentile
+
+    if not samples:
+        return None, None
+    return round(percentile(samples, 0.5), 1), round(percentile(samples, 0.95), 1)
+
+
 def bench_row(monitor: Monitor, probe: LagProbe, recorder, session_uid: str, at: datetime,
-              updates: int, survival: dict) -> dict:
-    """Returns one minute's monitor cost sample for the monitor_heartbeats table."""
+              updates: int, survival: dict, gc_probe: GcProbe | None = None) -> dict:
+    """Returns one minute's monitor cost sample for the monitor_heartbeats table.
+
+    Feed lags are receive time minus exchange time per venue: they grow when the event loop
+    falls behind its sockets, which loop lag alone does not show.
+    """
     from moneymaker.opportunities import percentile
 
     us = [s * 1e6 for s in monitor.book_samples]
+    k50, k95 = lag_quantiles(monitor.feed_lag_ms.get("kalshi", []))
+    p50, p95 = lag_quantiles(monitor.feed_lag_ms.get("pm", []))
     return {
+        "k_lag_ms_p50": k50, "k_lag_ms_p95": k95, "pm_lag_ms_p50": p50, "pm_lag_ms_p95": p95,
+        "listen_ms": round(monitor.listen_s * 1000, 1),
+        "gc_ms": round(gc_probe.total_s * 1000, 1) if gc_probe is not None else None,
+        "gc_runs": gc_probe.runs if gc_probe is not None else None,
         "session_uid": session_uid, "at": iso(at),
         "survival_active": int(recorder is not None and recorder.active), "updates": updates,
         "book_us_p50": round(percentile(us, 0.5), 1) if us else None,
@@ -842,6 +907,8 @@ async def run_monitor(
     last_updates = 0
     probe = LagProbe()
     probe_task = asyncio.create_task(probe.run())
+    gc_probe = GcProbe()
+    gc_probe.install()
     recorder_task = asyncio.create_task(recorder.run()) if recorder is not None else None
     engine_task = (asyncio.create_task(engine.run(lambda: monitor.tracker.open.values(),
                                                   lambda: datetime.now(UTC)))
@@ -922,7 +989,8 @@ async def run_monitor(
                     survival.update(engine.heartbeat())
                 with contextlib.suppress(Exception):
                     store.add_heartbeat(bench_row(monitor, probe, recorder, session_uid, tick,
-                                                  monitor.updates - last_updates, survival))
+                                                  monitor.updates - last_updates, survival,
+                                                  gc_probe))
                 log.info("monitor.heartbeat", **survival, pairs=len(monitor.pairs),
                          books_synced=monitor.synced_books(), books=len(monitor.books),
                          feed_stale=",".join(sorted(monitor.stale)) or None,
@@ -938,6 +1006,9 @@ async def run_monitor(
                 updates.tick(datetime.now(UTC), first_refresh_done=refreshing is not None
                              and refreshing.done())
                 probe.reset()
+                gc_probe.reset()
+                monitor.listen_s = 0.0
+                monitor.feed_lag_ms = defaultdict(list)
                 last_cpu = time.process_time()
                 monitor.book_s = monitor.book_max_s = 0.0
                 monitor.book_samples = []
@@ -954,6 +1025,7 @@ async def run_monitor(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await refreshing
         probe_task.cancel()
+        gc_probe.remove()
         with contextlib.suppress(asyncio.CancelledError):
             await probe_task
         await updates.close()

@@ -9,9 +9,18 @@ from typing import Any
 
 MAX_BOOK_US_P99 = 50.0
 MAX_LOOP_LAG_MS_P99 = 1.0
+MAX_FEED_LAG_MS_P95 = 5.0
+MAX_LONG_RATIO = 1.2
+LONG_S = 0.35
 MIN_MINUTES = 30
 BENCH_METRICS = ("book_us_p50", "book_us_p95", "book_us_p99", "loop_lag_ms_p95",
-                 "loop_lag_ms_p99")
+                 "loop_lag_ms_p99", "k_lag_ms_p50", "k_lag_ms_p95", "pm_lag_ms_p50",
+                 "pm_lag_ms_p95", "listen_ms", "gc_ms")
+FEED_LAGS = ("k_lag_ms_p95", "pm_lag_ms_p95")
+LONG_SQL = (
+    "SELECT record_status <> 'not_recorded', COUNT(*), SUM(duration_s >= ?) "
+    "FROM opportunities WHERE horizon = '15min' AND started_at >= ? GROUP BY 1"
+)
 RECORDING_TABLES = {"pair_ticks": "received_at", "episode_ticks": "received_at",
                     "episode_recordings": "started_at", "pair_snapshots": "seen_at"}
 
@@ -21,31 +30,51 @@ def bench_summary(db: sqlite3.Connection, since: str) -> dict[str, Any]:
 
     Each metric is the median over minutes of that minute's value. The engine passes when
     it has at least MIN_MINUTES of each and adds at most MAX_BOOK_US_P99 us to book handling
-    p99 and MAX_LOOP_LAG_MS_P99 ms to loop lag p99.
+    p99 and MAX_LOOP_LAG_MS_P99 ms to loop lag p99, MAX_FEED_LAG_MS_P95 ms to either venue's
+    feed lag p95, and the share of 15-minute episodes lasting LONG_S or more with recording on
+    is at most MAX_LONG_RATIO times the share with it off. Feed lag and episode length are
+    what recording distorted before: a slower loop reads its sockets late, and episodes look
+    longer than they were.
     """
     db.row_factory = sqlite3.Row
     rows = db.execute("SELECT * FROM monitor_heartbeats WHERE at >= ? AND updates > 0",
                       (since,)).fetchall()
+    have = set(rows[0].keys()) if rows else set()
     groups: dict[str, dict[str, Any]] = {}
     for name, flag in (("on", 1), ("off", 0)):
         sel = [r for r in rows if r["survival_active"] == flag]
         g: dict[str, Any] = {"minutes": len(sel)}
         for m in BENCH_METRICS:
-            vals = [r[m] for r in sel if r[m] is not None]
+            vals = [r[m] for r in sel if m in have and r[m] is not None]
             g[m] = round(statistics.median(vals), 2) if vals else None
         sel_us = [r["survival_us_p99"] for r in sel if r["survival_us_p99"] is not None]
         g["survival_us_p99"] = round(statistics.median(sel_us), 2) if sel_us else None
         g["dropped"] = max((r["survival_dropped"] or 0 for r in sel), default=0)
+        g["episodes"], g["long_share"] = 0, None
         groups[name] = g
+    for on_flag, n, long in db.execute(LONG_SQL, (LONG_S, since)):
+        g = groups["on" if on_flag else "off"]
+        g["episodes"], g["long_share"] = n, round(long / n, 4) if n else None
     on, off = groups["on"], groups["off"]
     delta = {m: None if on[m] is None or off[m] is None else round(on[m] - off[m], 2)
              for m in BENCH_METRICS}
     enough = on["minutes"] >= MIN_MINUTES and off["minutes"] >= MIN_MINUTES
-    passed = (enough and delta["book_us_p99"] is not None
-              and delta["book_us_p99"] <= MAX_BOOK_US_P99
-              and delta["loop_lag_ms_p99"] is not None
-              and delta["loop_lag_ms_p99"] <= MAX_LOOP_LAG_MS_P99)
-    return {"on": on, "off": off, "delta": delta, "enough": enough, "passed": passed}
+    ratio = (None if not on["long_share"] or not off["long_share"]
+             else round(on["long_share"] / off["long_share"], 2))
+    checks = {
+        "book_us_p99": within(delta["book_us_p99"], MAX_BOOK_US_P99),
+        "loop_lag_ms_p99": within(delta["loop_lag_ms_p99"], MAX_LOOP_LAG_MS_P99),
+        **{m: within(delta[m], MAX_FEED_LAG_MS_P95) for m in FEED_LAGS},
+        "long_ratio": within(ratio, MAX_LONG_RATIO),
+    }
+    passed = enough and all(checks.values())
+    return {"on": on, "off": off, "delta": delta, "long_ratio": ratio, "checks": checks,
+            "enough": enough, "passed": passed}
+
+
+def within(value: float | None, limit: float) -> bool:
+    """Returns True when value is known and at most limit."""
+    return value is not None and value <= limit
 
 
 def render_bench(s: dict[str, Any]) -> str:
@@ -57,13 +86,23 @@ def render_bench(s: dict[str, Any]) -> str:
     lines.append(f"{'minutes':<18}{s['off']['minutes']:>10}{s['on']['minutes']:>10}")
     lines.append(f"recorder p99 per evaluation: {fmt(s['on']['survival_us_p99'])} us; "
                  f"ticks dropped: {s['on']['dropped']}")
+    lines.append(f"15-min episodes lasting {LONG_S:g}s+: off {pct(s['off']['long_share'])} "
+                 f"of {s['off']['episodes']}, on {pct(s['on']['long_share'])} of "
+                 f"{s['on']['episodes']} (ratio {fmt(s['long_ratio'])})")
     if not s["enough"]:
         verdict = f"not enough data (need {MIN_MINUTES} minutes each)"
     else:
-        verdict = "PASS" if s["passed"] else "FAIL"
+        failed = [k for k, ok in s["checks"].items() if not ok]
+        verdict = "PASS" if s["passed"] else "FAIL: " + ", ".join(failed)
     lines.append(f"verdict: {verdict} (limits: book p99 +{MAX_BOOK_US_P99:g} us, "
-                 f"loop lag p99 +{MAX_LOOP_LAG_MS_P99:g} ms)")
+                 f"loop lag p99 +{MAX_LOOP_LAG_MS_P99:g} ms, feed lag p95 "
+                 f"+{MAX_FEED_LAG_MS_P95:g} ms, long-episode ratio {MAX_LONG_RATIO:g})")
     return "\n".join(lines)
+
+
+def pct(v: float | None) -> str:
+    """Returns a share as a percentage, or - when missing."""
+    return "-" if v is None else f"{v:.1%}"
 
 
 def fmt(v: float | None) -> str:

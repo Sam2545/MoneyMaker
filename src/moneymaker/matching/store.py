@@ -277,6 +277,17 @@ CREATE TABLE IF NOT EXISTS pair_ticks (
 CREATE INDEX IF NOT EXISTS pair_ticks_pair ON pair_ticks (kalshi_id, pm_id, received_at);
 """
 
+MIGRATION_5 = """
+UPDATE opportunities SET record_status = 'skipped'
+WHERE record_status = 'recorded' AND episode_uid IN (
+    SELECT episode_uid FROM episode_recordings WHERE status = 'skipped')
+"""
+
+HEARTBEAT_FIELDS_6 = (
+    ("k_lag_ms_p50", "REAL"), ("k_lag_ms_p95", "REAL"), ("pm_lag_ms_p50", "REAL"),
+    ("pm_lag_ms_p95", "REAL"), ("listen_ms", "REAL"), ("gc_ms", "REAL"), ("gc_runs", "INTEGER"),
+)
+
 APPROVED = ("approved_equivalent", "approved_implication")
 USER_STATUSES = (*APPROVED, "rejected", "uncertain")
 
@@ -316,7 +327,7 @@ class MatchStore:
     def _migrate(self) -> None:
         """Applies each numbered migration newer than the database's user_version, in order."""
         migrations = (self._migration_1, self._migration_2, self._migration_3,
-                      self._migration_4)
+                      self._migration_4, self._migration_5, self._migration_6)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, step in enumerate(migrations, start=1):
             if number <= version:
@@ -353,11 +364,23 @@ class MatchStore:
             if statement.strip():
                 self.db.execute(statement)
 
+    def _migration_5(self) -> None:
+        """Marks episodes whose recording was skipped, which earlier code left as recorded."""
+        self.db.execute(MIGRATION_5)
+
+    def _migration_6(self) -> None:
+        """Adds per-venue feed lag, listener time and garbage-collector pauses to heartbeats."""
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(monitor_heartbeats)")}
+        for name, kind in HEARTBEAT_FIELDS_6:
+            if name not in have:
+                self.db.execute(f"ALTER TABLE monitor_heartbeats ADD COLUMN {name} {kind}")
+
     def add_heartbeat(self, row: dict[str, Any]) -> None:
         """Stores one minute's monitor cost sample."""
         cols = ("session_uid", "at", "survival_active", "updates", "book_us_p50", "book_us_p95",
                 "book_us_p99", "loop_lag_ms_p95", "loop_lag_ms_p99", "survival_us_p95",
-                "survival_us_p99", "survival_dropped")
+                "survival_us_p99", "survival_dropped",
+                *(name for name, _ in HEARTBEAT_FIELDS_6))
         with self.db:
             self.db.execute(f"INSERT INTO monitor_heartbeats ({', '.join(cols)}) "
                             f"VALUES ({', '.join('?' * len(cols))})", [row.get(c) for c in cols])
