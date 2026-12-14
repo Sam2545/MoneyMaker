@@ -27,7 +27,7 @@ class FakeRemote:
             raise RuntimeError("connection lost")
         table = re.search(r"INSERT INTO moneymaker\.(\w+)", query).group(1)
         for r in rows:
-            self.rows.setdefault(table, {}).setdefault(r[0], r)
+            self.rows.setdefault(table, {}).setdefault((r[0], r[1]), r[1:])
 
     def commit(self):
         return None
@@ -66,7 +66,9 @@ def test_copies_new_rows_once_in_batches(tmp_path, monkeypatch):
                     "paper_trades": 2, "trades": 0, "status_log": 0}
     assert len(remote.rows["opportunities"]) == 10 and remote.calls == 4
     assert sync.run_sync(db, remote, tmp_path / "none.txt")["opportunities"] == 0
-    detail = remote.rows["paper_trades"][1][-1]
+    [(source, _)] = [k for k in remote.rows["paper_trades"] if k[1] == 1]
+    assert source == sync.source_uid(db)
+    detail = remote.rows["paper_trades"][(source, 1)][-1]
     assert detail == {"plan": {"horizon": "15min"}}
 
 
@@ -80,7 +82,7 @@ def test_failure_mid_way_resumes_without_gaps_or_duplicates(tmp_path, monkeypatc
     assert sync.cursor(db, "opportunities") == 3
     remote.fail_after = None
     sync.run_sync(db, remote, tmp_path / "none.txt")
-    assert sorted(remote.rows["opportunities"]) == list(range(1, 9))
+    assert sorted(i for _, i in remote.rows["opportunities"]) == list(range(1, 9))
 
 
 def test_status_copies_once_per_change(tmp_path):
@@ -151,3 +153,53 @@ def test_sessions_and_episode_metadata_copy(tmp_path):
     cols = sync.OPPORTUNITY_COLUMNS
     assert opp[cols.index("end_reason")] == "edge_gone"
     assert opp[cols.index("horizon")] == "15min"
+
+
+def test_a_recreated_database_syncs_under_a_new_source(tmp_path):
+    """A new database reuses ids 1.., so its rows must land beside the old ones, not be lost."""
+    remote = FakeRemote()
+    old = store_with(3, 0, tmp_path / "a")
+    sync.run_sync(old, remote, tmp_path / "none.txt")
+    new = store_with(3, 0, tmp_path / "b")
+    assert sync.run_sync(new, remote, tmp_path / "none.txt")["opportunities"] == 3
+    assert len(remote.rows["opportunities"]) == 6
+    assert sync.source_uid(old) != sync.source_uid(new)
+
+
+def test_a_restored_backup_switches_source(tmp_path):
+    """Rows written after restoring a backup must not collide with ones the lost copy sent."""
+    import shutil
+    remote = FakeRemote()
+    marker = tmp_path / "sync_marker.json"
+    db = store_with(2, 0, tmp_path)
+    sync.run_sync(db, remote, tmp_path / "none.txt", marker=marker)
+    db.close()
+    shutil.copy(tmp_path / "m.db", tmp_path / "backup.db")
+    db = sqlite3.connect(tmp_path / "m.db")
+    add = ("INSERT INTO opportunities (kalshi_id, pm_id, label, started_at, ended_at, "
+           "duration_s, max_cents_per_contract, max_contracts, max_net, capital_at_max, "
+           "updates) VALUES (?, 'p', 'L', 'a', 'b', 1, 1, 1, 1, 1, 1)")
+    db.execute(add, ("lost",))
+    db.commit()
+    sync.run_sync(db, remote, tmp_path / "none.txt", marker=marker)
+    first = sync.source_uid(db)
+    db.close()
+    shutil.copy(tmp_path / "backup.db", tmp_path / "m.db")
+    db = sqlite3.connect(tmp_path / "m.db")
+    db.execute(add, ("after_restore",))
+    db.commit()
+    assert sync.run_sync(db, remote, tmp_path / "none.txt", marker=marker)["opportunities"] == 1
+    assert sync.source_uid(db) != first
+    labels = sorted(r[1] for r in remote.rows["opportunities"].values())
+    assert labels == ["K0", "K1", "after_restore", "lost"]
+
+
+def test_an_unchanged_database_keeps_its_source(tmp_path):
+    """Normal runs should not rotate the source id."""
+    marker = tmp_path / "sync_marker.json"
+    db = store_with(1, 0, tmp_path)
+    remote = FakeRemote()
+    sync.run_sync(db, remote, tmp_path / "none.txt", marker=marker)
+    uid = sync.source_uid(db)
+    sync.run_sync(db, remote, tmp_path / "none.txt", marker=marker)
+    assert sync.source_uid(db) == uid

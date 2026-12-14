@@ -4,12 +4,17 @@
 -- Tables live in the private schema "moneymaker", which Supabase's auto-generated Data API does
 -- not serve, with row-level security on. The mm_writer role can only insert rows: it cannot
 -- read, change or delete anything, so a leaked mini .env exposes no data.
+--
+-- Every row is keyed by (source_uid, id): source_uid names the local SQLite database that sent
+-- it, so a recreated or restored database, whose ids start over, cannot collide with rows
+-- already here. Safe to rerun; it also upgrades tables made by the earlier id-only version.
 
 create schema if not exists moneymaker;
 revoke all on schema moneymaker from public, anon, authenticated;
 
 create table if not exists moneymaker.opportunities (
-    id bigint primary key,
+    source_uid text not null,
+    id bigint not null,
     kalshi_id text not null,
     pm_id text not null,
     label text not null,
@@ -31,12 +36,14 @@ create table if not exists moneymaker.opportunities (
     other_received_at timestamptz,
     close_leg text,
     close_exchange_at timestamptz,
-    close_received_at timestamptz
+    close_received_at timestamptz,
+    primary key (source_uid, id)
 );
 create index if not exists opportunities_started on moneymaker.opportunities (started_at);
 
 create table if not exists moneymaker.paper_trades (
-    id bigint primary key,
+    source_uid text not null,
+    id bigint not null,
     started_at timestamptz not null,
     kalshi_id text not null,
     pm_id text not null,
@@ -48,15 +55,18 @@ create table if not exists moneymaker.paper_trades (
     locked_net double precision not null,
     realized_loss double precision not null,
     unhedged double precision not null,
-    detail jsonb not null
+    detail jsonb not null,
+    primary key (source_uid, id)
 );
 create index if not exists paper_trades_started on moneymaker.paper_trades (started_at);
 
 create table if not exists moneymaker.trades (like moneymaker.paper_trades including all);
 
 create table if not exists moneymaker.status_log (
-    recorded_at timestamptz primary key,
-    status text not null
+    source_uid text not null,
+    recorded_at timestamptz not null,
+    status text not null,
+    primary key (source_uid, recorded_at)
 );
 
 alter table moneymaker.opportunities add column if not exists episode_uid text;
@@ -72,21 +82,48 @@ create unique index if not exists opportunities_uid on moneymaker.opportunities 
 create index if not exists opportunities_horizon on moneymaker.opportunities (horizon, started_at);
 
 create table if not exists moneymaker.collector_sessions (
-    id bigint primary key,
+    source_uid text not null,
+    id bigint not null,
     session_uid text not null unique,
     started_at timestamptz not null,
     code_version text,
-    config jsonb not null
+    config jsonb not null,
+    primary key (source_uid, id)
 );
 
 create table if not exists moneymaker.collector_session_ends (
-    id bigint primary key,
+    source_uid text not null,
+    id bigint not null,
     session_uid text not null unique,
     ended_at timestamptz not null,
     status text not null,
     ticks bigint,
-    dropped bigint
+    dropped bigint,
+    primary key (source_uid, id)
 );
+
+-- Upgrades tables created before source_uid: adds the column and moves the primary key onto
+-- (source_uid, <old key>). Only valid while they are empty, which they are until the first sync.
+do $$
+declare
+    t text;
+    k text;
+begin
+    foreach t in array array['opportunities', 'paper_trades', 'trades', 'status_log',
+                             'collector_sessions', 'collector_session_ends'] loop
+        if exists (select 1 from information_schema.tables
+                   where table_schema = 'moneymaker' and table_name = t)
+           and not exists (select 1 from information_schema.columns
+                           where table_schema = 'moneymaker' and table_name = t
+                             and column_name = 'source_uid') then
+            k := case when t = 'status_log' then 'recorded_at' else 'id' end;
+            execute format('alter table moneymaker.%I add column source_uid text not null', t);
+            execute format('alter table moneymaker.%I drop constraint if exists %I', t,
+                           t || '_pkey');
+            execute format('alter table moneymaker.%I add primary key (source_uid, %I)', t, k);
+        end if;
+    end loop;
+end $$;
 
 do $$
 begin

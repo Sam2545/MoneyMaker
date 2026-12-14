@@ -718,7 +718,8 @@ def cmd_sync(check: bool) -> None:
                 version = conn.execute("show server_version").fetchone()[0]
                 print(f"connected over TLS to Postgres {version}")
                 return
-            sent = run_sync(db, PgRemote(conn), STATUS_PATH, wrap_json=Jsonb)
+            marker = Path(settings.match_db_path).with_name("sync_marker.json")
+            sent = run_sync(db, PgRemote(conn), STATUS_PATH, wrap_json=Jsonb, marker=marker)
         record_success(db)
         print("synced " + ", ".join(f"{k} {v}" for k, v in sent.items()))
     except psycopg.Error as exc:
