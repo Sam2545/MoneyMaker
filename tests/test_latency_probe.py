@@ -100,3 +100,135 @@ async def test_probe_venue_stops_and_names_an_order_it_could_not_cancel():
     with pytest.raises(CancelFailed, match="o1"):
         await probe_venue(client, Venue.KALSHI, "k", Side.YES, 3, pause_s=0)
     assert len(client.placed) == 1
+
+
+class ReconnectingClient(FakeClient):
+    """Reports a new connection for every order it places."""
+
+    async def place_order(self, req):
+        from moneymaker.venues.keepalive import record_connect
+
+        record_connect("example.test")
+        return await super().place_order(req)
+
+
+async def test_idle_order_waits_then_places_cancels_and_notes_the_connection():
+    import time
+
+    from moneymaker.latency_probe import idle_order
+
+    client = FakeClient()
+    res = await idle_order(client, Venue.KALSHI, "k", Side.NO, time.monotonic(), idle_s=0.02,
+                           pause_s=0)
+    assert client.cancelled == ["o1"] and res.new_connection is False and res.rtt_ms >= 0
+    client = ReconnectingClient()
+    res = await idle_order(client, Venue.KALSHI, "k", Side.NO, time.monotonic() - 10,
+                           idle_s=1, pause_s=0)
+    assert res.new_connection is True
+
+
+async def test_idle_order_raises_cancel_failed_like_the_others():
+    import time
+
+    from moneymaker.latency_probe import idle_order
+
+    client = FakeClient(cancel_fails=True)
+    with pytest.raises(CancelFailed, match="o1"):
+        await idle_order(client, Venue.POLYMARKET_US, "p", Side.YES, time.monotonic(), idle_s=0,
+                         pause_s=0)
+
+
+def test_idle_order_is_stored_but_not_in_the_median_or_paper_ms():
+    from moneymaker.latency_probe import IdleResult, save_idle
+
+    db = sqlite3.connect(":memory:")
+    row = save(db, ProbeSummary(Venue.KALSHI, "k", [80.0, 82.0, 84.0]), T0)
+    save_idle(db, row, IdleResult(310.0, True))
+    assert latest_paper_ms(db, T0) == {Venue.KALSHI: (100, T0)}
+    assert db.execute("SELECT orders, median_ms, max_ms, paper_ms, idle_ms, idle_new_connection "
+                      "FROM latency_probes").fetchone() == (3, 82.0, 84.0, 100, 310.0, 1)
+
+
+def test_old_latency_table_gains_the_idle_columns():
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE latency_probes (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT "
+               "NULL, venue TEXT NOT NULL, market_id TEXT NOT NULL, orders INTEGER NOT NULL, "
+               "median_ms REAL NOT NULL, mean_ms REAL NOT NULL, max_ms REAL NOT NULL, "
+               "paper_ms INTEGER NOT NULL)")
+    save(db, ProbeSummary(Venue.KALSHI, "k", [80.0]), T0)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(latency_probes)")}
+    assert {"idle_ms", "idle_new_connection"} <= cols
+    assert db.execute("SELECT idle_ms FROM latency_probes").fetchone() == (None,)
+
+
+class CliClient(FakeClient):
+    """A probe client whose cancels fail from the given order on, with keep-alive stubs."""
+
+    def __init__(self, fail_from=None):
+        super().__init__()
+        self.fail_from = fail_from
+        self.keepalive_started = self.closed = False
+
+    def start_keepalive(self):
+        self.keepalive_started = True
+
+    async def cancel_order(self, order_id, market_id):
+        if self.fail_from is not None and len(self.placed) >= self.fail_from:
+            raise RuntimeError("boom")
+        self.cancelled.append(order_id)
+
+    async def aclose(self):
+        self.closed = True
+
+
+def patch_cli(monkeypatch, tmp_path, kalshi, pm):
+    from moneymaker import cli, config, latency_probe, venue_checks
+    from moneymaker.config import Settings
+
+    settings = Settings(_env_file=None, match_db_path=tmp_path / "m.db")
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli, "KalshiClient", lambda: kalshi)
+    monkeypatch.setattr(cli, "PolymarketUSClient", lambda: pm)
+
+    async def pick(client, venue, ids):
+        return ("k" if venue is Venue.KALSHI else "p"), Side.NO
+
+    async def cash(*a):
+        pass
+
+    async def no_wait(s):
+        pass
+
+    monkeypatch.setattr(latency_probe, "pick_market", pick)
+    monkeypatch.setattr(latency_probe, "IDLE_S", 0.01)
+    monkeypatch.setattr(cli, "require_kalshi_shard_cash", cash)
+    monkeypatch.setattr(venue_checks, "settle", no_wait)
+    return settings
+
+
+async def test_cli_probe_adds_an_idle_order_per_venue_outside_the_median(monkeypatch, tmp_path):
+    from moneymaker.cli import cmd_latency_probe
+
+    kalshi, pm = CliClient(), CliClient()
+    settings = patch_cli(monkeypatch, tmp_path, kalshi, pm)
+    await cmd_latency_probe(3)
+    assert kalshi.keepalive_started and pm.keepalive_started and kalshi.closed and pm.closed
+    assert len(kalshi.placed) == len(pm.placed) == 4 and len(kalshi.cancelled) == 4
+    db = sqlite3.connect(settings.match_db_path)
+    rows = db.execute("SELECT venue, orders, idle_ms IS NOT NULL, idle_new_connection "
+                      "FROM latency_probes ORDER BY id").fetchall()
+    assert rows == [("kalshi", 3, 1, 0), ("polymarket_us", 3, 1, 0)]
+
+
+async def test_cli_probe_idle_cancel_failure_still_alerts_and_keeps_the_other_venue(
+        monkeypatch, tmp_path):
+    from moneymaker.cli import cmd_latency_probe
+
+    kalshi, pm = CliClient(), CliClient(fail_from=4)
+    settings = patch_cli(monkeypatch, tmp_path, kalshi, pm)
+    with pytest.raises(CancelFailed, match="polymarket_us order o4"):
+        await cmd_latency_probe(3)
+    db = sqlite3.connect(settings.match_db_path)
+    rows = db.execute("SELECT venue, idle_ms IS NOT NULL FROM latency_probes ORDER BY id")
+    assert rows.fetchall() == [("kalshi", 1), ("polymarket_us", 0)]
+    assert kalshi.cancelled == ["o1", "o2", "o3", "o4"]

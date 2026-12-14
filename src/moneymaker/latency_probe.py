@@ -5,13 +5,20 @@ of a market has the dearer best ask (at least MIN_ASK), so nothing fills, cancel
 stores one summary row per venue: the median and mean order round trip and the paper latency
 it implies (the median rounded up to the next 50 ms). The monitor reads the newest row per
 venue on each refresh.
+
+Those orders go back to back, so they only time warm connections. One more order per venue
+goes after IDLE_S seconds with no orders, while the client's keep-alive runs, and its round
+trip and whether it had to open a new connection are stored in the same row (idle_ms,
+idle_new_connection). It never feeds the median or paper_ms.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
 import sqlite3
 import statistics
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -26,6 +33,7 @@ PRICE = Decimal("0.01")
 MIN_ASK = Decimal("0.05")
 STEP_MS = 50
 MAX_AGE = timedelta(hours=6)
+IDLE_S = 150.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS latency_probes (
@@ -37,10 +45,23 @@ CREATE TABLE IF NOT EXISTS latency_probes (
     median_ms REAL NOT NULL,
     mean_ms REAL NOT NULL,
     max_ms REAL NOT NULL,
-    paper_ms INTEGER NOT NULL
+    paper_ms INTEGER NOT NULL,
+    idle_ms REAL,
+    idle_new_connection INTEGER
 );
 CREATE INDEX IF NOT EXISTS latency_probes_at ON latency_probes (venue, at);
 """
+ADDED_COLUMNS = (("idle_ms", "REAL"), ("idle_new_connection", "INTEGER"))
+
+
+def ensure_schema(db: sqlite3.Connection) -> None:
+    """Creates latency_probes, adding the nullable columns an older table lacks."""
+    db.executescript(SCHEMA)
+    have = {r[1] for r in db.execute("PRAGMA table_info(latency_probes)")}
+    for name, kind in ADDED_COLUMNS:
+        if name not in have:
+            db.execute(f"ALTER TABLE latency_probes ADD COLUMN {name} {kind}")
+    db.commit()
 
 
 def paper_ms(median_ms: float) -> int:
@@ -69,14 +90,32 @@ class ProbeSummary:
         return paper_ms(self.median_ms)
 
 
-def save(db: sqlite3.Connection, s: ProbeSummary, at: datetime) -> None:
-    """Stores one summary row for s."""
-    db.executescript(SCHEMA)
-    db.execute("INSERT INTO latency_probes (at, venue, market_id, orders, median_ms, mean_ms, "
-               "max_ms, paper_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-               (at.isoformat(timespec="milliseconds"), s.venue.value, s.market_id,
-                len(s.rtts_ms), round(s.median_ms, 1), round(s.mean_ms, 1),
-                round(max(s.rtts_ms), 1), s.paper_ms))
+@dataclass(frozen=True)
+class IdleResult:
+    """The order placed after the connection sat idle."""
+
+    rtt_ms: float
+    new_connection: bool
+
+
+def save(db: sqlite3.Connection, s: ProbeSummary, at: datetime) -> int:
+    """Stores one summary row for s and returns its id."""
+    ensure_schema(db)
+    cur = db.execute("INSERT INTO latency_probes (at, venue, market_id, orders, median_ms, "
+                     "mean_ms, max_ms, paper_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     (at.isoformat(timespec="milliseconds"), s.venue.value, s.market_id,
+                      len(s.rtts_ms), round(s.median_ms, 1), round(s.mean_ms, 1),
+                      round(max(s.rtts_ms), 1), s.paper_ms))
+    db.commit()
+    assert cur.lastrowid is not None
+    return cur.lastrowid
+
+
+def save_idle(db: sqlite3.Connection, row_id: int, idle: IdleResult) -> None:
+    """Adds the idle order's round trip and connection to the summary row row_id."""
+    ensure_schema(db)
+    db.execute("UPDATE latency_probes SET idle_ms = ?, idle_new_connection = ? WHERE id = ?",
+               (round(idle.rtt_ms, 1), int(idle.new_connection), row_id))
     db.commit()
 
 
@@ -86,7 +125,7 @@ class CancelFailed(RuntimeError):
 
 def latest_paper_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, tuple[int, datetime]]:
     """Returns each venue's paper latency and probe time from its newest probe within MAX_AGE."""
-    db.executescript(SCHEMA)
+    ensure_schema(db)
     rows = db.execute(
         "SELECT venue, paper_ms, at FROM latency_probes p WHERE at = (SELECT max(at) FROM "
         "latency_probes q WHERE q.venue = p.venue) AND at >= ?",
@@ -96,7 +135,7 @@ def latest_paper_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, tuple[
 
 def last_markets(db: sqlite3.Connection) -> dict[Venue, str]:
     """Returns the market each venue's newest probe used, to try first next time."""
-    db.executescript(SCHEMA)
+    ensure_schema(db)
     rows = db.execute("SELECT venue, market_id FROM latency_probes p WHERE id = "
                       "(SELECT max(id) FROM latency_probes q WHERE q.venue = p.venue)").fetchall()
     return {Venue(v): m for v, m in rows}
@@ -152,25 +191,53 @@ async def pick_market(client, venue: Venue, ids: list[str], gap_s: float = 1.0,
                        f"ask of {MIN_ASK} or more on either side")
 
 
+async def place_and_cancel(client, venue: Venue, market_id: str, side: Side,
+                           pause_s: float) -> tuple[float, bool]:
+    """Places one resting $0.01 buy of side, cancels it, and returns its round trip in ms and
+    whether the placement opened a new connection.
+
+    A cancel that fails raises CancelFailed at once, naming the order to cancel by hand.
+    """
+    from moneymaker.orders import TimeInForce
+    from moneymaker.venue_checks import one_contract, settle, timed
+    from moneymaker.venues.keepalive import watch_connects
+
+    req = one_contract(venue, market_id, side, PRICE, TimeInForce.GTC)
+    with watch_connects() as connects:
+        ack, sample = await timed("order", lambda: client.place_order(req))
+    await settle(pause_s)
+    try:
+        await client.cancel_order(ack.order_id, market_id)
+    except Exception as exc:
+        raise CancelFailed(f"could not cancel {venue.value} order {ack.order_id} on "
+                           f"{market_id}: {exc!r}; cancel it in the app") from exc
+    return sample.rtt_ms, bool(connects)
+
+
 async def probe_venue(client, venue: Venue, market_id: str, side: Side, orders: int,
                       pause_s: float = 0.5) -> ProbeSummary:
     """Places and cancels orders resting $0.01 buys of side one at a time and times each placement.
 
     A cancel that fails raises CancelFailed at once, naming the order to cancel by hand.
     """
-    from moneymaker.orders import TimeInForce
-    from moneymaker.venue_checks import one_contract, settle, timed
+    from moneymaker.venue_checks import settle
 
     rtts = []
     for _ in range(orders):
-        req = one_contract(venue, market_id, side, PRICE, TimeInForce.GTC)
-        ack, sample = await timed("order", lambda r=req: client.place_order(r))
-        rtts.append(sample.rtt_ms)
-        await settle(pause_s)
-        try:
-            await client.cancel_order(ack.order_id, market_id)
-        except Exception as exc:
-            raise CancelFailed(f"could not cancel {venue.value} order {ack.order_id} on "
-                               f"{market_id}: {exc!r}; cancel it in the app") from exc
+        rtt, _new = await place_and_cancel(client, venue, market_id, side, pause_s)
+        rtts.append(rtt)
         await settle(pause_s)
     return ProbeSummary(venue, market_id, rtts)
+
+
+async def idle_order(client, venue: Venue, market_id: str, side: Side, since: float,
+                     idle_s: float = IDLE_S, pause_s: float = 0.5) -> IdleResult:
+    """Waits until idle_s seconds after since (time.monotonic()), then places and cancels one
+    more order and returns its round trip and whether it opened a new connection.
+
+    The client's keep-alive should run during the wait; this order shows whether it keeps the
+    connection warm. A cancel that fails raises CancelFailed, as in probe_venue.
+    """
+    await asyncio.sleep(max(0.0, since + idle_s - time.monotonic()))
+    rtt, new = await place_and_cancel(client, venue, market_id, side, pause_s)
+    return IdleResult(rtt, new)

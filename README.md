@@ -50,6 +50,13 @@ crosses were never live on both venues at once, and each venue's feed delay. Epi
 direction that restart within `--merge-gap` seconds (default 120) count as one, and merged
 episodes shorter than `--min-seconds` (default 2) are hidden unless `--all` is given.
 
+While it runs, the monitor keeps each venue's order connection open: httpx never drops an idle
+connection, and when a venue's order client has had no request for `KEEPALIVE_S` seconds
+(default 30; 0 turns it off) it sends one cheap signed read (Kalshi: one resting order, PM US:
+the balance on the order host `api.polymarket.us`). Kalshi closes a connection idle for 60 to
+120 s, and a new one adds about 100 to 250 ms to the next order. Failed reads are logged and
+retried 5 s later.
+
 Pairs whose rules match a template you already approved (same wording with only asset, strike
 and dates differing) are stored as `auto_approved` when deterministic checks agree; see
 DESIGN.md §4.4.
@@ -96,6 +103,13 @@ the next 50 ms. On each refresh the monitor sets that venue's paper delay from i
 under 6 hours old; otherwise it keeps the `PAPER_*_LATENCY_MS` settings, and the status ping
 shows whether the delay was probed or came from settings. Only a cancel that fails sends a
 phone alert (urgent); other failures are logged and the venue keeps its previous delay.
+
+Those 10 orders go back to back, so they only time a warm connection. The probe then waits
+until each venue has placed no order for 150 s (longer than Kalshi keeps an idle connection),
+with the keep-alive running, and places one more order per venue, both venues waiting at once.
+Its round trip and whether it had to open a new connection go in the same row (`idle_ms`,
+`idle_new_connection`) and are printed after the summary; they are not part of the median or
+the paper delay. This adds about 2.5 minutes to each run.
 
 ## Fee check (real orders, up to 10 contracts)
 

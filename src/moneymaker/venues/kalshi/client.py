@@ -33,6 +33,7 @@ from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
 from moneymaker.venues.base import collect_books
 from moneymaker.venues.kalshi.auth import KalshiSigner
+from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
 
 log = structlog.get_logger(__name__)
 
@@ -58,6 +59,8 @@ _TIF = {
 }
 WS_ALLOWLIST = Allowlist("kalshi-ws", [Endpoint("GET", "/trade-api/ws/v2")])
 KALSHI_WS_CLOSE_TIMEOUT_S = 1.0
+KEEPALIVE_PATH = "/portfolio/orders"
+KEEPALIVE_PARAMS = {"status": "resting", "limit": 1}
 
 _STATUS = {
     "active": MarketStatus.OPEN,
@@ -286,10 +289,16 @@ class KalshiClient:
     venue = Venue.KALSHI
 
     def __init__(self, settings: Settings | None = None) -> None:
-        """Creates the HTTP client and rate limiter, plus a signer when key settings are present."""
+        """Creates the HTTP client and rate limiter, plus a signer when key settings are present.
+
+        Reads and orders share one client whose idle connections never expire on our side; the
+        keep-alive (start_keepalive) stops Kalshi closing them.
+        """
         self.settings = settings or get_settings()
         s = self.settings
-        self._http = httpx.AsyncClient(base_url=s.kalshi_rest_url, timeout=s.http_timeout_s)
+        self.keepalive = KeepAlive("kalshi", self._keepalive_read, s.keepalive_s)
+        self._http = httpx.AsyncClient(base_url=s.kalshi_rest_url, timeout=s.http_timeout_s,
+                                       limits=ORDER_LIMITS, event_hooks=self.keepalive.hooks())
         self._rest_path = urlparse(s.kalshi_rest_url).path
         self._limiter = TokenBucket(rate=15, capacity=30)
         self.signer = (
@@ -318,6 +327,28 @@ class KalshiClient:
             resp.raise_for_status()
             return resp.json()
         raise AssertionError("unreachable")
+
+    def start_keepalive(self) -> None:
+        """Starts the background keep-alive read; it needs keys, so without them it does nothing."""
+        if self.signer is not None:
+            self.keepalive.start()
+
+    async def _keepalive_read(self) -> bool:
+        """Sends one signed GET of at most one resting order, without retries.
+
+        Returns False without sending when no rate-limit token is free at once, so it never
+        waits in the limiter ahead of an order. Not the balance read: that has its own
+        1-per-second bucket that the Treasury refresh uses.
+        """
+        assert self.signer is not None
+        ALLOWLIST.check("GET", KEEPALIVE_PATH)
+        if not self._limiter.try_acquire():
+            return False
+        headers = self.signer.headers("GET", self._rest_path + KEEPALIVE_PATH)
+        resp = await self._http.get(KEEPALIVE_PATH, params=KEEPALIVE_PARAMS, headers=headers,
+                                    timeout=self.settings.order_timeout_s)
+        resp.raise_for_status()
+        return True
 
     async def list_series(self) -> list[dict[str, Any]]:
         """Returns every Kalshi series with its category and fee settings."""
@@ -570,5 +601,6 @@ class KalshiClient:
                 await asyncio.sleep(delay)
 
     async def aclose(self) -> None:
-        """Closes the underlying HTTP client."""
+        """Stops the keep-alive and closes the underlying HTTP client."""
+        await self.keepalive.stop()
         await self._http.aclose()

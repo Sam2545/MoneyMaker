@@ -456,6 +456,21 @@ through the API.
    own fills; §7.1 step 1 reads that state, never a REST endpoint.
 2. **Warm connections.** One persistent HTTPS connection per venue order API, kept open with
    periodic lightweight authenticated reads, so no order pays a TCP + TLS handshake.
+   Measured (2026-12): a new connection costs Kalshi ~250–330 ms against ~82 ms warm, and PM US
+   ~200–290 ms against ~115–155 ms. httpx closes idle connections after 5 s by default; Kalshi
+   closes them after 60–120 s idle, PM US kept one through 300 s.
+   **Implemented:** the order clients (Kalshi `_http`; PM US `_api` on `api.polymarket.us`, and
+   the gateway client) never expire idle connections on our side. Each venue client has a
+   keep-alive task (`venues/keepalive.py`), started by the monitor and the latency probe, that
+   checks every 5 s and, when the order client's last response is more than `KEEPALIVE_S` (30 s)
+   old, sends one signed read without retries: Kalshi `GET /portfolio/orders?status=resting&limit=1`
+   (not the balance, which has its own 1-per-second bucket), PM US `GET /v1/account/balances`.
+   Every response on that client, orders and background reads alike, counts as activity. The
+   read takes a rate-limit token only if one is free at once, so it never queues ahead of an
+   order; failures are logged and retried on the next check. The hourly latency probe places one
+   extra order per venue after 150 s without orders and records its round trip and whether it
+   opened a new connection (`latency_probes.idle_ms`, `idle_new_connection`), outside the median
+   that sets the paper delay.
 3. **Ed25519 keys** on both venues (PM US keys are Ed25519; the Kalshi key must be created as
    Ed25519, not RSA).
 4. **Prebuilt orders.** Each monitored pair keeps its order bodies ready; at send time only
