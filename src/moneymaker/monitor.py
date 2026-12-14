@@ -180,6 +180,8 @@ class Monitor:
         self.book_s = 0.0
         self.book_max_s = 0.0
         self.book_samples: list[float] = []
+        self.last_book_at: dict[str, datetime] = {}
+        self.venue_gap_max_s: dict[str, float] = {}
         self.listen_s = 0.0
         self.feed_lag_ms: dict[str, list[float]] = defaultdict(list)
         self.last_exchange: dict[tuple[str, str], datetime] = {}
@@ -234,7 +236,13 @@ class Monitor:
         t0 = time.perf_counter()
         key = (venue, book.venue_market_id)
         self.updates += 1
-        self.venue_seen[venue] = self.clock()
+        seen = self.clock()
+        prev = self.last_book_at.get(venue)
+        if prev is not None:
+            gap = (seen - prev).total_seconds()
+            self.venue_gap_max_s[venue] = max(self.venue_gap_max_s.get(venue, 0.0), gap)
+        self.last_book_at[venue] = seen
+        self.venue_seen[venue] = seen
         if venue in self.stale:
             since = self.stale.pop(venue)
             log.info("monitor.feed_resumed", venue=venue,
@@ -778,12 +786,16 @@ def cost_fields(monitor: Monitor, updates: int, cpu_s: float) -> dict[str, float
 
     cpu_ms is all CPU the process used; book_ms is the part spent handling book updates
     (pricing and episode tracking), so cpu_ms minus book_ms is mostly stream decoding.
+    <venue>_gap_ms_max is the longest pause between two book updates from that venue, any
+    market, that ended in the interval: the normal quiet that a feed-silence limit must clear.
     """
     return {
         "cpu_ms": round(cpu_s * 1000, 1),
         "book_ms": round(monitor.book_s * 1000, 1),
         "book_us_avg": round(monitor.book_s / updates * 1e6, 1) if updates else 0.0,
         "book_ms_max": round(monitor.book_max_s * 1000, 2),
+        **{f"{venue}_gap_ms_max": round(gap * 1000, 1)
+           for venue, gap in sorted(monitor.venue_gap_max_s.items())},
     }
 
 
@@ -1101,6 +1113,7 @@ async def run_monitor(
                 last_cpu = time.process_time()
                 monitor.book_s = monitor.book_max_s = 0.0
                 monitor.book_samples = []
+                monitor.venue_gap_max_s = {}
                 if heartbeat_path is not None:
                     touch_heartbeat(heartbeat_path, tick)
                 last_updates = monitor.updates

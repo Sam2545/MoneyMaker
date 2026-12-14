@@ -433,6 +433,22 @@ async def test_streams_start_the_new_feed_without_waiting_for_the_old_socket_to_
     assert closed.is_set() and not streams.closing and not streams.tasks
 
 
+def test_heartbeat_reports_each_venues_longest_pause_between_updates():
+    """The longest gap between two updates from a venue, any market, goes in the heartbeat."""
+    from moneymaker.monitor import cost_fields
+
+    mon, clock, _ = setup()
+    mon.set_pairs([monitored()])
+    for venue, at, book in (("kalshi", 0.0, kalshi_book("0.40")), ("pm", 0.5, pm_book("0.50")),
+                            ("kalshi", 1.2, kalshi_book("0.41")), ("kalshi", 4.7,
+                                                                   kalshi_book("0.40")),
+                            ("pm", 5.0, pm_book("0.50"))):
+        clock.now = T0 + timedelta(seconds=at)
+        mon.on_book(venue, book)
+    fields = cost_fields(mon, 5, 0.0)
+    assert (fields["kalshi_gap_ms_max"], fields["pm_gap_ms_max"]) == (3500.0, 4500.0)
+
+
 def test_touch_heartbeat_writes_iso_time_and_creates_parent(tmp_path):
     path = tmp_path / "nested" / "monitor.heartbeat"
     when = datetime(2026, 11, 17, 12, 0, tzinfo=UTC)
