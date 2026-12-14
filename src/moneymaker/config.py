@@ -29,6 +29,7 @@ class Settings(BaseSettings):
 
     http_timeout_s: float = 10.0
     order_timeout_s: float = 5.0
+    keepalive_s: float = 30.0
     live_trading: bool = False
     pm_short_price_verified: bool = False
     fees_verified: bool = False

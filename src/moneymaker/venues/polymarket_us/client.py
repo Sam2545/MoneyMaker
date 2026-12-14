@@ -31,6 +31,7 @@ from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
 from moneymaker.venues.base import collect_books, merge_streams
+from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
 from moneymaker.venues.polymarket_us.auth import PolymarketUSSigner
 
 log = structlog.get_logger(__name__)
@@ -43,6 +44,7 @@ PAGE_SIZE = 100
 SUBSCRIBE_CHUNK = 50
 MAX_MARKETS_PER_CONNECTION = 10 * SUBSCRIBE_CHUNK
 HEARTBEAT_TIMEOUT_S = 30.0
+KEEPALIVE_PATH = "/v1/account/balances"
 
 ALLOWLIST = Allowlist("polymarket_us", [
     Endpoint("GET", "/v1/ws/markets"),
@@ -363,16 +365,46 @@ class PolymarketUSClient:
     venue = Venue.POLYMARKET_US
 
     def __init__(self, settings: Settings | None = None, *, rate_per_s: float = 5.0) -> None:
-        """Creates the gateway HTTP client, rate limiter, and a signer when keys are set."""
+        """Creates the gateway and account HTTP clients, rate limiter, and a signer when keys
+        are set.
+
+        Orders go through the account client (_api), whose idle connections never expire on our
+        side; the keep-alive (start_keepalive) tracks and reads on that client only.
+        """
         self.settings = settings or get_settings()
-        self._http = httpx.AsyncClient(base_url=GATEWAY_URL, timeout=self.settings.http_timeout_s)
-        self._api = httpx.AsyncClient(base_url=API_URL, timeout=self.settings.http_timeout_s)
+        timeout = self.settings.http_timeout_s
+        self.keepalive = KeepAlive("polymarket_us", self._keepalive_read,
+                                   self.settings.keepalive_s)
+        self._http = httpx.AsyncClient(base_url=GATEWAY_URL, timeout=timeout, limits=ORDER_LIMITS)
+        self._api = httpx.AsyncClient(base_url=API_URL, timeout=timeout, limits=ORDER_LIMITS,
+                                      event_hooks=self.keepalive.hooks())
         self._limiter = TokenBucket(rate=rate_per_s, capacity=rate_per_s)
         s = self.settings
         self.signer = None
         if s.polymarket_us_key_id and s.polymarket_us_secret_key:
             secret = s.polymarket_us_secret_key.get_secret_value()
             self.signer = PolymarketUSSigner(s.polymarket_us_key_id, secret)
+
+    def start_keepalive(self) -> None:
+        """Starts the background keep-alive read; it needs keys, so without them it does nothing."""
+        if self.signer is not None:
+            self.keepalive.start()
+
+    async def _keepalive_read(self) -> bool:
+        """Sends one signed balance GET to the order host, without retries.
+
+        Returns False without sending when no rate-limit token is free at once, so it never
+        waits in the limiter ahead of an order.
+        """
+        assert self.signer is not None
+        ALLOWLIST.check("GET", KEEPALIVE_PATH)
+        if not self._limiter.try_acquire():
+            return False
+        headers = self.signer.headers("GET", KEEPALIVE_PATH)
+        resp = await self._api.get(KEEPALIVE_PATH, headers=headers,
+                                   timeout=self.settings.order_timeout_s)
+        resp.raise_for_status()
+        return True
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Sends a rate-limited GET to the public gateway and returns the JSON body.
@@ -659,6 +691,7 @@ class PolymarketUSClient:
         return self.signer.headers("GET", WS_PATH)
 
     async def aclose(self) -> None:
-        """Closes the underlying HTTP clients."""
+        """Stops the keep-alive and closes the underlying HTTP clients."""
+        await self.keepalive.stop()
         await self._http.aclose()
         await self._api.aclose()

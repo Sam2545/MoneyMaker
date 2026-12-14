@@ -621,27 +621,39 @@ async def cmd_latency_probe(orders: int) -> None:
     Each venue is probed on its own, so one failing does not skip the other; a failed venue keeps
     its previous delay and the run exits non-zero. Only an order that could not be cancelled
     sends a phone alert (urgent) and stops the run.
+
+    Then each probed venue places one more order after IDLE_S seconds with no orders, with the
+    keep-alive running, both venues waiting at once; it is stored with the venue's row but not
+    in its median.
     """
+    import time
     from datetime import UTC, datetime
     from decimal import Decimal
 
     from moneymaker.config import get_settings
     from moneymaker.latency_probe import (
+        IDLE_S,
         CancelFailed,
         candidate_ids,
         candidate_pairs,
+        idle_order,
         last_markets,
         pick_market,
         probe_venue,
         save,
+        save_idle,
     )
+    from moneymaker.latency_probe import log as probe_log
     from moneymaker.matching.store import MatchStore
     from moneymaker.notify import Notifier
 
     settings = get_settings()
     store = MatchStore(settings.match_db_path)
     clients = {Venue.KALSHI: KalshiClient(), Venue.POLYMARKET_US: PolymarketUSClient()}
+    for client in clients.values():
+        client.start_keepalive()
     failed: list[str] = []
+    idle_jobs: dict[Venue, tuple[int, str, Side, float]] = {}
     try:
         pairs = candidate_pairs(store.db, datetime.now(UTC))
         last = last_markets(store.db)
@@ -660,10 +672,32 @@ async def cmd_latency_probe(orders: int) -> None:
                 failed.append(f"{venue.value}: {exc}")
                 print(f"error: {venue.value}: {exc}")
                 continue
-            save(store.db, summary, datetime.now(UTC))
+            row_id = save(store.db, summary, datetime.now(UTC))
+            idle_jobs[venue] = (row_id, market_id, side, time.monotonic())
             print(f"{venue.value} {market_id} {side.value}: {len(summary.rtts_ms)} orders, median "
                   f"{summary.median_ms:.1f} ms, mean {summary.mean_ms:.1f} ms, max "
                   f"{max(summary.rtts_ms):.1f} ms -> paper {summary.paper_ms} ms")
+        if idle_jobs:
+            print(f"waiting {IDLE_S:.0f} s idle (keep-alive on) for one more order per venue")
+        results = await asyncio.gather(
+            *(idle_order(clients[v], v, m, side, since, IDLE_S)
+              for v, (_, m, side, since) in idle_jobs.items()),
+            return_exceptions=True)
+        stuck: list[str] = []
+        for (venue, (row_id, _, _, _)), res in zip(idle_jobs.items(), results, strict=True):
+            if isinstance(res, CancelFailed):
+                stuck.append(str(res))
+            elif isinstance(res, BaseException):
+                failed.append(f"{venue.value} idle order: {res}")
+                print(f"error: {venue.value} idle order: {res}")
+            else:
+                save_idle(store.db, row_id, res)
+                probe_log.info("latency_probe.idle", venue=venue.value, idle_s=IDLE_S,
+                         rtt_ms=round(res.rtt_ms, 1), new_connection=res.new_connection)
+                print(f"{venue.value} after {IDLE_S:.0f} s idle: {res.rtt_ms:.1f} ms, "
+                      f"{'new' if res.new_connection else 'reused'} connection (not in median)")
+        if stuck:
+            raise CancelFailed("; ".join(stuck))
     except CancelFailed as exc:
         if settings.ntfy_topic is not None:
             n = Notifier(settings.ntfy_server, settings.ntfy_topic.get_secret_value())

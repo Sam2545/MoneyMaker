@@ -1005,6 +1005,8 @@ async def run_monitor(
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
     refreshing: asyncio.Task | None = None
+    kalshi.start_keepalive()
+    pm.start_keepalive()
 
     async def refresh() -> None:
         """Runs the template matcher, resubscribes changed streams and rewrites today's summary."""
