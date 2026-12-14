@@ -1,3 +1,4 @@
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
@@ -398,6 +399,38 @@ async def test_streams_resubscribe_only_when_ids_change(monkeypatch):
     assert calls[-1] == ["a", "b"]
     await streams.stop_all()
     assert not streams.tasks
+
+
+async def test_streams_start_the_new_feed_without_waiting_for_the_old_socket_to_close():
+    """A resubscribe should not wait on an old stream whose close hangs, as Kalshi's can."""
+    import asyncio
+
+    from moneymaker.monitor import Streams
+
+    calls: list[list[str]] = []
+    closed = asyncio.Event()
+
+    async def factory(ids):
+        """Yields one book, then idles; on cancel, hangs in the close like an unanswered one."""
+        calls.append(list(ids))
+        try:
+            yield kalshi_book("0.40")
+            await asyncio.sleep(3600)
+        finally:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0.3)
+            closed.set()
+
+    streams = Streams({"kalshi": factory}, lambda venue, book: None)
+    assert await streams.set("kalshi", {"a"})
+    await asyncio.sleep(0.01)
+    start = asyncio.get_running_loop().time()
+    assert await streams.set("kalshi", {"a", "b"})
+    assert asyncio.get_running_loop().time() - start < 0.1
+    await asyncio.sleep(0.01)
+    assert calls[-1] == ["a", "b"] and not closed.is_set() and streams.closing
+    await streams.stop_all()
+    assert closed.is_set() and not streams.closing and not streams.tasks
 
 
 def test_touch_heartbeat_writes_iso_time_and_creates_parent(tmp_path):

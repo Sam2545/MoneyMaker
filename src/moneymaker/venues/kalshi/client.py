@@ -57,6 +57,7 @@ _TIF = {
     TimeInForce.GTC: "good_till_canceled",
 }
 WS_ALLOWLIST = Allowlist("kalshi-ws", [Endpoint("GET", "/trade-api/ws/v2")])
+KALSHI_WS_CLOSE_TIMEOUT_S = 1.0
 
 _STATUS = {
     "active": MarketStatus.OPEN,
@@ -516,6 +517,9 @@ class KalshiClient:
                     additional_headers=self.signer.headers("GET", ws_path),
                     ping_interval=self.settings.ws_ping_interval_s,
                     max_size=None,
+                    # Kalshi sometimes never answers the close handshake; the default 10 s
+                    # wait only delays freeing the old socket.
+                    close_timeout=KALSHI_WS_CLOSE_TIMEOUT_S,
                 ) as ws:
                     await ws.send(json.dumps({
                         "id": 1,
