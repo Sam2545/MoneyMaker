@@ -307,12 +307,28 @@ class AutoTrader:
 
     def available(self, ctx: PairContext, edge: Edge, fees: FeeModel, age: float,
                   now: datetime) -> dict | None:
-        """Returns the books' depth at decision time, or None when it cannot be worked out."""
+        """Returns the books' depth and each book's age in seconds at decision time, or None
+        when neither can be worked out."""
+        out: dict = {}
         try:
-            return available_depth(ctx, edge, fees, self.limits.min_edge_per_contract, age, now)
+            out = available_depth(ctx, edge, fees, self.limits.min_edge_per_contract, age, now)
         except Exception as exc:
             log.warning("paper.available_failed", error=repr(exc)[:200])
-            return None
+        ages = self.book_ages(ctx, now)
+        if ages:
+            out = {**out, "book_age_s": ages}
+        return out or None
+
+    def book_ages(self, ctx: PairContext, now: datetime) -> dict[str, float]:
+        """Returns seconds since each leg's book last changed, keyed kalshi and pm, leaving out
+        a book with no update time."""
+        ages = {}
+        for name, venue, market in (("kalshi", Venue.KALSHI, ctx.kalshi),
+                                    ("pm", Venue.POLYMARKET_US, ctx.pm)):
+            book = self.sim[venue].books(venue, market.venue_market_id)
+            if book is not None and book.updated_ts is not None:
+                ages[name] = round((now - book.updated_ts).total_seconds(), 3)
+        return ages
 
     def _refuse(self, ctx: PairContext, edge: Edge, fees: FeeModel, age: float, now: datetime,
                 reason: str, horizon: str) -> None:

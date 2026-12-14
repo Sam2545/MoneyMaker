@@ -145,6 +145,8 @@ async def test_trades_record_the_depth_the_books_offered(tmp_path):
     b = OrderBook(P, "pm")
     b.replace([(D("0.50"), D(100)), (D("0.42"), D(100))], [(D("0.51"), D(100))])
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": b}
+    books["KX"].updated_ts = T0 + timedelta(seconds=1)
+    b.updated_ts = T0 + timedelta(seconds=2.5)
     t, db = trader(books, tmp_path)
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
     await t.drain()
@@ -153,6 +155,7 @@ async def test_trades_record_the_depth_the_books_offered(tmp_path):
     assert planned == 5.0
     assert avail["contracts"] == 50.0 and avail["levels"] == [[0.4, 0.5, 50.0]]
     assert 0 < avail["at_size"]["20"] < avail["at_size"]["50"] == avail["net"]
+    assert avail["book_age_s"] == {"kalshi": 2.0, "pm": 0.5}
 
 
 async def test_new_episode_trades_again_but_busy_markets_and_bad_status_do_not(tmp_path):
