@@ -376,7 +376,12 @@ async def consume(
 
 
 class Streams:
-    """Holds one consumer task per venue and restarts it when its market set changes."""
+    """Holds one consumer task per venue and restarts it when its market set changes.
+
+    A resubscribe cancels the old consumer and starts the new one at once, without waiting
+    for the old socket to finish closing: Kalshi sometimes never answers the close handshake,
+    and waiting for it left the venue with no feed for the whole close timeout.
+    """
 
     def __init__(self, factories: dict[str, StreamFactory], on_book: BookCallback) -> None:
         """Stores the per-venue stream factories and the book callback."""
@@ -384,13 +389,14 @@ class Streams:
         self.on_book = on_book
         self.ids: dict[str, frozenset[str]] = {}
         self.tasks: dict[str, asyncio.Task] = {}
+        self.closing: set[asyncio.Task] = set()
 
     async def set(self, venue: str, ids: set[str]) -> bool:
         """Resubscribes a venue when its ids changed; returns True when it restarted."""
         frozen = frozenset(ids)
         if self.ids.get(venue) == frozen and venue in self.tasks:
             return False
-        await self.stop(venue)
+        self.retire(venue)
         self.ids[venue] = frozen
         if frozen:
             self.tasks[venue] = asyncio.create_task(
@@ -398,8 +404,19 @@ class Streams:
             )
         return True
 
+    def retire(self, venue: str) -> None:
+        """Cancels a venue's consumer task, if any, and lets it finish closing in the background.
+
+        Cancelling stops its book updates at once; only the socket close is left to finish.
+        """
+        task = self.tasks.pop(venue, None)
+        if task is not None:
+            task.cancel()
+            self.closing.add(task)
+            task.add_done_callback(self.closing.discard)
+
     async def stop(self, venue: str) -> None:
-        """Cancels a venue's consumer task, if any."""
+        """Cancels a venue's consumer task, if any, and waits for it to end."""
         task = self.tasks.pop(venue, None)
         if task is not None:
             task.cancel()
@@ -407,9 +424,12 @@ class Streams:
                 await task
 
     async def stop_all(self) -> None:
-        """Cancels every consumer task."""
+        """Cancels every consumer task, including retired ones still closing, and waits."""
         for venue in list(self.tasks):
             await self.stop(venue)
+        for task in list(self.closing):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
 
 HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"))
