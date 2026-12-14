@@ -606,11 +606,71 @@ def test_status_lines_include_paper_results(tmp_path):
                         "($0.50 expected)")
     assert lines[4] == "  15min: 1 traded, net $0.15 · 2 refused ($0.50 expected)"
     assert lines[5] == "  hourly: 1 traded, net $0.10 · 0 refused ($0.00 expected)"
-    assert len(lines) == 6
+    assert lines[6:8] == ["", "TRADES last 2h (2, best first)"]
+    assert lines[8].startswith("1. ") and lines[8].endswith(" · 15min · k")
+    assert lines[11].startswith("2. ") and lines[11].endswith(" · hourly · k")
+    assert len(lines) == 14
     path = tmp_path / "status.txt"
     write_status(path, lines)
     assert path.read_text().splitlines() == lines
     assert isinstance(store.db, sqlite3.Connection)
+
+
+def paper_trade(db, at, locked, *, available=None, loss=0.0, unhedged=0.0, unwound="0"):
+    """Inserts a filled paper trade: 10 PM NO at 41¢ first, then 10 Kalshi YES at 52¢."""
+    import json
+
+    detail = {"plan": {"kalshi": ["yes", "0.52"], "pm": ["no", "0.41"], "horizon": "hourly"},
+              "first": "polymarket_us",
+              "leg1": {"contracts": "10", "cost": "4.10", "fees": "0.30"},
+              "leg2": {"contracts": "10", "cost": "5.20", "fees": "0.175"},
+              "unwound": {"contracts": unwound}}
+    if available is not None:
+        detail["available"] = {"contracts": available}
+    db.execute(
+        "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
+        "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, "
+        "'KXETHD-26DEC1316-T1474.99', 'p', 'L', 'hedged', '', 10, 0.2, ?, ?, ?, ?)",
+        (at.isoformat(timespec="milliseconds"), locked, loss, unhedged, json.dumps(detail)))
+
+
+def test_trade_list_shows_fills_edge_after_fees_and_depth():
+    """Each trade should show prices, the per-contract edge after fees, contracts against
+    those available, and net against expected; problems add a note, best net first."""
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.monitor import trade_blocks
+
+    _, _, store = setup()
+    TradeJournal(store.db, "paper_trades")
+    paper_trade(store.db, T0 - timedelta(minutes=30), 0.225, available=31.456)
+    paper_trade(store.db, T0 - timedelta(minutes=20), 0.5, loss=0.12, unhedged=1.5, unwound="2")
+    paper_trade(store.db, T0 - timedelta(hours=3), 9.0)
+    blocks = trade_blocks(store.db, T0 - timedelta(hours=2))
+    assert len(blocks) == 2
+    worst = blocks[1]
+    when = (T0 - timedelta(minutes=30)).astimezone()
+    assert worst == [
+        f"#. {when:%H:%M} PT · hourly · KXETHD-26DEC1316-T1474.99",
+        "   K-YES 52¢ + PM-NO 41¢ · edge 7¢ - fees 4.75¢ = 2.25¢/ct",
+        "   10 ct (31.5 avail) · net +$0.23 (exp +$0.20)",
+    ]
+    assert blocks[0][2] == ("   10 ct (? avail) · net +$0.38 (exp +$0.20) · unwound 2 ct -$0.12 "
+                            "· UNHEDGED $1.50")
+
+
+def test_trade_list_keeps_fifteen_and_the_message_under_ntfy_limit():
+    """At most 15 trades are listed, fewer if the body would pass 4,000 bytes, then +N more."""
+    from moneymaker.monitor import STATUS_MAX_BYTES, fit_trades
+
+    blocks = [["#. trade", "   " + "x" * 120, "   " + "y" * 60] for _ in range(20)]
+    out = fit_trades(["summary"], blocks, 2)
+    assert out[:3] == ["summary", "", "TRADES last 2h (20, best first)"]
+    assert out[3] == "1. trade" and out[-4] == "15. trade" and out[-1] == "+5 more"
+    out = fit_trades(["s" * 3000], blocks, 2)
+    assert len("\n".join(out).encode()) <= STATUS_MAX_BYTES
+    shown = sum(line.endswith(". trade") for line in out)
+    assert 0 < shown < 15 and out[-1] == f"+{20 - shown} more"
+    assert fit_trades(["summary"], [], 2) == ["summary"]
 
 
 def test_paper_trader_waits_each_venues_own_latency():

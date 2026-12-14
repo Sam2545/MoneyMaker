@@ -315,7 +315,10 @@ pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing
    can read it, so treat it as a password; messages hold only counts and profits. Then
    `uv run moneymaker notify-test` sends a test and, after `scripts/install_launchd.sh install`,
    the monitor pushes the status summary (opportunities, paper trades, worst event-loop delay)
-   once at start and every `NOTIFY_EVERY_HOURS` (default 2), plus an urgent alert whenever
+   once at start and every `NOTIFY_EVERY_HOURS` (default 2), followed by that interval's
+   trades, best net first (up to 15, kept under ntfy's 4 KB limit): average fill prices, the
+   per-contract edge after fees, contracts traded against those available, and net against
+   expected. It also sends an urgent alert whenever
    `data/HALT` or `data/HALT.paper` appears. At 8am local time the `com.moneymaker.daily` agent
    sends the 24-hour summary (`moneymaker daily-report`, add `--send` to push it): settled
    profit, locked against expected, each capital class, refusals by reason, feed and latency

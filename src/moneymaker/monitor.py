@@ -675,7 +675,94 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     for name, h in w["by_horizon"].items():
         lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
                      f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
-    return lines
+    return fit_trades(lines, trade_blocks(db, at - monitor.status_window), hours)
+
+
+STATUS_MAX_BYTES = 4000
+STATUS_MAX_TRADES = 15
+
+
+def fit_trades(lines: list[str], blocks: list[list[str]], hours: float) -> list[str]:
+    """Appends the trade list, best first, keeping at most STATUS_MAX_TRADES trades and the
+    whole text under STATUS_MAX_BYTES; ntfy turns a body over 4,096 bytes into an attachment.
+
+    Trades that do not fit are counted on a closing "+N more" line.
+    """
+    if not blocks:
+        return lines
+    out = [*lines, "", f"TRADES last {hours:g}h ({len(blocks)}, best first)"]
+    size = len("\n".join(out).encode())
+    shown = 0
+    for i, block in enumerate(blocks[:STATUS_MAX_TRADES]):
+        text = "\n".join(block).replace("#", str(i + 1), 1)
+        more = len(f"\n+{len(blocks)} more".encode()) if i + 1 < len(blocks) else 0
+        if size + 1 + len(text.encode()) + more > STATUS_MAX_BYTES:
+            break
+        out.extend(text.splitlines())
+        size += 1 + len(text.encode())
+        shown += 1
+    if shown < len(blocks):
+        out.append(f"+{len(blocks) - shown} more")
+    return out
+
+
+def cents(x: float) -> str:
+    """Returns a dollar amount as cents with at most two decimals, such as 52¢ or 4.75¢, so
+    the edge line adds up exactly."""
+    return f"{round(x * 100, 2):g}¢"
+
+
+def trade_blocks(db, since: datetime) -> list[list[str]]:
+    """Returns three lines for each paper trade since since that filled a first leg, best net
+    first: when, class and Kalshi market; sides at average fill prices and the per-contract
+    edge after fees; contracts traded against those the books offered, and net against
+    expected. Unwinds and unhedged exposure add a note. The number is left as "#".
+    """
+    import json
+
+    rows = db.execute(
+        "SELECT started_at, kalshi_id, expected_net, locked_net, realized_loss, unhedged, "
+        "detail FROM paper_trades WHERE started_at >= ? AND status NOT IN ('refused', "
+        "'no_fill') ORDER BY locked_net - realized_loss DESC, started_at",
+        (iso(since),),
+    ).fetchall()
+    out = []
+    for started, kalshi_id, expected, locked, loss, unhedged, raw in rows:
+        d = json.loads(raw)
+        legs = {d.get("first") or "polymarket_us": d["leg1"]}
+        legs["kalshi" if "polymarket_us" in legs else "polymarket_us"] = d["leg2"]
+        n1 = float(d["leg1"]["contracts"])
+        if n1 <= 0:
+            continue
+        paired = float(d["leg2"]["contracts"])
+        price, fee = {}, 0.0
+        for venue, leg in legs.items():
+            n = float(leg["contracts"])
+            price[venue] = float(leg.get("cost", 0)) / n if n else 0.0
+            fee += float(leg.get("fees", 0)) / n if n else 0.0
+        plan = d.get("plan", {})
+        ks, ps = (plan.get(k, ["?"])[0].upper() for k in ("kalshi", "pm"))
+        gross = 1 - price["kalshi"] - price["polymarket_us"]
+        when = datetime.fromisoformat(started).astimezone()
+        avail = d.get("available", {}).get("contracts")
+        avail_s = "?" if avail is None else f"{round(avail, 1):g}"
+        net = locked - loss
+        sign = "+" if net >= 0 else "-"
+        exp_sign = "+" if expected >= 0 else "-"
+        notes = ""
+        unwound = float(d.get("unwound", {}).get("contracts", 0) or 0)
+        if unwound > 0:
+            notes += f" · unwound {unwound:g} ct -${loss:.2f}"
+        if unhedged > 0:
+            notes += f" · UNHEDGED ${unhedged:.2f}"
+        out.append([
+            f"#. {when:%H:%M} PT · {plan.get('horizon', '?')} · {kalshi_id}",
+            f"   K-{ks} {cents(price['kalshi'])} + PM-{ps} {cents(price['polymarket_us'])} · "
+            f"edge {cents(gross)} - fees {cents(fee)} = {cents(gross - fee)}/ct",
+            f"   {paired:g} ct ({avail_s} avail) · net {sign}${abs(net):.2f} "
+            f"(exp {exp_sign}${abs(expected):.2f}){notes}",
+        ])
+    return out
 
 
 def write_status(path: Path, lines: list[str]) -> None:
