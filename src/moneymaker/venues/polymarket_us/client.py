@@ -31,7 +31,7 @@ from moneymaker.orders import (
 from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
-from moneymaker.venues.base import collect_books, merge_streams
+from moneymaker.venues.base import DEADLINE_RENEW_S, collect_books, merge_streams
 from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
 from moneymaker.venues.polymarket_us.auth import PolymarketUSSigner
 
@@ -647,6 +647,7 @@ class PolymarketUSClient:
         books = {slug: OrderBook(self.venue, slug) for slug in venue_market_ids}
         slugs = list(venue_market_ids)
         attempt = 0
+        loop = asyncio.get_running_loop()
         while True:
             try:
                 async with websockets.connect(
@@ -654,6 +655,9 @@ class PolymarketUSClient:
                     additional_headers=self._ws_headers(),
                     ping_interval=self.settings.ws_ping_interval_s,
                     max_size=None,
+                    # Messages are small and frequent: inflating each one cost more CPU than
+                    # the bandwidth it saved.
+                    compression=None,
                 ) as ws:
                     for i in range(0, len(slugs), SUBSCRIBE_CHUNK):
                         await ws.send(json.dumps({"subscribe": {
@@ -662,21 +666,29 @@ class PolymarketUSClient:
                             "marketSlugs": slugs[i : i + SUBSCRIBE_CHUNK],
                         }}))
                     log.info("polymarket_us.ws_subscribed", markets=len(slugs))
-                    while True:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=HEARTBEAT_TIMEOUT_S)
-                        attempt = 0
-                        msg = orjson.loads(raw)
-                        if "error" in msg:
-                            log.error("polymarket_us.ws_error", msg=msg)
-                            continue
-                        md = msg.get("marketData")
-                        if not md:
-                            continue
-                        book = books.get(md.get("marketSlug", ""))
-                        if book is None:
-                            continue
-                        apply_market_data(book, md)
-                        yield book
+                    # One deadline for the connection, pushed forward at most every
+                    # DEADLINE_RENEW_S, instead of a timer created and cancelled per message.
+                    async with asyncio.timeout(HEARTBEAT_TIMEOUT_S) as deadline:
+                        renewed = loop.time()
+                        while True:
+                            raw = await ws.recv()
+                            now = loop.time()
+                            if now - renewed >= DEADLINE_RENEW_S:
+                                deadline.reschedule(now + HEARTBEAT_TIMEOUT_S)
+                                renewed = now
+                            attempt = 0
+                            msg = orjson.loads(raw)
+                            if "error" in msg:
+                                log.error("polymarket_us.ws_error", msg=msg)
+                                continue
+                            md = msg.get("marketData")
+                            if not md:
+                                continue
+                            book = books.get(md.get("marketSlug", ""))
+                            if book is None:
+                                continue
+                            apply_market_data(book, md)
+                            yield book
             except (OSError, TimeoutError, websockets.WebSocketException) as exc:
                 delay = backoff_delay(attempt, cap=self.settings.reconnect_max_backoff_s)
                 log.warning("polymarket_us.ws_reconnect", error=repr(exc), delay=round(delay, 2))

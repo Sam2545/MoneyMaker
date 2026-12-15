@@ -32,7 +32,7 @@ from moneymaker.orders import (
 from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
-from moneymaker.venues.base import collect_books
+from moneymaker.venues.base import DEADLINE_RENEW_S, collect_books
 from moneymaker.venues.kalshi.auth import KalshiSigner
 from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
 
@@ -541,6 +541,7 @@ class KalshiClient:
         ws_path = urlparse(ws_url).path
         WS_ALLOWLIST.check("GET", ws_path)
         attempt = 0
+        loop = asyncio.get_running_loop()
         while True:
             last_seq: dict[int, int] = {}
             try:
@@ -552,46 +553,62 @@ class KalshiClient:
                     # Kalshi sometimes never answers the close handshake; the default 10 s
                     # wait only delays freeing the old socket.
                     close_timeout=KALSHI_WS_CLOSE_TIMEOUT_S,
+                    # Messages are small and frequent: inflating each one cost more CPU than
+                    # the bandwidth it saved.
+                    compression=None,
                 ) as ws:
                     await ws.send(json.dumps({
                         "id": 1,
                         "cmd": "subscribe",
                         "params": {"channels": ["orderbook_delta"], "market_tickers": list(books)},
                     }))
-                    while True:
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=silence_s)
-                        except TimeoutError:
-                            raise KalshiFeedLost(f"no frame for {silence_s:g} s") from None
-                        frame = orjson.loads(raw)
-                        kind = frame.get("type")
-                        if kind == "error":
-                            log.error("kalshi.ws_error", frame=frame)
-                            if frame.get("sid") is not None:
-                                # A subscription-level error (such as code 25, buffer overflow)
-                                # ends that subscription's deltas while the socket stays open.
-                                raise KalshiFeedLost(f"subscription error: {frame.get('msg')}")
-                            continue
-                        if kind not in ("orderbook_snapshot", "orderbook_delta"):
-                            continue
-                        sid, seq = frame.get("sid"), frame.get("seq")
-                        if sid is not None and seq is not None:
-                            prev = last_seq.get(sid)
-                            if prev is not None and seq != prev + 1:
-                                raise KalshiSeqGap(f"sid {sid}: expected {prev + 1}, got {seq}")
-                            last_seq[sid] = seq
-                        msg = frame["msg"]
-                        book = books.get(msg.get("market_ticker", ""))
-                        if book is None:
-                            continue
-                        if kind == "orderbook_snapshot":
-                            load_bids(book, msg.get("yes_dollars_fp"), msg.get("no_dollars_fp"))
-                        elif book.synced:
-                            apply_ws_delta(book, msg)
-                        else:
-                            continue
-                        attempt = 0
-                        yield book
+                    renew_s = min(DEADLINE_RENEW_S, silence_s / 4)
+                    try:
+                        # One deadline for the connection, pushed forward at most every
+                        # renew_s, instead of a timer created and cancelled per message.
+                        async with asyncio.timeout(silence_s) as deadline:
+                            renewed = loop.time()
+                            while True:
+                                raw = await ws.recv()
+                                now = loop.time()
+                                if now - renewed >= renew_s:
+                                    deadline.reschedule(now + silence_s)
+                                    renewed = now
+                                frame = orjson.loads(raw)
+                                kind = frame.get("type")
+                                if kind == "error":
+                                    log.error("kalshi.ws_error", frame=frame)
+                                    if frame.get("sid") is not None:
+                                        # A subscription-level error (such as code 25, buffer
+                                        # overflow) ends that subscription's deltas while the
+                                        # socket stays open.
+                                        raise KalshiFeedLost(
+                                            f"subscription error: {frame.get('msg')}")
+                                    continue
+                                if kind not in ("orderbook_snapshot", "orderbook_delta"):
+                                    continue
+                                sid, seq = frame.get("sid"), frame.get("seq")
+                                if sid is not None and seq is not None:
+                                    prev = last_seq.get(sid)
+                                    if prev is not None and seq != prev + 1:
+                                        raise KalshiSeqGap(
+                                            f"sid {sid}: expected {prev + 1}, got {seq}")
+                                    last_seq[sid] = seq
+                                msg = frame["msg"]
+                                book = books.get(msg.get("market_ticker", ""))
+                                if book is None:
+                                    continue
+                                if kind == "orderbook_snapshot":
+                                    load_bids(book, msg.get("yes_dollars_fp"),
+                                              msg.get("no_dollars_fp"))
+                                elif book.synced:
+                                    apply_ws_delta(book, msg)
+                                else:
+                                    continue
+                                attempt = 0
+                                yield book
+                    except TimeoutError:
+                        raise KalshiFeedLost(f"no frame for {silence_s:g} s") from None
             except (OSError, TimeoutError, websockets.WebSocketException, KalshiSeqGap,
                     KalshiFeedLost) as exc:
                 delay = backoff_delay(attempt, cap=self.settings.reconnect_max_backoff_s)
