@@ -247,6 +247,10 @@ class SurvivalRecorder:
     write_s: float = 0.0
     spent: list[float] = field(default_factory=list)
 
+    def watching(self, key: tuple[str, str]) -> bool:
+        """Returns True while a recording of the pair is running and needs every update."""
+        return self.active and bool(self.recordings.get(key))
+
     def on_evaluate(self, pair, edge: Edge | None, kb: OrderBook | None, pb: OrderBook | None,
                     trigger: str | None, now: datetime, episode: Episode | None) -> None:
         """Starts, extends or ends recordings for pair and tapes a tick when its state moved.

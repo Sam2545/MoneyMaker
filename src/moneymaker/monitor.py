@@ -262,6 +262,9 @@ class Monitor:
         self.errors = 0
         self.on_edge: Callable[[MonitoredPair, Edge, datetime, datetime], None] | None = None
         self.evaluate_listeners: list[Callable[..., None]] = []
+        self.watchers: list[Callable[[tuple[str, str]], bool]] = []
+        self.top_seen: dict[BookKey, tuple] = {}
+        self.skipped = 0
         self.close_listeners: list[Callable[[Episode], None]] = []
         self.book_s = 0.0
         self.book_max_s = 0.0
@@ -283,6 +286,7 @@ class Monitor:
         """Hands a closed episode to the close listeners, then writes it to the opportunities
         table and logs it. Listeners run first so the row carries what they set, such as
         record_status."""
+        self.forget_tops(episode.kalshi_id, episode.pm_id)
         for listener in self.close_listeners:
             try:
                 listener(episode)
@@ -307,6 +311,7 @@ class Monitor:
             gone = self.pairs[key].closes_by(now)
             self.tracker.close(key, now, reason="market_closed" if gone else "pair_removed")
         self.pairs = new
+        self.top_seen = {}
         self.by_book = defaultdict(list)
         for p in pairs:
             self.by_book[("kalshi", p.kalshi.venue_market_id)].append(p)
@@ -342,12 +347,41 @@ class Monitor:
             self.feed_lag_ms[venue].append(lag_ms)
             if lag_ms <= BACKLOG_MAX_MS:
                 self.last_feed_lag_ms[venue] = lag_ms
-        for pair in self.by_book.get(key, ()):
-            self.evaluate(pair, trigger=venue)
+        pairs = self.by_book.get(key, ())
+        if self.needs_evaluation(key, book, pairs):
+            for pair in pairs:
+                self.evaluate(pair, trigger=venue)
+        else:
+            self.skipped += 1
         spent = time.perf_counter() - t0
         self.book_s += spent
         self.book_max_s = max(self.book_max_s, spent)
         self.book_samples.append(spent)
+
+    def forget_tops(self, kalshi_id: str, pm_id: str) -> None:
+        """Drops the remembered best levels of both books, so their next update is evaluated."""
+        self.top_seen.pop(("kalshi", kalshi_id), None)
+        self.top_seen.pop(("pm", pm_id), None)
+
+    def needs_evaluation(self, key: BookKey, book: OrderBook,
+                         pairs: Sequence[MonitoredPair]) -> bool:
+        """Returns False when a book update cannot change anything the pairs on it track.
+
+        Most updates change levels behind the best price on each side; with no episode open
+        and no recording running on any of the book's pairs, only a change to the best YES or
+        NO price or size (or to sync) can start an edge, so the evaluation is skipped. While
+        an episode is open every update is evaluated, keeping its path exact.
+        """
+        top = (book.synced, book.best_bid(), book.best_ask())
+        if self.top_seen.get(key) != top:
+            self.top_seen[key] = top
+            return True
+        for pair in pairs:
+            if pair.key in self.tracker.open:
+                return True
+            if any(watching(pair.key) for watching in self.watchers):
+                return True
+        return False
 
     def evaluate(self, pair: MonitoredPair, trigger: str | None = None) -> Edge | None:
         """Recomputes a pair's edge from its synced books and feeds it to the episode tracker.
@@ -374,6 +408,10 @@ class Monitor:
                     reason = "price_error"
                     log.warning("monitor.price_error", pair=pair.key, error=repr(exc)[:200])
             self.evaluations += 1
+        if reason is not None:
+            # Blocked (unsynced, stale, closed, error): the next update must be evaluated
+            # even if it brings back the same best prices.
+            self.forget_tops(pair.kalshi.venue_market_id, pair.pm.venue_market_id)
         legs = {"kalshi": leg_timing("kalshi", kb), "pm": leg_timing("pm", pb)}
         other = {"kalshi": "pm", "pm": "kalshi"}.get(trigger or "")
         self.tracker.update(
@@ -1113,6 +1151,7 @@ def attach_survival_recorder(monitor: Monitor, settings: Settings, session_uid: 
     recorder = SurvivalRecorder(session_uid, TickWriter(settings.match_db_path), config,
                                 fee_model=lambda: monitor.fee_model)
     monitor.evaluate_listeners.append(recorder.on_evaluate)
+    monitor.watchers.append(recorder.watching)
     monitor.close_listeners.append(recorder.on_close)
     log.info("monitor.survival_recording", mode=settings.survival_engine, **config.as_dict())
     return recorder
@@ -1342,7 +1381,8 @@ async def run_monitor(
                          feed_stale_events=monitor.stale_events,
                          open_episodes=len(monitor.tracker.open),
                          episodes_closed=monitor.tracker.closed,
-                         updates=monitor.updates - last_updates, errors=monitor.errors,
+                         updates=monitor.updates - last_updates, skipped=monitor.skipped,
+                         errors=monitor.errors,
                          loop_lag_ms_max=round(probe.max_ms, 1),
                          loop_lag_ms_p99=probe.p99(), **cost_fields(
                              monitor, monitor.updates - last_updates,
@@ -1356,6 +1396,7 @@ async def run_monitor(
                 monitor.feed_lag_ms = defaultdict(list)
                 last_cpu = time.process_time()
                 monitor.book_s = monitor.book_max_s = 0.0
+                monitor.skipped = 0
                 monitor.book_samples = []
                 monitor.venue_gap_max_s = {}
                 if heartbeat_path is not None:

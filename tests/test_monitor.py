@@ -962,3 +962,69 @@ def test_an_old_trade_time_on_a_snapshot_is_not_a_backlog():
     b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(seconds=1)
     mon.on_book("pm", b)
     assert mon.behind({"pm": 400}) == "pm feed 1,000 ms behind (limit 400 ms)"
+
+
+def deep_book(yes_ask: str, deep_size: int) -> OrderBook:
+    """Returns kalshi_book(yes_ask) with a second ask level five cents up of deep_size."""
+    b = kalshi_book(yes_ask)
+    b.replace([(D(yes_ask) - D("0.01"), D(100))],
+              [(D(yes_ask), D(100)), (D(yes_ask) + D("0.05"), D(deep_size))])
+    return b
+
+
+def test_updates_behind_the_best_price_skip_evaluation_without_an_episode():
+    """With no episode open, an update that leaves both best levels alone should not be
+    evaluated, and one that moves a best level should."""
+    mon, _, _ = setup()
+    mon.on_book("pm", pm_book("0.79"))
+    mon.on_book("kalshi", deep_book("0.80", 10))
+    assert not mon.tracker.open
+    evaluated = mon.evaluations
+    mon.on_book("kalshi", deep_book("0.80", 20))
+    assert mon.evaluations == evaluated and mon.skipped == 1
+    mon.on_book("kalshi", deep_book("0.79", 20))
+    assert mon.evaluations == evaluated + 1
+
+
+def test_every_update_is_evaluated_while_an_episode_is_open():
+    """An open episode should see deep updates too, so its path stays exact."""
+    mon, _, _ = setup()
+    mon.on_book("pm", pm_book("0.50"))
+    mon.on_book("kalshi", deep_book("0.40", 10))
+    assert mon.tracker.open
+    evaluated = mon.evaluations
+    mon.on_book("kalshi", deep_book("0.40", 20))
+    assert mon.evaluations == evaluated + 1 and mon.skipped == 0
+
+
+def test_a_running_recording_keeps_every_update_evaluated():
+    """A watcher that is recording the pair should get every update."""
+    mon, _, _ = setup()
+    mon.watchers.append(lambda key: key == (ETH_K, ETH_P))
+    mon.on_book("pm", pm_book("0.79"))
+    mon.on_book("kalshi", deep_book("0.80", 10))
+    mon.on_book("kalshi", deep_book("0.80", 20))
+    assert mon.skipped == 0
+
+
+def test_new_pairs_are_evaluated_on_the_next_update():
+    """After set_pairs, the next update of an unchanged book should still be evaluated."""
+    mon, _, _ = setup()
+    mon.on_book("pm", pm_book("0.79"))
+    mon.on_book("kalshi", deep_book("0.80", 10))
+    mon.set_pairs([monitored()])
+    evaluated = mon.evaluations
+    mon.on_book("kalshi", deep_book("0.80", 10))
+    assert mon.evaluations == evaluated + 1
+
+
+def test_an_episode_closed_without_a_price_change_reopens_on_the_same_prices():
+    """After a sweep closes an episode, an update with the same best prices should reopen it."""
+    mon, clock, _ = setup()
+    mon.on_book("pm", pm_book("0.50"))
+    k = kalshi_book("0.40")
+    mon.on_book("kalshi", k)
+    assert mon.tracker.open
+    mon.tracker.close((ETH_K, ETH_P), clock(), reason="feed_stale")
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    assert mon.tracker.open

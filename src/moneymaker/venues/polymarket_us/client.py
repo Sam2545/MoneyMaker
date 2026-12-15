@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
+import orjson
 import structlog
 import websockets
 
@@ -664,7 +665,7 @@ class PolymarketUSClient:
                     while True:
                         raw = await asyncio.wait_for(ws.recv(), timeout=HEARTBEAT_TIMEOUT_S)
                         attempt = 0
-                        msg = json.loads(raw)
+                        msg = orjson.loads(raw)
                         if "error" in msg:
                             log.error("polymarket_us.ws_error", msg=msg)
                             continue
