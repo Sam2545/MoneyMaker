@@ -3,7 +3,7 @@
 Each run places a batch of 1-contract $0.01 buys on each venue, one at a time, on whichever side
 of a market has the dearer best ask (at least MIN_ASK), so nothing fills, cancels each, and
 stores one summary row per venue: the median and mean order round trip and the paper latency
-it implies (the median rounded up to the next 50 ms). The monitor reads the newest row per
+it implies (the median rounded to the nearest 5 ms). The monitor reads the newest row per
 venue on each refresh.
 
 Those orders go back to back, so they only time warm connections. One more order per venue
@@ -31,7 +31,7 @@ log = structlog.get_logger(__name__)
 
 PRICE = Decimal("0.01")
 MIN_ASK = Decimal("0.05")
-STEP_MS = 50
+STEP_MS = 5
 MAX_AGE = timedelta(hours=6)
 IDLE_S = 150.0
 
@@ -65,8 +65,8 @@ def ensure_schema(db: sqlite3.Connection) -> None:
 
 
 def paper_ms(median_ms: float) -> int:
-    """Returns median_ms rounded up to the next multiple of 50 ms, at least 50."""
-    return max(STEP_MS, math.ceil(median_ms / STEP_MS) * STEP_MS)
+    """Returns median_ms rounded to the nearest multiple of 5 ms, at least 5."""
+    return max(STEP_MS, math.floor(median_ms / STEP_MS + 0.5) * STEP_MS)
 
 
 @dataclass(frozen=True)

@@ -32,11 +32,13 @@ def test_candidates_start_with_last_runs_market_then_the_partner():
     assert last_markets(db) == {Venue.KALSHI: "new"}
 
 
-def test_paper_ms_rounds_the_median_up_to_the_next_50():
-    assert paper_ms(152.3) == 200
-    assert paper_ms(81.8) == 100
+def test_paper_ms_rounds_the_median_to_the_nearest_5():
+    assert paper_ms(152.3) == 150
+    assert paper_ms(19.2) == 20
+    assert paper_ms(49.6) == 50
+    assert paper_ms(17.5) == 20
     assert paper_ms(150.0) == 150
-    assert paper_ms(3.0) == 50
+    assert paper_ms(1.0) == 5
 
 
 def test_latest_paper_ms_uses_the_newest_recent_row_per_venue():
@@ -44,7 +46,7 @@ def test_latest_paper_ms_uses_the_newest_recent_row_per_venue():
     save(db, ProbeSummary(Venue.KALSHI, "k", [80.0, 82.0, 140.0]), T0 - timedelta(hours=2))
     save(db, ProbeSummary(Venue.KALSHI, "k", [120.0, 130.0, 125.0]), T0 - timedelta(hours=1))
     save(db, ProbeSummary(Venue.POLYMARKET_US, "p", [150.0]), T0 - timedelta(hours=7))
-    assert latest_paper_ms(db, T0) == {Venue.KALSHI: (150, T0 - timedelta(hours=1))}
+    assert latest_paper_ms(db, T0) == {Venue.KALSHI: (125, T0 - timedelta(hours=1))}
     row = db.execute("SELECT orders, median_ms, mean_ms, max_ms FROM latency_probes "
                      "WHERE venue = 'kalshi' ORDER BY id DESC LIMIT 1").fetchone()
     assert row == (3, 125.0, 125.0, 130.0)
@@ -144,9 +146,9 @@ def test_idle_order_is_stored_but_not_in_the_median_or_paper_ms():
     db = sqlite3.connect(":memory:")
     row = save(db, ProbeSummary(Venue.KALSHI, "k", [80.0, 82.0, 84.0]), T0)
     save_idle(db, row, IdleResult(310.0, True))
-    assert latest_paper_ms(db, T0) == {Venue.KALSHI: (100, T0)}
+    assert latest_paper_ms(db, T0) == {Venue.KALSHI: (80, T0)}
     assert db.execute("SELECT orders, median_ms, max_ms, paper_ms, idle_ms, idle_new_connection "
-                      "FROM latency_probes").fetchone() == (3, 82.0, 84.0, 100, 310.0, 1)
+                      "FROM latency_probes").fetchone() == (3, 82.0, 84.0, 80, 310.0, 1)
 
 
 def test_old_latency_table_gains_the_idle_columns():
