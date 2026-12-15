@@ -98,12 +98,15 @@ class Rollover:
     """Asks for an early refresh when a watched market closes, until its series has a successor.
 
     A series is a pair's (asset, template), such as BTC's 15-minute market. Once one of its
-    pairs closes, a refresh is due at once and then every retry_s, until the watched pairs
-    include an open pair of that series again or window_s has passed, so a successor listed
-    a little after the close is picked up within retry_s instead of at the next scheduled
-    refresh. Series that never get a successor only cost refreshes for window_s.
+    pairs closes, a refresh is due at once, then every fast_s for the first fast_window_s and
+    every retry_s after that, until the watched pairs include an open pair of that series again
+    or window_s has passed. Kalshi lists a 15-minute market's successor only a few seconds after
+    the close, so the fast retries catch it within a few seconds instead of at the next
+    scheduled refresh. Series that never get a successor only cost refreshes for window_s.
     """
 
+    fast_s: float = 3.0
+    fast_window_s: float = 30.0
     retry_s: float = 15.0
     window_s: float = 180.0
     chasing: dict[tuple[str, str], float] = field(default_factory=dict)
@@ -116,13 +119,17 @@ class Rollover:
         for p in pairs:
             series = (p.asset, p.template)
             if p.closes_by(wall):
-                self.chasing.setdefault(series, now + self.window_s)
+                self.chasing.setdefault(series, now)
             else:
                 open_series.add(series)
-        for series, until in list(self.chasing.items()):
-            if series in open_series or now >= until:
+        for series, since in list(self.chasing.items()):
+            if series in open_series or now - since >= self.window_s:
                 del self.chasing[series]
-        return bool(self.chasing) and now - self.last_at >= self.retry_s
+        if not self.chasing:
+            return False
+        newest = max(self.chasing.values())
+        every = self.fast_s if now - newest < self.fast_window_s else self.retry_s
+        return now - self.last_at >= every
 
     def started(self, now: float) -> None:
         """Notes that a refresh started at loop time now."""
