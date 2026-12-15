@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable
@@ -29,7 +28,7 @@ from moneymaker.matching.jev import inputs_hash
 from moneymaker.matching.pipeline import fetch_markets, filter_markets, legs_for
 from moneymaker.matching.review import template as series_template
 from moneymaker.matching.routing import Thresholds
-from moneymaker.matching.store import APPROVED, MatchStore, Routed
+from moneymaker.matching.store import APPROVED, MatchStore, Routed, run_read_only
 from moneymaker.models import Market, Venue
 from moneymaker.orderbook import OrderBook
 from moneymaker.timing import Stopwatch
@@ -132,19 +131,10 @@ def target_series(store: MatchStore, kalshi_fps: set[str]) -> set[str]:
 async def target_series_off_loop(store: MatchStore, kalshi_fps: set[str]) -> set[str]:
     """Runs target_series on a worker thread through its own read-only connection, so the
     scan does not stall the event loop and the live book feeds; in place for a memory store."""
-    path = store.db.execute("PRAGMA database_list").fetchone()[2]
-    if not path or not kalshi_fps:
+    if not kalshi_fps:
         return target_series(store, kalshi_fps)
-
-    def scan() -> set[str]:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        db.row_factory = sqlite3.Row
-        try:
-            return target_series(SimpleNamespace(db=db), kalshi_fps)
-        finally:
-            db.close()
-
-    return await asyncio.to_thread(scan)
+    return await run_read_only(
+        store.db, lambda db: target_series(SimpleNamespace(db=db), kalshi_fps))
 
 
 def index_kalshi(
@@ -377,7 +367,8 @@ class TemplateMatcher:
         log.info("templates.fetched", kalshi=len(k_markets), pm=len(p_markets),
                  elapsed_s=round(time.monotonic() - started, 1))
         watch.lap("index_ms")
-        matches, run.refused, run.pm_in_templates = find_matches(k_markets, p_markets, approver)
+        matches, run.refused, run.pm_in_templates = await asyncio.to_thread(
+            find_matches, k_markets, p_markets, approver)
         watch.lap("match_ms")
         for match in matches:
             pair, reason, new = merge(self.store, approver, match)

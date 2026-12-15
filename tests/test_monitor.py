@@ -735,3 +735,129 @@ def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path
     live = RiskLimits()
     assert (live.max_contracts, live.max_pair_notional, live.max_unhedged_notional) == (
         D(5), D(10), D(5))
+
+
+def test_run_read_only_reads_a_file_store_on_a_worker_thread(tmp_path):
+    """A file store's slow reads should run on another thread through a read-only connection
+    that sees committed rows; an in-memory store should be read in place."""
+    import asyncio
+    import sqlite3
+    import threading
+
+    import pytest
+
+    from moneymaker.matching.store import run_read_only
+
+    store = MatchStore(tmp_path / "m.db")
+    store.add_opportunity(row("btc", "A", 0.5, 1.0, 1))
+    main = threading.get_ident()
+
+    def work(db):
+        n = db.execute("SELECT count(*) FROM opportunities").fetchone()[0]
+        return threading.get_ident(), n, db is store.db
+
+    thread, n, same = asyncio.run(run_read_only(store.db, work))
+    assert (thread != main, n, same) == (True, 1, False)
+    with pytest.raises(sqlite3.OperationalError):
+        asyncio.run(run_read_only(store.db, lambda db: db.execute("DELETE FROM opportunities")))
+    mem = MatchStore(":memory:")
+    thread, _, same = asyncio.run(
+        run_read_only(mem.db, lambda db: (threading.get_ident(), 0, db is mem.db)))
+    assert (thread, same) == (main, True)
+
+
+def test_summary_off_the_loop_writes_what_the_loop_would(tmp_path):
+    """The refresh's off-loop summary should write the same status text and daily summary as
+    the summary written on the event loop, paper results included."""
+    import asyncio
+
+    from moneymaker.execution.journal import TradeJournal
+
+    store = MatchStore(tmp_path / "m.db")
+    TradeJournal(store.db, "paper_trades")
+    mon = Monitor(store, log_dir=tmp_path / "logs", clock=lambda: T0)
+    mon.set_pairs([monitored()])
+    mon.status_path = tmp_path / "status.txt"
+    mon.paper_active = True
+    mon.started_at = T0 - timedelta(hours=1)
+    mon.paper_latency_ms = {Venue.POLYMARKET_US: 55.0, Venue.KALSHI: 15.0}
+    for i in range(3):
+        store.add_opportunity(row("btc", "A", 2.5 + i, 1.0, i))
+    at = T0 + timedelta(minutes=5)
+    json_path, md_path = mon.write_summary(at)
+    on_loop = (mon.status_path.read_text(), json_path.read_text(), md_path.read_text())
+    mon.status_path.unlink()
+    paths = asyncio.run(mon.write_summary_off_loop(at))
+    assert paths == (json_path, md_path)
+    assert (mon.status_path.read_text(), json_path.read_text(), md_path.read_text()) == on_loop
+    assert "pairs 1 · books 0/0 synced" in on_loop[0]
+    assert "delay PM 55 / Kalshi 15 ms" in on_loop[0]
+
+
+def test_status_lines_need_a_database_with_a_view():
+    """A status view carries no database, so building the text from one without db should
+    fail loudly rather than read the wrong store."""
+    import pytest
+
+    from moneymaker.monitor import StatusView, status_lines
+
+    mon, _, _ = setup()
+    with pytest.raises(ValueError):
+        status_lines(StatusView.of(mon), {"episodes": 0, "filtered_episodes": 0,
+                                          "min_seconds": 2.0}, T0)
+
+
+class FakeCollector:
+    """Stands in for the gc module: freeze adds the live count to the frozen count."""
+
+    def __init__(self) -> None:
+        self.live = 0
+        self.frozen = 0
+        self.collects = 0
+
+    def freeze(self) -> None:
+        self.frozen += self.live
+        self.live = 0
+
+    def unfreeze(self) -> None:
+        self.live += self.frozen
+        self.frozen = 0
+
+    def collect(self) -> None:
+        self.collects += 1
+        self.live //= 2
+
+    def get_freeze_count(self) -> int:
+        return self.frozen
+
+
+def test_heap_freezer_sweeps_once_the_frozen_count_doubles():
+    """Freezing after each refresh should keep the first count as its base, and once the
+    frozen count passes twice that base it should unfreeze, collect once and freeze again."""
+    from moneymaker.monitor import HeapFreezer
+
+    gc_ = FakeCollector()
+    f = HeapFreezer(min_growth=0, collector=gc_)
+    gc_.live = 1000
+    assert f.freeze() == (1000, False)
+    gc_.live = 900
+    assert f.freeze() == (1900, False)
+    gc_.live = 200
+    assert f.freeze() == (1050, True)
+    assert (gc_.collects, f.baseline) == (1, 1050)
+    gc_.live = 10
+    assert f.freeze() == (1060, False)
+
+
+def test_heap_freezer_waits_for_min_growth_on_a_small_heap():
+    """On a small heap doubling is cheap, so the sweep should also wait for min_growth."""
+    from moneymaker.monitor import HeapFreezer
+
+    gc_ = FakeCollector()
+    f = HeapFreezer(min_growth=500, collector=gc_)
+    gc_.live = 100
+    f.freeze()
+    gc_.live = 300
+    assert f.freeze() == (400, False)
+    gc_.live = 300
+    assert f.freeze() == (350, True)

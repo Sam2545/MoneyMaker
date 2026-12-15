@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -324,6 +325,38 @@ class Routed:
     scores: dict[str, Any] | None = None
     flags: list[str] | None = None
     reasons: list[str] | None = None
+
+
+async def run_read_only[T](db: sqlite3.Connection, work: Callable[[sqlite3.Connection], T]) -> T:
+    """Returns work(conn) run on a worker thread with its own read-only connection to db's
+    file, so a slow read does not stall the event loop; runs it in place on db itself when db
+    is in memory.
+
+    The connection uses sqlite3.Row and sees only what db had committed when it opened.
+    """
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        return work(db)
+
+    def run() -> T:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            return work(conn)
+        finally:
+            conn.close()
+
+    return await asyncio.to_thread(run)
+
+
+def opportunities_between(db: sqlite3.Connection, start: str, end: str) -> list[dict[str, Any]]:
+    """Returns episodes whose ISO start time is in [start, end), oldest first."""
+    rows = db.execute(
+        "SELECT * FROM opportunities WHERE started_at >= ? AND started_at < ? "
+        "ORDER BY started_at",
+        (start, end),
+    )
+    return [dict(r) for r in rows]
 
 
 class MatchStore:
@@ -660,9 +693,4 @@ class MatchStore:
 
     def opportunities_between(self, start: str, end: str) -> list[dict[str, Any]]:
         """Returns episodes whose ISO start time is in [start, end), oldest first."""
-        rows = self.db.execute(
-            "SELECT * FROM opportunities WHERE started_at >= ? AND started_at < ? "
-            "ORDER BY started_at",
-            (start, end),
-        )
-        return [dict(r) for r in rows]
+        return opportunities_between(self.db, start, end)

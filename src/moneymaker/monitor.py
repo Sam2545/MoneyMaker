@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import signal
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -14,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 import structlog
 
@@ -24,7 +26,7 @@ from moneymaker.fees import FeeModel
 from moneymaker.fees import fee_model as make_fee_model
 from moneymaker.matching.autoapprove import rules_assets
 from moneymaker.matching.review import template as series_template
-from moneymaker.matching.store import MatchStore, Routed
+from moneymaker.matching.store import MatchStore, Routed, opportunities_between, run_read_only
 from moneymaker.matching.templates import TemplateMatcher, TemplateRun, price_edge
 from moneymaker.models import Market, Venue
 from moneymaker.opportunities import (
@@ -91,6 +93,44 @@ class MonitoredPair:
         )
 
 
+REFRESH_BLOCKING = ("store_markets_ms", "index_ms", "approve_ms", "set_pairs_ms", "freeze_ms")
+"""Refresh steps that still run on the event loop; matching, loading pairs and the summary
+run on worker threads, so their laps are wall time that does not hold the loop."""
+
+
+@dataclass
+class HeapFreezer:
+    """Freezes the garbage collector's tracked objects after each refresh, with a cap.
+
+    The pairs, markets and books a refresh builds live for hours; frozen objects are skipped by
+    every later collection, which shortens the collector's pauses on the event loop. Garbage
+    still in a reference cycle when it is frozen is never collected, so once the frozen count
+    passes limit_ratio times the first count (and grew by at least min_growth), the next freeze
+    unfreezes, runs one full collection and freezes again, taking the new count as the base.
+    """
+
+    limit_ratio: float = 2.0
+    min_growth: int = 200_000
+    baseline: int | None = None
+    collector: Any = gc
+
+    def freeze(self) -> tuple[int, bool]:
+        """Freezes the heap and returns the frozen count and whether it collected first."""
+        c = self.collector
+        c.freeze()
+        count = c.get_freeze_count()
+        if self.baseline is None:
+            self.baseline = count
+            return count, False
+        if count <= max(self.baseline * self.limit_ratio, self.baseline + self.min_growth):
+            return count, False
+        c.unfreeze()
+        c.collect()
+        c.freeze()
+        self.baseline = c.get_freeze_count()
+        return self.baseline, True
+
+
 def code_version() -> str | None:
     """Returns the checked-out git commit, with a -dirty suffix for local edits, or None."""
     try:
@@ -108,9 +148,12 @@ def horizon_name(seconds_left: float | None) -> str:
     return classify(None if seconds_left is None else timedelta(seconds=seconds_left)).name
 
 
-def load_pairs(store: MatchStore, run: TemplateRun, now: datetime) -> list[MonitoredPair]:
-    """Returns monitored-status pairs whose markets are both open in the run and not closed."""
-    rows = store.db.execute(
+def load_pairs(db: sqlite3.Connection, run: TemplateRun, now: datetime) -> list[MonitoredPair]:
+    """Returns monitored-status pairs whose markets are both open in the run and not closed.
+
+    db needs sqlite3.Row rows; it may be a worker thread's own read-only connection.
+    """
+    rows = db.execute(
         f"SELECT * FROM matches WHERE status IN ({','.join('?' * len(MONITORED))})", MONITORED
     )
     out = []
@@ -367,12 +410,26 @@ class Monitor:
 
     def write_summary(self, at: datetime) -> tuple[Path, Path]:
         """Writes the daily JSON and Markdown summary for at's local date and the status file."""
+        return self._write_summary(self.store.db, StatusView.of(self), at)
+
+    async def write_summary_off_loop(self, at: datetime) -> tuple[Path, Path]:
+        """Writes the same files as write_summary, reading the database on a worker thread.
+
+        The monitor's own counts are taken on the event loop first, so the worker only reads
+        the database through its own connection and never the live monitor state.
+        """
+        view = StatusView.of(self)
+        return await run_read_only(self.store.db, lambda db: self._write_summary(db, view, at))
+
+    def _write_summary(self, db: sqlite3.Connection, view: StatusView,
+                       at: datetime) -> tuple[Path, Path]:
+        """Writes the summary files from db and a status view taken earlier."""
         start, end = local_day_bounds(at)
-        rows = self.store.opportunities_between(iso(start), iso(end))
+        rows = opportunities_between(db, iso(start), iso(end))
         summary = summarize(rows, start=iso(start), end=iso(end))
         paths = write_daily(summary, self.log_dir, start.astimezone().date().isoformat())
         with contextlib.suppress(OSError):
-            write_status(self.status_path, status_lines(self, summary, at))
+            write_status(self.status_path, status_lines(view, summary, at, db))
         return paths
 
 
@@ -641,39 +698,68 @@ class LagProbe:
             self.record(max(0.0, (loop.time() - due) * 1000))
 
 
-def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
+@dataclass(frozen=True)
+class StatusView:
+    """The monitor state the status text needs, copied on the event loop so the text can be
+    built on a worker thread."""
+
+    pairs: int
+    synced_books: int
+    books: int
+    paper_active: bool
+    started_at: datetime
+    paper_latency_ms: dict[Venue, float]
+    paper_latency_probed: datetime | None
+    status_window: timedelta
+
+    @classmethod
+    def of(cls, monitor: Monitor) -> StatusView:
+        """Returns a copy of monitor's current counts, start time and paper settings."""
+        return cls(len(monitor.pairs), monitor.synced_books(), len(monitor.books),
+                   monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
+                   monitor.paper_latency_probed, monitor.status_window)
+
+
+def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
+                 db: sqlite3.Connection | None = None) -> list[str]:
     """Returns the short status text sent with each liveness ping.
 
     It holds today's episode counts and, when paper trading, results since this monitor
     started, then the last status_window (the ping interval) in total and per capital class:
     trades, locked net against expected, and refusals with what they were expected to make,
-    stale-book refusals left out. Longer views are in the 8am daily report.
+    stale-book refusals left out. Longer views are in the 8am daily report. Paper results are
+    read from db, which defaults to a monitor's own store and is required with a StatusView.
     """
     from moneymaker.execution.journal import summarize_trades
     from moneymaker.execution.settlement import settled_totals
 
+    if isinstance(source, StatusView):
+        if db is None:
+            raise ValueError("status_lines needs db with a StatusView")
+        view = source
+    else:
+        view = StatusView.of(source)
+        db = source.store.db if db is None else db
     lines = [
-        f"{iso(at)} pairs {len(monitor.pairs)} · books {monitor.synced_books()}/"
-        f"{len(monitor.books)} synced",
+        f"{iso(at)} pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
         f"today: {summary['episodes']} episodes, {summary['filtered_episodes']} lasting "
         f">= {summary['min_seconds']:g} s",
     ]
-    if not monitor.paper_active:
+    if not view.paper_active:
         return lines
-    db = monitor.store.db
-    s = summarize_trades(db, "paper_trades", monitor.started_at)
+    s = summarize_trades(db, "paper_trades", view.started_at)
     traded = s["trades"] - s["by_status"].get("refused", 0)
-    st = settled_totals(db, monitor.started_at)
-    lat = monitor.paper_latency_ms
-    probed = monitor.paper_latency_probed
+    st = settled_totals(db, view.started_at)
+    lat = view.paper_latency_ms
+    probed = view.paper_latency_probed
     source = f"probed {probed:%H:%M} UTC" if probed else "from settings, no recent probe"
     delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
              f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
-    lines.append(f"since restart {monitor.started_at:%b %d %H:%M} UTC: {traded} traded · "
+    lines.append(f"since restart {view.started_at:%b %d %H:%M} UTC: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
                  f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
-    hours = monitor.status_window.total_seconds() / 3600
-    w = summarize_trades(db, "paper_trades", at - monitor.status_window)
+    hours = view.status_window.total_seconds() / 3600
+    w = summarize_trades(db, "paper_trades", at - view.status_window)
     w_traded = w["trades"] - w["by_status"].get("refused", 0)
     refused = sum(h["refused"] for h in w["by_horizon"].values())
     refused_exp = sum(h["refused_expected"] for h in w["by_horizon"].values())
@@ -683,7 +769,7 @@ def status_lines(monitor: Monitor, summary: dict, at: datetime) -> list[str]:
     for name, h in w["by_horizon"].items():
         lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
                      f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
-    return fit_trades(lines, trade_blocks(db, at - monitor.status_window), hours)
+    return fit_trades(lines, trade_blocks(db, at - view.status_window), hours)
 
 
 STATUS_MAX_BYTES = 4000
@@ -1020,6 +1106,8 @@ async def run_monitor(
     kalshi.start_keepalive()
     pm.start_keepalive()
 
+    freezer = HeapFreezer()
+
     async def refresh() -> None:
         """Runs the template matcher, resubscribes changed streams and rewrites today's summary."""
         watch = Stopwatch()
@@ -1030,7 +1118,8 @@ async def run_monitor(
             watch.lap("matcher_ms")
             timings.update(run.timings)
             monitor.fee_model = run.fee_model
-            pairs = load_pairs(store, run, datetime.now(UTC))
+            now_pairs = datetime.now(UTC)
+            pairs = await run_read_only(store.db, lambda db: load_pairs(db, run, now_pairs))
             watch.lap("load_pairs_ms")
             k_ids, p_ids = monitor.set_pairs(pairs)
             watch.lap("set_pairs_ms")
@@ -1053,15 +1142,16 @@ async def run_monitor(
             except Exception as exc:
                 log.warning("monitor.paper_settle_failed", error=repr(exc)[:300])
         try:
-            monitor.write_summary(datetime.now(UTC))
+            await monitor.write_summary_off_loop(datetime.now(UTC))
         except OSError as exc:
             log.warning("monitor.summary_failed", error=repr(exc))
         watch.lap("summary_ms")
+        frozen, swept = freezer.freeze()
+        watch.lap("freeze_ms")
         timings.update(watch.laps)
-        blocking = ("store_markets_ms", "index_ms", "match_ms", "approve_ms", "load_pairs_ms",
-                    "set_pairs_ms", "summary_ms")
         log.info("monitor.refresh_timing", **timings,
-                 blocking_ms=round(sum(timings.get(k, 0.0) for k in blocking), 1))
+                 blocking_ms=round(sum(timings.get(k, 0.0) for k in REFRESH_BLOCKING), 1),
+                 frozen_objects=frozen, gc_swept=swept)
 
     try:
         while not stop.is_set() and (duration_s is None or loop.time() - started < duration_s):
