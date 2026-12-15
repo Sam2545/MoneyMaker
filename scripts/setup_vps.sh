@@ -220,7 +220,7 @@ EOF
 }
 
 # Runs the full installation; safe to rerun.
-install() {
+install_all() {
     local src="" move=0 arg
     for arg in "$@"; do
         case "$arg" in
@@ -287,7 +287,7 @@ uninstall() {
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
-    install) require_root "$cmd"; install "$@" ;;
+    install) require_root "$cmd"; install_all "$@" ;;
     status) require_root "$cmd"; status ;;
     logs) require_root "$cmd"; journalctl -u "$SERVICE" -f -n 50 ;;
     update) require_root "$cmd"; [ $# -le 1 ] || usage; update "$@" ;;

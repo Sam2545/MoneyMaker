@@ -712,12 +712,12 @@ def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
     now = datetime.now(UTC)
     save(store.db, ProbeSummary(Venue.KALSHI, "k", [120.0, 130.0]), now)
     apply_probed_latency(mon, trader, store.db, now)
-    assert trader.sim[Venue.KALSHI].latency_s == 0.15
+    assert trader.sim[Venue.KALSHI].latency_s == 0.125
     assert trader.sim[Venue.POLYMARKET_US].latency_s == 0.2
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
     assert status_lines(mon, summary, now)[2].endswith(
-        f" · delay PM 200 / Kalshi 150 ms (probed {now:%H:%M} UTC)")
+        f" · delay PM 200 / Kalshi 125 ms (probed {now:%H:%M} UTC)")
 
 
 def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path):
