@@ -899,3 +899,51 @@ def test_rollover_gives_up_on_a_series_without_a_successor():
     r.started(0)
     assert r.due([], T0, 170)
     assert not r.due([], T0, 181) and not r.chasing
+
+
+async def test_a_burst_is_evaluated_once_per_book_with_its_newest_state():
+    """Buffered messages read without a pause should reach on_book once per changed book."""
+    import asyncio
+
+    from moneymaker.monitor import consume
+
+    a, b = kalshi_book("0.40"), pm_book("0.50")
+    seen: list[tuple[str, int]] = []
+
+    async def stream(ids):
+        for i in range(50):
+            a.seq_test = i
+            yield a if i % 2 else b
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(consume(
+        "kalshi", stream, ["x"], lambda v, bk: seen.append((bk.venue_market_id,
+                                                            getattr(a, "seq_test", -1)))))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    assert sorted(seen) == [(ETH_K, 49), (ETH_P, 49)]
+
+
+async def test_a_closed_coalescer_drops_pending_books():
+    """Books pending when a stream is retired should never reach the monitor."""
+    import asyncio
+
+    from moneymaker.monitor import Coalescer
+
+    seen = []
+    c = Coalescer("kalshi", lambda v, bk: seen.append(bk))
+    c.add(kalshi_book("0.40"))
+    c.close()
+    await asyncio.sleep(0)
+    assert seen == []
+
+
+def test_behind_names_a_feed_read_past_its_limit():
+    """A venue whose newest message was read more than its limit late should be named."""
+    mon, _, _ = setup()
+    assert mon.behind({"kalshi": 150, "pm": 400}) is None
+    mon.last_feed_lag_ms = {"kalshi": 549.3, "pm": 120.0}
+    assert mon.behind({"kalshi": 150, "pm": 400}) == "kalshi feed 549 ms behind (limit 150 ms)"
+    assert mon.behind({"pm": 400}) is None

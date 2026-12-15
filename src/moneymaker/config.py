@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     paper_min_signal_age_s: float = 2.0
     paper_max_book_age_s: float = 10.0
     paper_first_leg_limit: Literal["planned", "edge"] = "planned"
+    # Paper trades are refused while a venue's newest message was read more than this long
+    # after the exchange stamped it (0 turns a check off). Typical p95: Kalshi 60-75 ms;
+    # Polymarket 120 ms on the server, about 310 ms on the mini.
+    paper_max_kalshi_feed_lag_ms: float = 150.0
+    paper_max_pm_feed_lag_ms: float = 400.0
+    paper_max_start_delay_ms: float = 100.0
     ntfy_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0

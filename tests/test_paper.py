@@ -354,3 +354,29 @@ async def test_edge_limit_fills_after_the_level_moves_a_cent(tmp_path, mode, sta
         assert r.reason.startswith("first leg did not fill: best 0.51")
     else:
         assert r.leg1.cost == D("0.51") * r.leg1.contracts and r.locked_net > 0
+
+
+async def test_a_trade_is_refused_while_a_feed_is_read_late(tmp_path):
+    """When behind() names a venue feed being read late, the signal should be refused."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db = trader(books, tmp_path)
+    t.behind = lambda: "kalshi feed 549 ms behind (limit 150 ms)"
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    [(status, reason)] = db.execute("SELECT status, reason FROM paper_trades").fetchall()
+    assert status == "refused" and reason == "kalshi feed 549 ms behind (limit 150 ms)"
+
+
+async def test_a_trade_that_starts_late_is_refused(tmp_path):
+    """When the event loop was busy past max_start_delay_s between the signal and the trade
+    task starting, the signal should be refused."""
+    import time as _time
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db = trader(books, tmp_path)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    _time.sleep(0.15)
+    await t.drain()
+    [(status, reason)] = db.execute("SELECT status, reason FROM paper_trades").fetchall()
+    assert status == "refused" and reason.startswith("event loop ")
+    assert reason.endswith(" ms behind (limit 100 ms)")
