@@ -9,8 +9,8 @@ import subprocess
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import cached_property
@@ -91,6 +91,42 @@ class MonitoredPair:
         return any(
             m.close_time is not None and m.close_time <= now for m in (self.kalshi, self.pm)
         )
+
+
+@dataclass
+class Rollover:
+    """Asks for an early refresh when a watched market closes, until its series has a successor.
+
+    A series is a pair's (asset, template), such as BTC's 15-minute market. Once one of its
+    pairs closes, a refresh is due at once and then every retry_s, until the watched pairs
+    include an open pair of that series again or window_s has passed, so a successor listed
+    a little after the close is picked up within retry_s instead of at the next scheduled
+    refresh. Series that never get a successor only cost refreshes for window_s.
+    """
+
+    retry_s: float = 15.0
+    window_s: float = 180.0
+    chasing: dict[tuple[str, str], float] = field(default_factory=dict)
+    last_at: float = float("-inf")
+
+    def due(self, pairs: Iterable[MonitoredPair], wall: datetime, now: float) -> bool:
+        """Returns True when an early refresh should start, given the watched pairs, the wall
+        time and the loop time now."""
+        open_series = set()
+        for p in pairs:
+            series = (p.asset, p.template)
+            if p.closes_by(wall):
+                self.chasing.setdefault(series, now + self.window_s)
+            else:
+                open_series.add(series)
+        for series, until in list(self.chasing.items()):
+            if series in open_series or now >= until:
+                del self.chasing[series]
+        return bool(self.chasing) and now - self.last_at >= self.retry_s
+
+    def started(self, now: float) -> None:
+        """Notes that a refresh started at loop time now."""
+        self.last_at = now
 
 
 REFRESH_BLOCKING = ("store_markets_ms", "index_ms", "approve_ms", "set_pairs_ms", "freeze_ms")
@@ -374,6 +410,14 @@ class Monitor:
         A venue that never sent an update has no books yet, so it is left to the sync checks.
         """
         if self.feed_stale_s is None:
+            return None
+        if not any(not p.closes_by(now) for p in self.pairs.values()):
+            # Nothing open to watch, as between a 15-minute market closing and its successor
+            # being listed: silence is expected, so the clock restarts instead.
+            for venue, seen in list(self.venue_seen.items()):
+                self.venue_seen[venue] = max(seen, now)
+                if self.stale.pop(venue, None) is not None:
+                    log.info("monitor.feed_idle", venue=venue)
             return None
         found = None
         for venue, seen in self.venue_seen.items():
@@ -1108,6 +1152,7 @@ async def run_monitor(
     pm.start_keepalive()
 
     freezer = HeapFreezer()
+    rollover = Rollover()
 
     async def refresh() -> None:
         """Runs the template matcher, resubscribes changed streams and rewrites today's summary."""
@@ -1157,9 +1202,16 @@ async def run_monitor(
     try:
         while not stop.is_set() and (duration_s is None or loop.time() - started < duration_s):
             now = loop.time()
-            if now >= next_refresh and (refreshing is None or refreshing.done()):
+            idle = refreshing is None or refreshing.done()
+            if idle and now >= next_refresh:
                 refreshing = asyncio.create_task(refresh())
+                rollover.started(now)
                 next_refresh = now + refresh_min * 60
+            elif idle and rollover.due(monitor.pairs.values(), datetime.now(UTC), now):
+                log.info("monitor.rollover_refresh",
+                         series=sorted("/".join(s) for s in rollover.chasing))
+                refreshing = asyncio.create_task(refresh())
+                rollover.started(now)
             monitor.sweep()
             updates.feeds(datetime.now(UTC), monitor.stale)
             if recorder is not None and engine is not None:
