@@ -113,19 +113,26 @@ class TradeResult:
     locked_net: Decimal = ZERO
     realized_loss: Decimal = ZERO
     timings: dict[str, float] = field(default_factory=dict)
+    leg1_limit: Decimal | None = None
+    notes: dict[str, str] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         """Returns the result as plain values for the journal and logs."""
         def leg(f: LegFills) -> dict[str, str]:
             return {"contracts": str(f.contracts), "cost": str(f.cost), "fees": str(f.fees),
                     "orders": ",".join(f.orders)}
-        return {
+        out = {
             "status": self.status, "reason": self.reason,
             "first": self.first.value if self.first else None,
             "leg1": leg(self.leg1), "leg2": leg(self.leg2), "unwound": leg(self.unwound),
             "unhedged": str(self.unhedged), "locked_net": str(self.locked_net),
             "realized_loss": str(self.realized_loss), "timings": self.timings,
         }
+        if self.leg1_limit is not None:
+            out["leg1_limit"] = str(self.leg1_limit)
+        if self.notes:
+            out["notes"] = self.notes
+        return out
 
 
 def floor_tick(price: Decimal, tick: Decimal) -> Decimal:
@@ -161,8 +168,10 @@ def own_bid(book: OrderBook, side: Side) -> Decimal | None:
 class Executor:
     """Buys both legs of a pair, hedges or unwinds a stuck leg, and enforces risk limits.
 
-    The first leg is sent as an IOC at the plan's worst price. The second is sized to the first
-    leg's actual fill and priced at break-even, then retried up to hedge_retries times allowing
+    The first leg is sent as an IOC at the plan's worst price, or with first_leg_limit "edge"
+    at the highest price that still leaves min_edge_per_contract after fees against the second
+    leg's planned price (see first_leg_price). The second is sized to the first leg's actual
+    fill and priced at break-even, then retried up to hedge_retries times allowing
     hedge_max_loss_per_contract. Whatever stays unhedged is sold back with a reduce-only IOC.
     Any order whose outcome cannot be resolved halts trading.
     """
@@ -175,6 +184,22 @@ class Executor:
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     sleep: Callable[[float], Any] = asyncio.sleep
     journal: Callable[[PairPlan, TradeResult], None] | None = None
+    first_leg_limit: str = "planned"
+
+    def first_leg_price(self, plan: PairPlan, first: LegPlan, second: LegPlan) -> Decimal:
+        """Returns the first leg's IOC limit.
+
+        "planned" keeps the worst price the signal saw. "edge" raises it to the highest tick
+        whose price plus fee, added to the second leg's planned price plus fee, leaves at least
+        min_edge_per_contract below $1, so the order still fills when its level moved but the
+        pair still clears the minimum edge; never below the planned price.
+        """
+        if self.first_leg_limit != "edge":
+            return first.price
+        second_cost = second.price + self.fees.unrounded(second.market, second.price, ONE)
+        budget = ONE - self.risk.limits.min_edge_per_contract - second_cost
+        price = max_buy_price(first.market, self.fees, budget)
+        return first.price if price is None else max(price, first.price)
 
     async def execute(self, plan: PairPlan) -> TradeResult:
         """Runs one pair trade end to end and returns what happened."""
@@ -196,21 +221,24 @@ class Executor:
         """Runs the trade; execute adds timings and journals the result."""
         now = self.clock()
         first_leg = plan.leg(self.first_venue)
+        second_venue = (Venue.KALSHI if self.first_venue is Venue.POLYMARKET_US
+                        else Venue.POLYMARKET_US)
+        second_leg = plan.leg(second_venue)
+        price1 = self.first_leg_price(plan, first_leg, second_leg)
         notional = plan.contracts * (plan.kalshi.price + plan.pm.price)
         edge_pc = plan.expected_net / plan.contracts if plan.contracts else ZERO
         refused = self.risk.check(status=plan.status, signal_age_s=plan.signal_age_s,
                                   contracts=plan.contracts, notional=notional,
-                                  first_leg_notional=plan.contracts * first_leg.price,
+                                  first_leg_notional=plan.contracts * price1,
                                   edge_per_contract=edge_pc, now=now)
         if refused:
             return TradeResult("refused", refused)
         mark("checked")
-        second_venue = (Venue.KALSHI if self.first_venue is Venue.POLYMARKET_US
-                        else Venue.POLYMARKET_US)
-        second_leg = plan.leg(second_venue)
         result = TradeResult("open", first=self.first_venue)
+        if price1 != first_leg.price:
+            result.leg1_limit = price1
 
-        req1 = self._order(first_leg, Action.BUY, plan.contracts, first_leg.price)
+        req1 = self._order(first_leg, Action.BUY, plan.contracts, price1)
         self._reserve(req1, first_leg.market)
         filled1 = await self._send(req1, result.leg1, mark, "leg1", result)
         if filled1 is None:
@@ -221,7 +249,9 @@ class Executor:
         if result.leg1.contracts == 0:
             self.treasury.release(req1.client_order_id)
             result.status = "no_fill"
-            result.reason = result.reason or "first leg did not fill"
+            note = result.notes.get("leg1")
+            result.reason = result.reason or (
+                f"first leg did not fill: {note}" if note else "first leg did not fill")
             return result
         self.risk.note_exposure(result.leg1.cost + result.leg1.fees)
 
@@ -295,6 +325,8 @@ class Executor:
             fills.add(filled, price, fee, order_id)
             return filled
         mark(f"{stage}_ack")
+        if ack.note:
+            result.notes[stage] = ack.note
         fills.add(ack.filled or ZERO, ack.avg_price, ack.fee, ack.order_id)
         return ack.filled or ZERO
 

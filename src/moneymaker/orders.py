@@ -97,6 +97,7 @@ class OrderAck:
     fee: Decimal | None
     exchange_ts: datetime | None
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    note: str = field(default="", compare=False)
 
 
 def new_client_order_id() -> str:

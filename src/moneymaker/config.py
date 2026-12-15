@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     paper_cash: Decimal = Decimal(1000)
     paper_min_signal_age_s: float = 2.0
     paper_max_book_age_s: float = 10.0
+    paper_first_leg_limit: Literal["planned", "edge"] = "planned"
     ntfy_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0
