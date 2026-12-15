@@ -220,3 +220,24 @@ def test_a_feed_that_never_connects_goes_stale_after_the_grace():
     mon.on_book("pm", pm_book("0.50"))
     mon.sweep()
     assert set(mon.stale) == {"kalshi"}
+
+
+def test_silence_with_nothing_open_is_not_stale():
+    """Once every watched market has closed, silence should not go stale or keep a venue
+    stale, and the clock should restart so a successor gets the full limit."""
+    from dataclasses import replace
+
+    mon, clock, _ = guarded()
+    pair = monitored()
+    closing = replace(pair, kalshi=pair.kalshi.model_copy(update={"close_time": clock.now}))
+    mon.set_pairs([closing])
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(60)
+    mon.sweep()
+    assert not mon.stale and mon.stale_events == 0
+    mon.set_pairs([pair])
+    clock.advance(9)
+    assert mon.stale_feed(clock()) is None
+    clock.advance(2)
+    assert mon.stale_feed(clock()) is not None

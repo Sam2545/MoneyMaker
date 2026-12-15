@@ -861,3 +861,38 @@ def test_heap_freezer_waits_for_min_growth_on_a_small_heap():
     assert f.freeze() == (400, False)
     gc_.live = 300
     assert f.freeze() == (350, True)
+
+
+def test_rollover_refreshes_at_a_close_and_retries_until_the_successor_appears():
+    """A closed pair should make a refresh due at once, then every retry_s while its series has
+    no open successor, and stop once one is watched."""
+    from dataclasses import replace
+
+    from moneymaker.monitor import Rollover
+
+    pair = monitored()
+    later = replace(pair, kalshi=pair.kalshi.model_copy(
+        update={"close_time": T0 + timedelta(minutes=15)}))
+    closed = replace(pair, kalshi=pair.kalshi.model_copy(update={"close_time": T0}))
+    r = Rollover(retry_s=15, window_s=180)
+    assert not r.due([later], T0, 0)
+    assert r.due([closed], T0, 1)
+    r.started(1)
+    assert not r.due([], T0, 10)
+    assert r.due([], T0, 16)
+    r.started(16)
+    assert not r.due([later], T0, 40) and not r.chasing
+
+
+def test_rollover_gives_up_on_a_series_without_a_successor():
+    """A series with no successor should stop asking for refreshes after window_s."""
+    from dataclasses import replace
+
+    from moneymaker.monitor import Rollover
+
+    closed = replace(monitored(), kalshi=monitored().kalshi.model_copy(update={"close_time": T0}))
+    r = Rollover(retry_s=15, window_s=180)
+    assert r.due([closed], T0, 0)
+    r.started(0)
+    assert r.due([], T0, 170)
+    assert not r.due([], T0, 181) and not r.chasing
