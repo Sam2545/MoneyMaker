@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+import orjson
 import structlog
 import websockets
 
@@ -562,7 +563,7 @@ class KalshiClient:
                             raw = await asyncio.wait_for(ws.recv(), timeout=silence_s)
                         except TimeoutError:
                             raise KalshiFeedLost(f"no frame for {silence_s:g} s") from None
-                        frame = json.loads(raw)
+                        frame = orjson.loads(raw)
                         kind = frame.get("type")
                         if kind == "error":
                             log.error("kalshi.ws_error", frame=frame)
