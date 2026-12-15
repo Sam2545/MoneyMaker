@@ -239,6 +239,8 @@ class AutoTrader:
     tasks: set[asyncio.Task] = field(default_factory=set)
     results: list[TradeResult] = field(default_factory=list)
     budgets: HorizonBudgets = field(default_factory=HorizonBudgets)
+    behind: Callable[[], str | None] = lambda: None
+    max_start_delay_s: float | None = 0.1
 
     def on_edge(self, pair, edge: Edge, started_at: datetime, now: datetime) -> None:
         """Starts a trade for a live edge whose episode is old enough and not yet traded."""
@@ -254,14 +256,21 @@ class AutoTrader:
             return
         self.traded.add(episode)
         self.busy |= markets
-        task = asyncio.create_task(self._trade(pair, edge, age, now, markets))
+        queued = asyncio.get_running_loop().time()
+        task = asyncio.create_task(self._trade(pair, edge, age, now, markets, queued))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
     async def _trade(self, pair, edge: Edge, age: float, now: datetime,
-                     markets: set[tuple[Venue, str]]) -> None:
-        """Sizes and executes one trade, then frees its markets."""
+                     markets: set[tuple[Venue, str]], queued: float | None = None) -> None:
+        """Sizes and executes one trade, then frees its markets.
+
+        Refuses when the monitor is behind: the trade task started more than
+        max_start_delay_s after the signal (the event loop was busy), or behind() names a
+        venue feed being read late. Either way the signal's books may be out of date.
+        """
         try:
+            late = self.lateness(queued)
             fees = self.fees()
             self.executor.fees = fees
             self.refresh_treasury(now)
@@ -270,7 +279,7 @@ class AutoTrader:
             settle = settles_at(pair.kalshi, pair.pm)
             horizon = classify(None if settle is None else settle - now,
                                self.budgets.horizons)
-            stale = self.stale_leg(pair, now)
+            stale = late or self.behind() or self.stale_leg(pair, now)
             if stale:
                 self._refuse(ctx, edge, fees, age, now, stale, horizon.name)
                 return
@@ -302,6 +311,16 @@ class AutoTrader:
             log.warning("paper.trade_failed", pair=pair.key, error=repr(exc)[:300])
         finally:
             self.busy -= markets
+
+    def lateness(self, queued: float | None) -> str | None:
+        """Returns why the trade task started too late after its signal, or None."""
+        if queued is None or self.max_start_delay_s is None:
+            return None
+        delay = asyncio.get_running_loop().time() - queued
+        if delay > self.max_start_delay_s:
+            return (f"event loop {delay * 1000:,.0f} ms behind "
+                    f"(limit {self.max_start_delay_s * 1000:g} ms)")
+        return None
 
     def stale_leg(self, pair, now: datetime) -> str | None:
         """Returns why a leg's book is too old to trade on, or None when both are fresh.

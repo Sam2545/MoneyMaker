@@ -270,6 +270,7 @@ class Monitor:
         self.venue_gap_max_s: dict[str, float] = {}
         self.listen_s = 0.0
         self.feed_lag_ms: dict[str, list[float]] = defaultdict(list)
+        self.last_feed_lag_ms: dict[str, float] = {}
         self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
         self.paper_active = False
@@ -337,7 +338,9 @@ class Monitor:
         xts = book.exchange_ts
         if xts is not None and book.updated_ts is not None and xts != self.last_exchange.get(key):
             self.last_exchange[key] = xts
-            self.feed_lag_ms[venue].append((book.updated_ts - xts).total_seconds() * 1000)
+            lag_ms = (book.updated_ts - xts).total_seconds() * 1000
+            self.feed_lag_ms[venue].append(lag_ms)
+            self.last_feed_lag_ms[venue] = lag_ms
         for pair in self.by_book.get(key, ()):
             self.evaluate(pair, trigger=venue)
         spent = time.perf_counter() - t0
@@ -410,6 +413,19 @@ class Monitor:
         for the first subscription, so a feed that never connects is caught too."""
         for venue in venues:
             self.venue_seen.setdefault(venue, now + timedelta(seconds=grace_s))
+
+    def behind(self, limits_ms: dict[str, float]) -> str | None:
+        """Returns why the monitor is behind a venue's feed, or None when it is current.
+
+        A venue is behind when its newest message was processed more than its limit after the
+        exchange stamped it, as when a burst of buffered messages is still being read. Venues
+        without a limit are not checked.
+        """
+        for venue, limit in limits_ms.items():
+            lag = self.last_feed_lag_ms.get(venue)
+            if lag is not None and lag > limit:
+                return f"{venue} feed {lag:,.0f} ms behind (limit {limit:g} ms)"
+        return None
 
     def stale_feed(self, now: datetime) -> str | None:
         """Returns a venue that has sent no book update for feed_stale_s, if any.
@@ -487,23 +503,80 @@ class Monitor:
 BookCallback = Callable[[str, OrderBook], None]
 
 
+COALESCE_SLICE_S = 0.005
+"""How long a stream may apply buffered messages before letting queued evaluations run."""
+
+
+class Coalescer:
+    """Evaluates each changed book once per burst instead of once per message.
+
+    A burst of buffered socket messages is read without the event loop switching tasks, and
+    evaluating every pair after every message let the monitor fall seconds behind its feeds
+    in fast markets. add() only notes the book as changed and schedules one flush; the flush
+    runs once the stream pauses (or yields every COALESCE_SLICE_S during a long burst) and
+    hands each changed book to on_book once, with its newest state.
+    """
+
+    def __init__(self, venue: str, on_book: BookCallback) -> None:
+        """Stores the venue and the book callback."""
+        self.venue, self.on_book = venue, on_book
+        self.dirty: dict[str, OrderBook] = {}
+        self.scheduled = False
+        self.closed = False
+        self.messages = 0
+
+    def add(self, book: OrderBook) -> None:
+        """Marks book as changed and schedules a flush if none is pending."""
+        self.messages += 1
+        self.dirty[book.venue_market_id] = book
+        if not self.scheduled:
+            self.scheduled = True
+            asyncio.get_running_loop().call_soon(self.flush)
+
+    def flush(self) -> None:
+        """Hands every changed book to on_book once; does nothing after close()."""
+        self.scheduled = False
+        books, self.dirty = self.dirty, {}
+        if self.closed:
+            return
+        for book in books.values():
+            try:
+                self.on_book(self.venue, book)
+            except Exception as exc:
+                log.warning("monitor.on_book_failed", venue=self.venue, error=repr(exc)[:200])
+
+    def close(self) -> None:
+        """Drops pending books, so a retired stream cannot touch the monitor again."""
+        self.closed = True
+        self.dirty = {}
+
+
 async def consume(
     venue: str, factory: StreamFactory, ids: Sequence[str], on_book: BookCallback
 ) -> None:
-    """Feeds every book from a venue stream to on_book, restarting the stream if it fails."""
-    while True:
-        stream = factory(list(ids))
-        try:
-            async for book in stream:
-                on_book(venue, book)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.warning("monitor.stream_failed", venue=venue, error=repr(exc)[:200])
-        finally:
-            with contextlib.suppress(Exception):
-                await stream.aclose()  # type: ignore[attr-defined]
-        await asyncio.sleep(STREAM_RETRY_S)
+    """Feeds the books from a venue stream to on_book through a Coalescer, restarting the
+    stream if it fails."""
+    coalescer = Coalescer(venue, on_book)
+    try:
+        while True:
+            stream = factory(list(ids))
+            try:
+                started = time.perf_counter()
+                async for book in stream:
+                    coalescer.add(book)
+                    if time.perf_counter() - started >= COALESCE_SLICE_S:
+                        await asyncio.sleep(0)
+                        started = time.perf_counter()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("monitor.stream_failed", venue=venue, error=repr(exc)[:200])
+            finally:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()  # type: ignore[attr-defined]
+            await asyncio.sleep(STREAM_RETRY_S)
+    finally:
+        coalescer.close()
 
 
 class Streams:
@@ -991,14 +1064,19 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     journal = TradeJournal(store.db, "paper_trades")
     executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record,
                         first_leg_limit=settings.paper_first_leg_limit)
-    trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets)
+    lag_limits = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_feed_lag_ms),
+                                       ("pm", settings.paper_max_pm_feed_lag_ms)) if ms}
+    trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
+                        behind=lambda: monitor.behind(lag_limits),
+                        max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
     monitor.on_edge = trader.on_edge
     monitor.paper_active = True
     monitor.paper_latency_ms = {v: s.latency_s * 1000 for v, s in sim.items()}
     apply_probed_latency(monitor, trader, store.db, datetime.now(UTC))
     log.info("monitor.paper_trading", pm_latency_ms=settings.paper_pm_latency_ms,
              kalshi_latency_ms=settings.paper_kalshi_latency_ms,
-             cash=str(settings.paper_cash), first_leg_limit=settings.paper_first_leg_limit)
+             cash=str(settings.paper_cash), first_leg_limit=settings.paper_first_leg_limit,
+             max_feed_lag_ms=lag_limits, max_start_delay_ms=settings.paper_max_start_delay_ms)
     return trader
 
 
