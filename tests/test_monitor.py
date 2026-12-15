@@ -948,3 +948,17 @@ def test_behind_names_a_feed_read_past_its_limit():
     mon.last_feed_lag_ms = {"kalshi": 549.3, "pm": 120.0}
     assert mon.behind({"kalshi": 150, "pm": 400}) == "kalshi feed 549 ms behind (limit 150 ms)"
     assert mon.behind({"pm": 400}) is None
+
+
+def test_an_old_trade_time_on_a_snapshot_is_not_a_backlog():
+    """A PM snapshot stamped with an hours-old last trade should not mark the feed behind,
+    while a lag of a second should."""
+    mon, clock, _ = setup()
+    b = pm_book("0.50")
+    b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(hours=1)
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 400}) is None
+    b = pm_book("0.50")
+    b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(seconds=1)
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 400}) == "pm feed 1,000 ms behind (limit 400 ms)"

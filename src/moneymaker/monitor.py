@@ -340,7 +340,8 @@ class Monitor:
             self.last_exchange[key] = xts
             lag_ms = (book.updated_ts - xts).total_seconds() * 1000
             self.feed_lag_ms[venue].append(lag_ms)
-            self.last_feed_lag_ms[venue] = lag_ms
+            if lag_ms <= BACKLOG_MAX_MS:
+                self.last_feed_lag_ms[venue] = lag_ms
         for pair in self.by_book.get(key, ()):
             self.evaluate(pair, trigger=venue)
         spent = time.perf_counter() - t0
@@ -502,6 +503,10 @@ class Monitor:
 
 BookCallback = Callable[[str, OrderBook], None]
 
+
+BACKLOG_MAX_MS = 60_000.0
+"""Feed lags above this are not a read backlog: Polymarket stamps a snapshot with the market's
+last trade time, which can be hours old in a quiet market. The stale-feed guard covers silence."""
 
 COALESCE_SLICE_S = 0.005
 """How long a stream may apply buffered messages before letting queued evaluations run."""
