@@ -101,3 +101,8 @@ async def collect_books(
     finally:
         await stream.aclose()  # type: ignore[attr-defined]
     return got
+
+
+DEADLINE_RENEW_S = 1.0
+"""How often a stream pushes its silence deadline forward while messages arrive: silence is
+caught up to this much early, for one clock read per message instead of one timer."""

@@ -1034,9 +1034,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             ))
             print("\n".join(summary_lines(tpl_run)))
         elif args.cmd == "monitor":
+            import uvloop
+
             from moneymaker.monitor import run_monitor
 
-            asyncio.run(run_monitor(
+            uvloop.run(run_monitor(
                 args.scope, include=args.include, refresh_min=args.refresh_min,
                 duration_s=args.duration_s, log_dir=args.log_dir,
             ))

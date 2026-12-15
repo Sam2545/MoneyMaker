@@ -241,3 +241,47 @@ def test_silence_with_nothing_open_is_not_stale():
     assert mon.stale_feed(clock()) is None
     clock.advance(2)
     assert mon.stale_feed(clock()) is not None
+
+
+class SlowWS(FakeWS):
+    """A FakeWS that waits gap_s before each frame."""
+
+    def __init__(self, frames: list[dict], gap_s: float) -> None:
+        """Stores the frames and the wait between them."""
+        super().__init__(frames)
+        self.gap_s = gap_s
+
+    async def recv(self) -> str:
+        """Waits gap_s, then returns the next frame as FakeWS does."""
+        await asyncio.sleep(self.gap_s)
+        return await super().recv()
+
+
+def test_a_steady_feed_longer_than_the_silence_limit_is_kept(monkeypatch):
+    """Frames every 40 ms for 0.6 s should keep pushing a 0.2 s deadline forward, so the
+    connection is never dropped."""
+    delta = {"type": "orderbook_delta", "sid": 1,
+             "msg": {"market_ticker": ETH_K, "price_dollars": "0.40", "delta_fp": "1",
+                     "side": "yes"}}
+    frames = [SNAPSHOT] + [{**delta, "seq": 2 + i} for i in range(15)]
+    connects: list[int] = []
+
+    def connect(*_a, **_k):
+        connects.append(1)
+        return SlowWS(frames, 0.04)
+
+    monkeypatch.setattr(kalshi_client.websockets, "connect", connect)
+    client = kalshi_client.KalshiClient(Settings(_env_file=None, kalshi_ws_silence_s=0.2))
+    client.signer = SimpleNamespace(headers=lambda *a: {})
+
+    async def run():
+        books = client._stream_ws([ETH_K])
+        n = 0
+        async for _ in books:
+            n += 1
+            if n == 16:
+                break
+        await books.aclose()
+        return n
+
+    assert asyncio.run(run()) == 16 and connects == [1]
