@@ -932,20 +932,21 @@ def cents(x: float) -> str:
 
 def trade_blocks(db, since: datetime) -> list[list[str]]:
     """Returns three lines for each paper trade since since that filled a first leg, best net
-    first: when, class and Kalshi market; sides at average fill prices and the per-contract
-    edge after fees; contracts traded against those the books offered, and net against
-    expected. Unwinds and unhedged exposure add a note. The number is left as "#".
+    first: when, class and Kalshi market; the planned prices and the edge after fees the
+    signal promised (which the minimum-edge rule checked); sides at average fill prices and
+    the per-contract edge after fees; contracts traded against those the books offered, and
+    net against expected. Unwinds and unhedged exposure add a note. The number is left as "#".
     """
     import json
 
     rows = db.execute(
-        "SELECT started_at, kalshi_id, expected_net, locked_net, realized_loss, unhedged, "
-        "detail FROM paper_trades WHERE started_at >= ? AND status NOT IN ('refused', "
+        "SELECT started_at, kalshi_id, planned, expected_net, locked_net, realized_loss, "
+        "unhedged, detail FROM paper_trades WHERE started_at >= ? AND status NOT IN ('refused', "
         "'no_fill') ORDER BY locked_net - realized_loss DESC, started_at",
         (iso(since),),
     ).fetchall()
     out = []
-    for started, kalshi_id, expected, locked, loss, unhedged, raw in rows:
+    for started, kalshi_id, planned, expected, locked, loss, unhedged, raw in rows:
         d = json.loads(raw)
         legs = {d.get("first") or "polymarket_us": d["leg1"]}
         legs["kalshi" if "polymarket_us" in legs else "polymarket_us"] = d["leg2"]
@@ -973,9 +974,19 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
             notes += f" · unwound {unwound:g} ct -${loss:.2f}"
         if unhedged > 0:
             notes += f" · UNHEDGED ${unhedged:.2f}"
+        block = [f"#. {when:%H:%M} PT · {plan.get('horizon', '?')} · {kalshi_id}"]
+        try:
+            pk, pp = float(plan["kalshi"][1]), float(plan["pm"][1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            pk = pp = None
+        if pk is not None and pp is not None and planned:
+            block.append(f"   planned K-{ks} {cents(pk)} + PM-{ps} {cents(pp)} · "
+                         f"edge {cents(1 - pk - pp)} = {cents(expected / planned)}/ct "
+                         f"after fees")
         out.append([
-            f"#. {when:%H:%M} PT · {plan.get('horizon', '?')} · {kalshi_id}",
-            f"   K-{ks} {cents(price['kalshi'])} + PM-{ps} {cents(price['polymarket_us'])} · "
+            *block,
+            f"   filled K-{ks} {cents(price['kalshi'])} + PM-{ps} "
+            f"{cents(price['polymarket_us'])} · "
             f"edge {cents(gross)} - fees {cents(fee)} = {cents(gross - fee)}/ct",
             f"   {paired:g} ct ({avail_s} avail) · net {sign}${abs(net):.2f} "
             f"(exp {exp_sign}${abs(expected):.2f}){notes}",
