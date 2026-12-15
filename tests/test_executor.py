@@ -257,3 +257,53 @@ async def test_journal_records_trades_and_sums_losses(tmp_path):
     [(status, loss)] = db.execute("SELECT status, realized_loss FROM trades").fetchall()
     assert status == "unwound" and D(str(loss)) == r.realized_loss
     assert journal.loss_since(T0 - timedelta(hours=1)) == r.realized_loss
+
+
+def edge_executor(kalshi, pm, tmp_path, mode="edge"):
+    """Returns executor() with first_leg_limit set to mode."""
+    ex = executor(kalshi, pm, tmp_path)
+    ex.first_leg_limit = mode
+    return ex
+
+
+async def test_edge_limit_lets_the_first_leg_pay_up_to_the_minimum_edge(tmp_path):
+    """With first_leg_limit "edge", the first leg's limit should be the highest tick that still
+    leaves the minimum edge against the second leg's planned price, and be journaled."""
+    pm = FakeVenue(P, [ack(P, "4", "0.52", "0.10")])
+    kalshi = FakeVenue(K, [ack(K, "4", "0.40")])
+    r = await edge_executor(kalshi, pm, tmp_path).execute(plan(k_price="0.40"))
+    fees = FeeModel()
+    budget = D(1) - D("0.01") - (D("0.40") + fees.unrounded(KM, D("0.40"), D(1)))
+    limit = pm.sent[0].price
+    assert limit > D("0.50")
+    assert limit + fees.unrounded(PM, limit, D(1)) <= budget
+    nxt = limit + D("0.01")
+    assert nxt + fees.unrounded(PM, nxt, D(1)) > budget
+    assert r.status == "hedged" and r.summary()["leg1_limit"] == str(limit)
+
+
+async def test_planned_limit_is_the_default_and_not_journaled(tmp_path):
+    """By default the first leg should keep the plan's worst price, with no leg1_limit."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10")])
+    kalshi = FakeVenue(K, [ack(K, "4", "0.45")])
+    r = await executor(kalshi, pm, tmp_path).execute(plan())
+    assert pm.sent[0].price == D("0.50") and "leg1_limit" not in r.summary()
+
+
+async def test_edge_limit_never_goes_below_the_planned_price(tmp_path):
+    """When the planned price already uses up the edge budget, the limit should stay planned."""
+    pm = FakeVenue(P, [ack(P, "0", "0.56")])
+    kalshi = FakeVenue(K, [])
+    await edge_executor(kalshi, pm, tmp_path).execute(plan(p_price="0.56"))
+    assert pm.sent[0].price == D("0.56")
+
+
+async def test_no_fill_reason_carries_the_venue_note(tmp_path):
+    """A first leg that fills nothing should say why when the venue gave a note."""
+    from dataclasses import replace
+
+    pm = FakeVenue(P, [replace(ack(P, "0", "0.50"), note="best 0.52 (9 ct) beyond limit 0.50")])
+    r = await executor(FakeVenue(K, []), pm, tmp_path).execute(plan())
+    assert r.status == "no_fill"
+    assert r.reason == "first leg did not fill: best 0.52 (9 ct) beyond limit 0.50"
+    assert r.summary()["notes"] == {"leg1": "best 0.52 (9 ct) beyond limit 0.50"}

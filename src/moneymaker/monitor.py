@@ -938,7 +938,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
                                        max_venue_notional=budgets.total_budget))
     risk = RiskManager(limits, halt_path=Path("data/HALT.paper"))
     journal = TradeJournal(store.db, "paper_trades")
-    executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record)
+    executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record,
+                        first_leg_limit=settings.paper_first_leg_limit)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets)
     monitor.on_edge = trader.on_edge
     monitor.paper_active = True
@@ -946,7 +947,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     apply_probed_latency(monitor, trader, store.db, datetime.now(UTC))
     log.info("monitor.paper_trading", pm_latency_ms=settings.paper_pm_latency_ms,
              kalshi_latency_ms=settings.paper_kalshi_latency_ms,
-             cash=str(settings.paper_cash))
+             cash=str(settings.paper_cash), first_leg_limit=settings.paper_first_leg_limit)
     return trader
 
 

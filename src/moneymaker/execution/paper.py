@@ -75,6 +75,22 @@ def sell_levels(book: OrderBook, side: Side) -> list[tuple[Decimal, Decimal]]:
     return sorted(((ONE - p, s) for p, s in book.yes_asks.items()), reverse=True)
 
 
+def miss_note(levels: list[tuple[Decimal, Decimal]], req: OrderRequest, filled: Decimal,
+              want: Decimal) -> str:
+    """Returns why a simulated order filled less than wanted, for the trade journal.
+
+    It names the best own-side price against the limit when the book had moved past it, or
+    how much the levels within the limit held.
+    """
+    if not levels:
+        return "no offers" if req.action is Action.BUY else "no bids"
+    best, size = levels[0]
+    beyond = best > req.price if req.action is Action.BUY else best < req.price
+    if beyond:
+        return f"best {best} ({size} ct) beyond limit {req.price}"
+    return f"only {filled} of {want} ct within limit {req.price}"
+
+
 @dataclass
 class SimulatedVenue:
     """A venue that fills IOC orders against the live book as it is latency_s after sending.
@@ -121,6 +137,7 @@ class SimulatedVenue:
                 pieces.append((price, take))
                 left -= take
         filled = want - left
+        note = miss_note(levels, req, filled, want) if filled < want else ""
         if req.tif is TimeInForce.FOK and filled < req.contracts:
             pieces, filled = [], ZERO
         self.seq += 1
@@ -132,7 +149,7 @@ class SimulatedVenue:
         avg = notional / filled if filled else None
         return OrderAck(self.venue, order_id, req.client_order_id,
                         ack_status(req.tif, req.contracts, filled, ZERO), filled, ZERO, avg,
-                        fee if filled else None, datetime.now(UTC))
+                        fee if filled else None, datetime.now(UTC), note=note)
 
     def _book_fill(self, req: OrderRequest, filled: Decimal, notional: Decimal, fee: Decimal,
                    order_id: str) -> None:

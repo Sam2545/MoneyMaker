@@ -316,3 +316,41 @@ async def test_a_book_within_the_age_limit_trades(tmp_path):
     t.on_edge(pair(), live_edge(books), T0, signal)
     await t.drain()
     assert [r.status for r in t.results] == ["hedged"]
+
+
+async def test_a_missed_order_says_why():
+    """A simulated IOC that fills nothing should note the best price against its limit, and a
+    partial fill how much the levels within the limit held."""
+    v = sim(P, {"pm": book(P, "pm", "0.48", "0.52", size=10)})
+    a = await v.place_order(buy(P, "pm", Side.YES, 5, "0.50"))
+    assert a.filled == 0 and a.note == "best 0.52 (10 ct) beyond limit 0.50"
+    a = await v.place_order(buy(P, "pm", Side.YES, 8, "0.52"))
+    assert a.filled == D(5) and a.note == "only 5.0 of 8 ct within limit 0.52"
+    empty = OrderBook(P, "pm")
+    empty.replace([], [])
+    a = await sim(P, {"pm": empty}).place_order(buy(P, "pm", Side.YES, 5, "0.50"))
+    assert a.note == "no offers"
+
+
+@pytest.mark.parametrize(("mode", "status"), [("planned", "no_fill"), ("edge", "hedged")])
+async def test_edge_limit_fills_after_the_level_moves_a_cent(tmp_path, mode, status):
+    """When the PM level moves a cent during the delay but the pair still clears the minimum
+    edge, the planned limit should miss and the edge limit should fill and hedge."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+
+    async def move(_s):
+        books["pm"] = book(P, "pm", "0.49", "0.51")
+
+    venues = {K: sim(K, books), P: sim(P, books, sleep=move)}
+    lim = RiskLimits(allowed_statuses=frozenset({"auto_approved"}))
+    ex = Executor(dict(venues), FeeModel(), Treasury(), RiskManager(lim, tmp_path / "H"),
+                  first_leg_limit=mode)
+    t = AutoTrader(ex, lim, lambda: FeeModel(), venues)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    [r] = t.results
+    assert r.status == status
+    if mode == "planned":
+        assert r.reason.startswith("first leg did not fill: best 0.51")
+    else:
+        assert r.leg1.cost == D("0.51") * r.leg1.contracts and r.locked_net > 0
