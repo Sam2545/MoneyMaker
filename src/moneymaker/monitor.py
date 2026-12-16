@@ -16,6 +16,7 @@ from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import structlog
 
@@ -555,6 +556,9 @@ def entry_episodes(rows: Iterable[dict], age_s: float, since: datetime | None) -
 BookCallback = Callable[[str, OrderBook], None]
 
 
+PACIFIC = ZoneInfo("America/Los_Angeles")
+"""Trade lines show Pacific time on any machine; the server's clock runs on UTC."""
+
 BACKLOG_MAX_MS = 60_000.0
 """Feed lags above this are not a read backlog: Polymarket stamps a snapshot with the market's
 last trade time, which can be hours old in a quiet market. The stale-feed guard covers silence."""
@@ -1022,7 +1026,7 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
         plan = d.get("plan", {})
         ks, ps = (plan.get(k, ["?"])[0].upper() for k in ("kalshi", "pm"))
         gross = 1 - price["kalshi"] - price["polymarket_us"]
-        when = datetime.fromisoformat(started).astimezone()
+        when = datetime.fromisoformat(started).astimezone(PACIFIC)
         avail = d.get("available", {}).get("contracts")
         avail_s = "?" if avail is None else f"{round(avail, 1):g}"
         net = locked - loss
