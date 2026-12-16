@@ -629,6 +629,7 @@ async def cmd_latency_probe(orders: int) -> None:
     keep-alive running, both venues waiting at once; it is stored with the venue's row but not
     in its median.
     """
+    import statistics
     import time
     from datetime import UTC, datetime
     from decimal import Decimal
@@ -679,7 +680,9 @@ async def cmd_latency_probe(orders: int) -> None:
             idle_jobs[venue] = (row_id, market_id, side, time.monotonic())
             print(f"{venue.value} {market_id} {side.value}: {len(summary.rtts_ms)} orders, median "
                   f"{summary.median_ms:.1f} ms, mean {summary.mean_ms:.1f} ms, max "
-                  f"{max(summary.rtts_ms):.1f} ms -> paper {summary.paper_ms} ms")
+                  f"{max(summary.rtts_ms):.1f} ms -> paper {summary.paper_ms} ms"
+                  + (f"; cancel median {statistics.median(summary.cancels_ms):.1f} ms, max "
+                     f"{max(summary.cancels_ms):.1f} ms" if summary.cancels_ms else ""))
         if idle_jobs:
             print(f"waiting {IDLE_S:.0f} s idle (keep-alive on) for one more order per venue")
         results = await asyncio.gather(

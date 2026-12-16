@@ -19,7 +19,7 @@ import math
 import sqlite3
 import statistics
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -47,11 +47,16 @@ CREATE TABLE IF NOT EXISTS latency_probes (
     max_ms REAL NOT NULL,
     paper_ms INTEGER NOT NULL,
     idle_ms REAL,
-    idle_new_connection INTEGER
+    idle_new_connection INTEGER,
+    cancel_median_ms REAL,
+    cancel_mean_ms REAL,
+    cancel_max_ms REAL
 );
 CREATE INDEX IF NOT EXISTS latency_probes_at ON latency_probes (venue, at);
 """
-ADDED_COLUMNS = (("idle_ms", "REAL"), ("idle_new_connection", "INTEGER"))
+ADDED_COLUMNS = (("idle_ms", "REAL"), ("idle_new_connection", "INTEGER"),
+                 ("cancel_median_ms", "REAL"), ("cancel_mean_ms", "REAL"),
+                 ("cancel_max_ms", "REAL"))
 
 
 def ensure_schema(db: sqlite3.Connection) -> None:
@@ -71,11 +76,13 @@ def paper_ms(median_ms: float) -> int:
 
 @dataclass(frozen=True)
 class ProbeSummary:
-    """One venue's batch of timed orders."""
+    """One venue's batch of timed orders: placement round trips, and the cancels' round trips
+    kept apart (they never feed the median or paper_ms)."""
 
     venue: Venue
     market_id: str
     rtts_ms: list[float]
+    cancels_ms: list[float] = field(default_factory=list)
 
     @property
     def median_ms(self) -> float:
@@ -101,11 +108,15 @@ class IdleResult:
 def save(db: sqlite3.Connection, s: ProbeSummary, at: datetime) -> int:
     """Stores one summary row for s and returns its id."""
     ensure_schema(db)
+    c = s.cancels_ms
+    cancel = ((round(statistics.median(c), 1), round(statistics.fmean(c), 1), round(max(c), 1))
+              if c else (None, None, None))
     cur = db.execute("INSERT INTO latency_probes (at, venue, market_id, orders, median_ms, "
-                     "mean_ms, max_ms, paper_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     "mean_ms, max_ms, paper_ms, cancel_median_ms, cancel_mean_ms, "
+                     "cancel_max_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      (at.isoformat(timespec="milliseconds"), s.venue.value, s.market_id,
                       len(s.rtts_ms), round(s.median_ms, 1), round(s.mean_ms, 1),
-                      round(max(s.rtts_ms), 1), s.paper_ms))
+                      round(max(s.rtts_ms), 1), s.paper_ms, *cancel))
     db.commit()
     assert cur.lastrowid is not None
     return cur.lastrowid
@@ -192,9 +203,9 @@ async def pick_market(client, venue: Venue, ids: list[str], gap_s: float = 1.0,
 
 
 async def place_and_cancel(client, venue: Venue, market_id: str, side: Side,
-                           pause_s: float) -> tuple[float, bool]:
-    """Places one resting $0.01 buy of side, cancels it, and returns its round trip in ms and
-    whether the placement opened a new connection.
+                           pause_s: float) -> tuple[float, bool, float]:
+    """Places one resting $0.01 buy of side, cancels it, and returns its round trip in ms,
+    whether the placement opened a new connection, and the cancel's round trip in ms.
 
     A cancel that fails raises CancelFailed at once, naming the order to cancel by hand.
     """
@@ -207,27 +218,29 @@ async def place_and_cancel(client, venue: Venue, market_id: str, side: Side,
         ack, sample = await timed("order", lambda: client.place_order(req))
     await settle(pause_s)
     try:
-        await client.cancel_order(ack.order_id, market_id)
+        _, cancel = await timed("cancel", lambda: client.cancel_order(ack.order_id, market_id))
     except Exception as exc:
         raise CancelFailed(f"could not cancel {venue.value} order {ack.order_id} on "
                            f"{market_id}: {exc!r}; cancel it in the app") from exc
-    return sample.rtt_ms, bool(connects)
+    return sample.rtt_ms, bool(connects), cancel.rtt_ms
 
 
 async def probe_venue(client, venue: Venue, market_id: str, side: Side, orders: int,
                       pause_s: float = 0.5) -> ProbeSummary:
-    """Places and cancels orders resting $0.01 buys of side one at a time and times each placement.
+    """Places and cancels orders resting $0.01 buys of side one at a time, timing each placement
+    and, separately, each cancel.
 
     A cancel that fails raises CancelFailed at once, naming the order to cancel by hand.
     """
     from moneymaker.venue_checks import settle
 
-    rtts = []
+    rtts, cancels = [], []
     for _ in range(orders):
-        rtt, _new = await place_and_cancel(client, venue, market_id, side, pause_s)
+        rtt, _new, cancel_ms = await place_and_cancel(client, venue, market_id, side, pause_s)
         rtts.append(rtt)
+        cancels.append(cancel_ms)
         await settle(pause_s)
-    return ProbeSummary(venue, market_id, rtts)
+    return ProbeSummary(venue, market_id, rtts, cancels)
 
 
 async def idle_order(client, venue: Venue, market_id: str, side: Side, since: float,
@@ -239,5 +252,5 @@ async def idle_order(client, venue: Venue, market_id: str, side: Side, since: fl
     connection warm. A cancel that fails raises CancelFailed, as in probe_venue.
     """
     await asyncio.sleep(max(0.0, since + idle_s - time.monotonic()))
-    rtt, new = await place_and_cancel(client, venue, market_id, side, pause_s)
+    rtt, new, _cancel = await place_and_cancel(client, venue, market_id, side, pause_s)
     return IdleResult(rtt, new)
