@@ -281,6 +281,8 @@ class Monitor:
         self.paper_latency_probed: datetime | None = None
         self.started_at = clock()
         self.status_window = timedelta(hours=2)
+        self.entry_age_s: float | None = None
+        self.episodes_valid_since: datetime | None = None
 
     def _store_episode(self, episode: Episode) -> None:
         """Hands a closed episode to the close listeners, then writes it to the opportunities
@@ -533,10 +535,21 @@ class Monitor:
         start, end = local_day_bounds(at)
         rows = opportunities_between(db, iso(start), iso(end))
         summary = summarize(rows, start=iso(start), end=iso(end))
+        if self.entry_age_s is not None:
+            summary["entry_age_s"] = self.entry_age_s
+            summary["entry_episodes"] = entry_episodes(rows, self.entry_age_s,
+                                                       self.episodes_valid_since)
         paths = write_daily(summary, self.log_dir, start.astimezone().date().isoformat())
         with contextlib.suppress(OSError):
             write_status(self.status_path, status_lines(view, summary, at, db))
         return paths
+
+
+def entry_episodes(rows: Iterable[dict], age_s: float, since: datetime | None) -> int:
+    """Counts episodes that lasted at least age_s, the paper entry age, each one on its own
+    (not merged across gaps) and leaving out any that started before since."""
+    after = iso(since) if since is not None else ""
+    return sum(r["duration_s"] >= age_s and r["started_at"] >= after for r in rows)
 
 
 BookCallback = Callable[[str, OrderBook], None]
@@ -907,10 +920,14 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     else:
         view = StatusView.of(source)
         db = source.store.db if db is None else db
+    if "entry_age_s" in summary:
+        lasting = (f"{summary['entry_episodes']} lasting >= {summary['entry_age_s']:g} s "
+                   "(entry age)")
+    else:
+        lasting = f"{summary['filtered_episodes']} lasting >= {summary['min_seconds']:g} s"
     lines = [
         f"{iso(at)} pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
-        f"today: {summary['episodes']} episodes, {summary['filtered_episodes']} lasting "
-        f">= {summary['min_seconds']:g} s",
+        f"today: {summary['episodes']} episodes, {lasting}",
     ]
     if not view.paper_active:
         return lines
@@ -1167,7 +1184,7 @@ def attach_survival_engine(monitor: Monitor, settings: Settings, session_uid: st
         pm_latency_s=settings.survival_pm_latency_ms / 1000,
         kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000,
         fit_days=settings.survival_fit_days, min_at_risk=settings.survival_min_at_risk,
-        refit_min=settings.survival_refit_min)
+        refit_min=settings.survival_refit_min, valid_since=settings.episodes_valid_since)
     engine = SurvivalEngine(session_uid, settings.match_db_path,
                             TickWriter(settings.match_db_path), config)
     monitor.evaluate_listeners.append(engine.on_evaluate)
@@ -1284,6 +1301,8 @@ async def run_monitor(
                                                   lambda: datetime.now(UTC)))
                    if engine is not None else None)
     monitor.status_window = timedelta(hours=settings.notify_every_hours)
+    monitor.entry_age_s = settings.paper_min_signal_age_s
+    monitor.episodes_valid_since = settings.episodes_valid_since
     updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
@@ -1443,10 +1462,14 @@ async def run_monitor(
 def opportunities_report(
     store: MatchStore, hours: float, *, merge_gap_s: float = MERGE_GAP_S,
     min_seconds: float = MIN_SECONDS, show_all: bool = False,
+    valid_since: datetime | None = None,
 ) -> str:
-    """Returns the plain-text summary of episodes that started in the last hours."""
+    """Returns the plain-text summary of episodes that started in the last hours, and not
+    before valid_since."""
     end = datetime.now(UTC)
     start = end - timedelta(hours=hours)
+    if valid_since is not None and valid_since > start:
+        start = valid_since
     rows = store.opportunities_between(iso(start), iso(end + timedelta(seconds=1)))
     summary = summarize(
         rows, start=iso(start), end=iso(end), merge_gap_s=merge_gap_s,

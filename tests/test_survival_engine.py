@@ -77,6 +77,27 @@ def test_compute_fit_reads_closed_15min_episodes_and_open_ones(tmp_path):
                                        "opener:pm"}
 
 
+def test_compute_fit_leaves_out_episodes_before_valid_since(tmp_path):
+    """Episodes that started before valid_since were measured by a lagging monitor, so the fit
+    should skip them and start its stored window there."""
+    path = tmp_path / "v.db"
+    store = MatchStore(path)
+    base = {"kalshi_id": "K", "pm_id": "p", "label": "L", "max_cents_per_contract": 1.0,
+            "max_contracts": 5.0, "max_net": 0.05, "capital_at_max": 4.9, "updates": 2,
+            "asset": "btc", "open_cents": 1.5, "seconds_to_close": 100, "open_leg": "pm",
+            "horizon": "15min", "end_reason": "edge_gone", "censored": 0}
+    for i, hours in enumerate((30, 3, 1)):
+        store.add_opportunity(dict(base, started_at=iso(T0 - timedelta(hours=hours)),
+                                   ended_at=iso(T0), duration_s=0.5, episode_uid=f"e{i}"))
+    store.close()
+    cut = T0 - timedelta(hours=2)
+    new, rows = compute_fit(path, T0, EngineConfig(valid_since=cut), [], "s")
+    assert new.curves["all"].n == 1
+    assert {r[1][3] for r in rows} == {iso(cut)}
+    old, _ = compute_fit(path, T0, EngineConfig(valid_since=T0 - timedelta(days=30)), [], "s")
+    assert old.curves["all"].n == 3
+
+
 def engine_setup(tmp_path, durations, min_at_risk=30):
     """Returns a monitor with an engine holding a fit of durations, its clock and store."""
     path = tmp_path / "e.db"

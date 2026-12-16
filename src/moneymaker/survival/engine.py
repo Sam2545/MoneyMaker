@@ -62,6 +62,7 @@ class EngineConfig:
     refit_min: float = 60.0
     flush_s: float = 1.0
     sample_ages: tuple[float, ...] = SAMPLE_AGES
+    valid_since: datetime | None = None
 
     @property
     def horizons(self) -> tuple[float, float]:
@@ -131,9 +132,12 @@ def compute_fit(path: Path | str, now: datetime, config: EngineConfig,
                 ) -> tuple[Fit, list[tuple[str, tuple]]]:
     """Fits every stratum from the database at path; returns the fit and its rows to store.
 
-    open_now holds (age, strata) of episodes open at now, included as censored.
+    open_now holds (age, strata) of episodes open at now, included as censored. The window
+    is the last fit_days, starting no earlier than config.valid_since.
     """
     start = now - timedelta(days=config.fit_days)
+    if config.valid_since is not None and config.valid_since > start:
+        start = config.valid_since
     db = sqlite3.connect(str(path), timeout=5.0)
     try:
         closed = load_durations(db, iso(start), iso(now))

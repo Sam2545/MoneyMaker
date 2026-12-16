@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -51,6 +52,11 @@ class Settings(BaseSettings):
     notify_every_hours: float = 2.0
     supabase_db_url: SecretStr | None = None
     survival_engine: Literal["off", "on", "alternate"] = "off"
+    # Episodes that started earlier are left out of survival fits, calibration and episode
+    # reports. Before update batching went live (Dec 15 22:20 UTC) the event loop fell up to
+    # seconds behind in bursts: episodes closed late and separate short edges merged into one
+    # long one, so durations past about 0.1 s are overstated. Empty uses all data.
+    episodes_valid_since: datetime | None = datetime(2026, 12, 15, 22, 20, tzinfo=UTC)
     survival_alternate_min: float = 60.0
     survival_book_depth: int = 5
     survival_max_age_s: float = 5.0

@@ -795,6 +795,23 @@ def test_summary_off_the_loop_writes_what_the_loop_would(tmp_path):
     assert "delay PM 55 / Kalshi 15 ms" in on_loop[0]
 
 
+def test_status_counts_episodes_lasting_the_entry_age():
+    """The ping should count single episodes lasting the paper entry age, not merged ones
+    lasting 2 s, and leave out episodes from before the valid-data cutoff."""
+    from moneymaker.monitor import entry_episodes, status_lines
+    from moneymaker.opportunities import iso
+
+    rows = [{"started_at": iso(T0 - timedelta(hours=h)), "duration_s": d}
+            for h, d in ((5, 3.0), (1, 0.3), (1, 0.25), (1, 0.1))]
+    assert entry_episodes(rows, 0.25, T0 - timedelta(hours=2)) == 2
+    assert entry_episodes(rows, 0.25, None) == 3
+    mon, _, _ = setup()
+    summary = {"episodes": 4, "filtered_episodes": 1, "min_seconds": 2.0,
+               "entry_age_s": 0.25, "entry_episodes": 2}
+    assert status_lines(mon, summary, T0)[1] == (
+        "today: 4 episodes, 2 lasting >= 0.25 s (entry age)")
+
+
 def test_status_lines_need_a_database_with_a_view():
     """A status view carries no database, so building the text from one without db should
     fail loudly rather than read the wrong store."""
