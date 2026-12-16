@@ -151,6 +151,24 @@ def test_idle_order_is_stored_but_not_in_the_median_or_paper_ms():
                       "FROM latency_probes").fetchone() == (3, 82.0, 84.0, 80, 310.0, 1)
 
 
+async def test_probe_venue_times_cancels_apart_from_placements(monkeypatch):
+    """Cancel round trips should be kept and stored, but never move the median or paper_ms."""
+    import moneymaker.venue_checks as vc
+    from moneymaker.venue_checks import LatencySample
+
+    async def fake_timed(kind, call, exchange_ts=None):
+        return await call(), LatencySample(kind, 40.0 if kind == "order" else 90.0)
+
+    monkeypatch.setattr(vc, "timed", fake_timed)
+    s = await probe_venue(FakeClient(), Venue.KALSHI, "k", Side.NO, 3, pause_s=0)
+    assert s.rtts_ms == [40.0] * 3 and s.cancels_ms == [90.0] * 3 and s.paper_ms == 40
+    db = sqlite3.connect(":memory:")
+    save(db, s, T0)
+    assert db.execute("SELECT median_ms, paper_ms, cancel_median_ms, cancel_mean_ms, "
+                      "cancel_max_ms FROM latency_probes").fetchone() == (40.0, 40, 90.0,
+                                                                          90.0, 90.0)
+
+
 def test_old_latency_table_gains_the_idle_columns():
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE latency_probes (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT "
@@ -159,8 +177,10 @@ def test_old_latency_table_gains_the_idle_columns():
                "paper_ms INTEGER NOT NULL)")
     save(db, ProbeSummary(Venue.KALSHI, "k", [80.0]), T0)
     cols = {r[1] for r in db.execute("PRAGMA table_info(latency_probes)")}
-    assert {"idle_ms", "idle_new_connection"} <= cols
-    assert db.execute("SELECT idle_ms FROM latency_probes").fetchone() == (None,)
+    assert {"idle_ms", "idle_new_connection", "cancel_median_ms", "cancel_mean_ms",
+            "cancel_max_ms"} <= cols
+    assert db.execute("SELECT idle_ms, cancel_median_ms FROM latency_probes").fetchone() == (
+        None, None)
 
 
 class CliClient(FakeClient):
