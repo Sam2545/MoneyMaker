@@ -664,9 +664,8 @@ def test_trade_list_shows_fills_edge_after_fees_and_depth():
     blocks = trade_blocks(store.db, T0 - timedelta(hours=2))
     assert len(blocks) == 2
     worst = blocks[1]
-    when = (T0 - timedelta(minutes=30)).astimezone()
     assert worst == [
-        f"#. {when:%H:%M} PT · hourly · KXETHD-26DEC1316-T1474.99",
+        "#. 03:30 PT · hourly · KXETHD-26DEC1316-T1474.99",
         "   planned K-YES 52¢ + PM-NO 41¢ · edge 7¢ = 2¢/ct after fees",
         "   filled K-YES 52¢ + PM-NO 41¢ · edge 7¢ - fees 4.75¢ = 2.25¢/ct",
         "   10 ct (31.5 avail) · net +$0.23 (exp +$0.20)",
