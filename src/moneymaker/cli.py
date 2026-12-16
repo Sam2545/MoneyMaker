@@ -473,7 +473,10 @@ def cmd_survival(days: float) -> None:
     try:
         fit_at, rows = latest_fit(store.db)
         print("\n".join(fit_lines(fit_at, rows, config.horizons, settings.survival_min_at_risk)))
-        since = iso(datetime.now(UTC) - timedelta(days=days))
+        start = datetime.now(UTC) - timedelta(days=days)
+        if settings.episodes_valid_since is not None:
+            start = max(start, settings.episodes_valid_since)
+        since = iso(start)
         for horizon in config.horizons:
             print()
             print("\n".join(calibration_lines(store.db, since, horizon)))
@@ -1053,11 +1056,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             from moneymaker.matching.store import MatchStore
             from moneymaker.monitor import opportunities_report
 
-            store = MatchStore(get_settings().match_db_path)
+            settings = get_settings()
+            store = MatchStore(settings.match_db_path)
             try:
                 print(opportunities_report(
                     store, args.hours, merge_gap_s=args.merge_gap, min_seconds=args.min_seconds,
-                    show_all=args.show_all,
+                    show_all=args.show_all, valid_since=settings.episodes_valid_since,
                 ), end="")
             finally:
                 store.close()
