@@ -64,6 +64,29 @@ async def test_fills_use_the_book_as_it_is_after_the_delay():
     assert (ack.filled, ack.status) == (D(0), "canceled")
 
 
+async def test_orders_wait_a_drawn_probe_time_or_the_fixed_delay_without_samples():
+    """With probe samples each order should wait one of them, chosen at random; without
+    samples it should wait latency_s."""
+    import random
+
+    books = {"KX": book(K, "KX", "0.39", "0.40")}
+    slept = []
+
+    async def record(s):
+        slept.append(s)
+
+    samples = (0.040, 0.050, 0.110)
+    v = sim(K, books, sleep=record, latency_s=0.02, latency_samples_s=samples,
+            rng=random.Random(7))
+    for _ in range(40):
+        await v.place_order(buy(K, "KX", Side.YES, 1, "0.41"))
+    assert set(slept) == set(samples)
+    slept.clear()
+    await sim(K, books, sleep=record, latency_s=0.02).place_order(
+        buy(K, "KX", Side.YES, 1, "0.41"))
+    assert slept == [0.02]
+
+
 async def test_fills_take_half_of_each_level_within_the_limit_and_charge_fees():
     """Each level should fill at most half its size, never past the limit price."""
     b = OrderBook(K, "KX")

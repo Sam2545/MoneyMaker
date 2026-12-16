@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -93,7 +94,8 @@ def miss_note(levels: list[tuple[Decimal, Decimal]], req: OrderRequest, filled: 
 
 @dataclass
 class SimulatedVenue:
-    """A venue that fills IOC orders against the live book as it is latency_s after sending.
+    """A venue that fills IOC orders against the live book as it is a delay after sending: a
+    random draw from latency_samples_s when there are any, otherwise latency_s.
 
     Each level fills at most depth_fraction of its visible size, fees come from the shared fee
     model, and cash and positions are tracked locally. Nothing is sent to any exchange.
@@ -104,6 +106,8 @@ class SimulatedVenue:
     markets: MarketLookup
     fees: Callable[[], FeeModel]
     latency_s: float = 0.3
+    latency_samples_s: tuple[float, ...] = ()
+    rng: random.Random = field(default_factory=random.Random)
     depth_fraction: Decimal = Decimal("0.5")
     cash: Decimal = Decimal(1000)
     sleep: Callable[[float], object] = asyncio.sleep
@@ -114,10 +118,10 @@ class SimulatedVenue:
     seq: int = 0
 
     async def place_order(self, req: OrderRequest) -> OrderAck:
-        """Waits latency_s, then fills req against the book at that moment."""
+        """Waits one delay, then fills req against the book at that moment."""
         if req.tif is TimeInForce.GTC:
             raise OrderRejected("the simulator only fills IOC and FOK orders")
-        await self.sleep(self.latency_s)
+        await self.sleep(self.delay_s())
         book = self.books(self.venue, req.market_id)
         market = self.markets(self.venue, req.market_id)
         if book is None or not book.synced or market is None:
@@ -150,6 +154,12 @@ class SimulatedVenue:
         return OrderAck(self.venue, order_id, req.client_order_id,
                         ack_status(req.tif, req.contracts, filled, ZERO), filled, ZERO, avg,
                         fee if filled else None, datetime.now(UTC), note=note)
+
+    def delay_s(self) -> float:
+        """Returns this order's delay: a random recent probe time, or latency_s without any."""
+        if self.latency_samples_s:
+            return self.rng.choice(self.latency_samples_s)
+        return self.latency_s
 
     def _book_fill(self, req: OrderRequest, filled: Decimal, notional: Decimal, fee: Decimal,
                    order_id: str) -> None:
