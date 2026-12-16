@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     auto_trading: Literal["off", "paper"] = "off"
     paper_pm_latency_ms: float = 200.0
     paper_kalshi_latency_ms: float = 100.0
+    # sampled: each simulated order waits a random placement time from the last few hours of
+    # latency probes, so some trades see the slow tail; median: every order waits the newest
+    # probe's median. Either falls back to the settings above with no recent probe.
+    paper_latency_mode: Literal["sampled", "median"] = "sampled"
     paper_cash: Decimal = Decimal(1000)
     paper_min_signal_age_s: float = 2.0
     paper_max_book_age_s: float = 10.0

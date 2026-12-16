@@ -15,6 +15,7 @@ idle_new_connection). It never feeds the median or paper_ms.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import sqlite3
 import statistics
@@ -50,13 +51,16 @@ CREATE TABLE IF NOT EXISTS latency_probes (
     idle_new_connection INTEGER,
     cancel_median_ms REAL,
     cancel_mean_ms REAL,
-    cancel_max_ms REAL
+    cancel_max_ms REAL,
+    samples_ms TEXT
 );
 CREATE INDEX IF NOT EXISTS latency_probes_at ON latency_probes (venue, at);
 """
 ADDED_COLUMNS = (("idle_ms", "REAL"), ("idle_new_connection", "INTEGER"),
                  ("cancel_median_ms", "REAL"), ("cancel_mean_ms", "REAL"),
-                 ("cancel_max_ms", "REAL"))
+                 ("cancel_max_ms", "REAL"), ("samples_ms", "TEXT"))
+MIN_SAMPLES = 10
+"""Fewer recent placement times than this and the paper trader keeps the median delay."""
 
 
 def ensure_schema(db: sqlite3.Connection) -> None:
@@ -111,12 +115,13 @@ def save(db: sqlite3.Connection, s: ProbeSummary, at: datetime) -> int:
     c = s.cancels_ms
     cancel = ((round(statistics.median(c), 1), round(statistics.fmean(c), 1), round(max(c), 1))
               if c else (None, None, None))
+    samples = json.dumps([round(x, 1) for x in s.rtts_ms])
     cur = db.execute("INSERT INTO latency_probes (at, venue, market_id, orders, median_ms, "
                      "mean_ms, max_ms, paper_ms, cancel_median_ms, cancel_mean_ms, "
-                     "cancel_max_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     "cancel_max_ms, samples_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      (at.isoformat(timespec="milliseconds"), s.venue.value, s.market_id,
                       len(s.rtts_ms), round(s.median_ms, 1), round(s.mean_ms, 1),
-                      round(max(s.rtts_ms), 1), s.paper_ms, *cancel))
+                      round(max(s.rtts_ms), 1), s.paper_ms, *cancel, samples))
     db.commit()
     assert cur.lastrowid is not None
     return cur.lastrowid
@@ -142,6 +147,21 @@ def latest_paper_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, tuple[
         "latency_probes q WHERE q.venue = p.venue) AND at >= ?",
         ((now - MAX_AGE).isoformat(timespec="milliseconds"),)).fetchall()
     return {Venue(v): (int(ms), datetime.fromisoformat(at)) for v, ms, at in rows}
+
+
+def recent_samples_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, list[float]]:
+    """Returns each venue's placement round trips from its probes within MAX_AGE, oldest run
+    first; venues with fewer than MIN_SAMPLES are left out."""
+    ensure_schema(db)
+    out: dict[Venue, list[float]] = {}
+    for venue, raw in db.execute(
+            "SELECT venue, samples_ms FROM latency_probes WHERE at >= ? AND samples_ms IS NOT "
+            "NULL ORDER BY at", ((now - MAX_AGE).isoformat(timespec="milliseconds"),)):
+        try:
+            out.setdefault(Venue(venue), []).extend(float(x) for x in json.loads(raw))
+        except (ValueError, TypeError):
+            continue
+    return {v: xs for v, xs in out.items() if len(xs) >= MIN_SAMPLES}
 
 
 def last_markets(db: sqlite3.Connection) -> dict[Venue, str]:

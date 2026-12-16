@@ -169,6 +169,21 @@ async def test_probe_venue_times_cancels_apart_from_placements(monkeypatch):
                                                                           90.0, 90.0)
 
 
+def test_recent_samples_pool_each_venues_recent_runs_and_skip_thin_or_old_ones():
+    """The paper trader's pool should hold every placement time from probes within MAX_AGE,
+    per venue, and leave out venues with too few times; cancels never join it."""
+    from moneymaker.latency_probe import recent_samples_ms
+
+    db = sqlite3.connect(":memory:")
+    save(db, ProbeSummary(Venue.POLYMARKET_US, "p", [999.0] * 10), T0 - timedelta(hours=7))
+    save(db, ProbeSummary(Venue.POLYMARKET_US, "p", [40.0] * 6, [20.0] * 6),
+         T0 - timedelta(hours=2))
+    save(db, ProbeSummary(Venue.POLYMARKET_US, "p", [60.0, 110.0, 45.0, 50.0]), T0)
+    save(db, ProbeSummary(Venue.KALSHI, "k", [17.0] * 3), T0)
+    pools = recent_samples_ms(db, T0)
+    assert pools == {Venue.POLYMARKET_US: [40.0] * 6 + [60.0, 110.0, 45.0, 50.0]}
+
+
 def test_old_latency_table_gains_the_idle_columns():
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE latency_probes (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT "
@@ -178,7 +193,7 @@ def test_old_latency_table_gains_the_idle_columns():
     save(db, ProbeSummary(Venue.KALSHI, "k", [80.0]), T0)
     cols = {r[1] for r in db.execute("PRAGMA table_info(latency_probes)")}
     assert {"idle_ms", "idle_new_connection", "cancel_median_ms", "cancel_mean_ms",
-            "cancel_max_ms"} <= cols
+            "cancel_max_ms", "samples_ms"} <= cols
     assert db.execute("SELECT idle_ms, cancel_median_ms FROM latency_probes").fetchone() == (
         None, None)
 

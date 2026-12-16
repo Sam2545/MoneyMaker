@@ -720,6 +720,31 @@ def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
         f" · delay PM 200 / Kalshi 125 ms (probed {now:%H:%M} UTC)")
 
 
+def test_paper_orders_draw_delays_from_recent_probes_unless_median_mode():
+    """With enough probe times each simulated venue should draw from them and the status line
+    should say so; median mode keeps one fixed delay."""
+    from moneymaker.config import Settings
+    from moneymaker.latency_probe import ProbeSummary, save
+    from moneymaker.monitor import apply_probed_latency, attach_paper_trader, status_lines
+
+    store = MatchStore(":memory:")
+    mon = Monitor(store, clock=Clock())
+    trader = attach_paper_trader(mon, store, Settings(_env_file=None))
+    now = datetime.now(UTC)
+    save(store.db, ProbeSummary(Venue.KALSHI, "k", [17.0] * 9 + [30.0]), now)
+    save(store.db, ProbeSummary(Venue.POLYMARKET_US, "p", [45.0] * 9 + [110.0]), now)
+    apply_probed_latency(mon, trader, store.db, now, sampled=False)
+    assert trader.sim[Venue.POLYMARKET_US].latency_samples_s == ()
+    apply_probed_latency(mon, trader, store.db, now)
+    assert trader.sim[Venue.POLYMARKET_US].latency_samples_s == (0.045,) * 9 + (0.11,)
+    assert trader.sim[Venue.KALSHI].latency_samples_s == (0.017,) * 9 + (0.03,)
+    summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
+               "filtered_total_net": 0.0}
+    assert status_lines(mon, summary, now)[2].endswith(
+        " · delay PM 45 / Kalshi 15 ms (median, each trade drawn from recent probes, "
+        f"probed {now:%H:%M} UTC)")
+
+
 def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path):
     """Paper trades should size to 10 contracts, $20 a pair and a $10 first leg; live keeps 5."""
     from moneymaker.execution.risk import RiskLimits
