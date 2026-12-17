@@ -701,6 +701,34 @@ def test_paper_trader_waits_each_venues_own_latency():
     assert trader.sim[Venue.KALSHI].latency_s == 0.1
 
 
+def test_shadow_paper_trader_gets_the_same_edges_with_its_own_age_and_journal(monkeypatch):
+    """The shadow trader should see every edge after the main one, enter at its own age, write
+    to paper_trades_shadow, and add one line to the status without changing the main lines."""
+    from moneymaker.config import Settings
+    from moneymaker.execution.paper import AutoTrader
+    from moneymaker.monitor import attach_paper_trader, status_lines
+
+    seen = []
+    monkeypatch.setattr(AutoTrader, "on_edge", lambda self, *a: seen.append((self, a)))
+    store = MatchStore(":memory:")
+    mon = Monitor(store, clock=Clock())
+    settings = Settings(_env_file=None, paper_min_signal_age_s=0.15,
+                        paper_shadow_min_signal_age_s=0.25)
+    main = attach_paper_trader(mon, store, settings)
+    shadow = attach_paper_trader(mon, store, settings, shadow=True)
+    assert main.limits.min_signal_age_s == 0.15 and shadow.limits.min_signal_age_s == 0.25
+    assert main.executor.journal.__self__.table == "paper_trades"
+    assert shadow.executor.journal.__self__.table == "paper_trades_shadow"
+    assert main.sim is not shadow.sim and main.budgets is not shadow.budgets
+    mon.on_edge("pair", "edge", "start", "now")
+    assert seen == [(main, ("pair", "edge", "start", "now")),
+                    (shadow, ("pair", "edge", "start", "now"))]
+    summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
+               "filtered_total_net": 0.0}
+    lines = status_lines(mon, summary, datetime.now(UTC))
+    assert lines[3] == "  shadow at 0.25 s entry: 0 traded · net $0.00 (expected $0.00)"
+
+
 def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
     from moneymaker.config import Settings
     from moneymaker.latency_probe import ProbeSummary, save

@@ -199,6 +199,14 @@ and $20 in hourly and 3 and $30 in daily and weekly, at least 60 s apart. Anythi
 reason and expected profit, so `trades --paper` shows per class what was traded, its net, and
 what the limits gave up (`execution/horizons.py`).
 
+To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
+default). A second paper trader then gets every edge right after the first and enters at that
+age instead, with its own simulated cash, budgets and caps, journal (`paper_trades_shadow`) and
+halt file (`data/HALT.shadow`). Simulated orders only read the books, so neither trader changes
+what the other fills. The status adds one `shadow at ... s entry` line with its trades and
+net since restart, and `trades --shadow --hours N` prints its full summary. Shadow trades are
+not settled or copied to Supabase; compare the two by journal net.
+
 `trades --paper` prints trades by status, net profit (locked on hedged contracts minus unwind
 losses) against what the signals expected, second-leg completion (the go-live bar is 90%) and
 median acknowledgement times.
