@@ -281,6 +281,7 @@ class Monitor:
         self.paper_latency_ms: dict[Venue, float] = {}
         self.paper_latency_probed: datetime | None = None
         self.paper_latency_sampled = False
+        self.shadow_age_s: float | None = None
         self.started_at = clock()
         self.status_window = timedelta(hours=2)
         self.entry_age_s: float | None = None
@@ -697,7 +698,7 @@ class Streams:
                 await task
 
 
-HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"))
+HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"), Path("data/HALT.shadow"))
 VENUE_NAMES = {"kalshi": "Kalshi", "pm": "Polymarket US"}
 FEED_ALERT_AFTER_S = 30.0
 FEED_ALERT_GAP_S = 600.0
@@ -752,7 +753,8 @@ class PhoneUpdates:
             if path.exists() and path not in self.alerted:
                 self.alerted.add(path)
                 reason = path.read_text().strip() or "no reason given"
-                kind = "Paper trading" if path.suffix == ".paper" else "Trading"
+                kind = {".paper": "Paper trading", ".shadow": "Shadow paper trading"}.get(
+                    path.suffix, "Trading")
                 self._send(f"MoneyMaker: {kind} halted", reason, tags="rotating_light",
                            urgent=True)
             elif not path.exists():
@@ -897,6 +899,7 @@ class StatusView:
     paper_latency_probed: datetime | None
     status_window: timedelta
     paper_latency_sampled: bool = False
+    shadow_age_s: float | None = None
 
     @classmethod
     def of(cls, monitor: Monitor) -> StatusView:
@@ -904,7 +907,7 @@ class StatusView:
         return cls(len(monitor.pairs), monitor.synced_books(), len(monitor.books),
                    monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
                    monitor.paper_latency_probed, monitor.status_window,
-                   monitor.paper_latency_sampled)
+                   monitor.paper_latency_sampled, monitor.shadow_age_s)
 
 
 def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
@@ -951,6 +954,11 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     lines.append(f"since restart {view.started_at:%b %d %H:%M} UTC: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
                  f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
+    if view.shadow_age_s:
+        sh = summarize_trades(db, "paper_trades_shadow", view.started_at)
+        sh_traded = sh["trades"] - sh["by_status"].get("refused", 0)
+        lines.append(f"  shadow at {view.shadow_age_s:g} s entry: {sh_traded} traded · net "
+                     f"${sh['net']:,.2f} (expected ${sh['expected_net']:,.2f})")
     hours = view.status_window.total_seconds() / 3600
     w = summarize_trades(db, "paper_trades", at - view.status_window)
     w_traded = w["trades"] - w["by_status"].get("refused", 0)
@@ -1126,11 +1134,16 @@ def apply_probed_latency(monitor: Monitor, trader, db, now: datetime,
     monitor.paper_latency_probed = min((at for _, at in probed.values()), default=None)
 
 
-def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings):
+def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings, *,
+                        shadow: bool = False):
     """Connects a paper AutoTrader to the monitor's live edges and books.
 
     Simulated fills use the monitor's books after that venue's paper latency, trades go to the
     paper_trades table, and paper halts use data/HALT.paper so they never block live trading.
+    With shadow, the trader enters at PAPER_SHADOW_MIN_SIGNAL_AGE_S instead and has its own
+    simulated cash, budgets, journal (paper_trades_shadow) and halt file (data/HALT.shadow);
+    it receives the same edges after the main trader and leaves the monitor's paper status
+    alone. Simulated orders only read the books, so neither trader changes what the other fills.
     """
     from moneymaker.execution.executor import Executor
     from moneymaker.execution.horizons import HorizonBudgets
@@ -1140,7 +1153,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     from moneymaker.treasury import Treasury, TreasuryConfig
 
     limits = RiskLimits(allowed_statuses=frozenset({"approved_equivalent", "auto_approved"}),
-                        min_signal_age_s=settings.paper_min_signal_age_s,
+                        min_signal_age_s=(settings.paper_shadow_min_signal_age_s if shadow
+                                          else settings.paper_min_signal_age_s),
                         max_book_age_s=settings.paper_max_book_age_s or None,
                         max_contracts=PAPER_MAX_CONTRACTS,
                         max_pair_notional=PAPER_MAX_PAIR_NOTIONAL,
@@ -1154,8 +1168,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     budgets = HorizonBudgets()
     treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
                                        max_venue_notional=budgets.total_budget))
-    risk = RiskManager(limits, halt_path=Path("data/HALT.paper"))
-    journal = TradeJournal(store.db, "paper_trades")
+    risk = RiskManager(limits, halt_path=Path("data/HALT.shadow" if shadow else "data/HALT.paper"))
+    journal = TradeJournal(store.db, "paper_trades_shadow" if shadow else "paper_trades")
     executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record,
                         first_leg_limit=settings.paper_first_leg_limit)
     lag_limits = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_feed_lag_ms),
@@ -1163,6 +1177,24 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
                         behind=lambda: monitor.behind(lag_limits),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
+    if shadow:
+        main = monitor.on_edge
+
+        def both(pair, edge, started_at, now) -> None:
+            """Gives the edge to the main trader, then the shadow, each failing on its own."""
+            if main is not None:
+                try:
+                    main(pair, edge, started_at, now)
+                except Exception as exc:
+                    log.warning("monitor.on_edge_failed", pair=pair.key, error=repr(exc)[:200])
+            trader.on_edge(pair, edge, started_at, now)
+
+        monitor.on_edge = both
+        apply_probed_latency(monitor, trader, store.db, datetime.now(UTC),
+                             settings.paper_latency_mode == "sampled")
+        monitor.shadow_age_s = limits.min_signal_age_s
+        log.info("monitor.paper_shadow", min_signal_age_s=limits.min_signal_age_s)
+        return trader
     monitor.on_edge = trader.on_edge
     monitor.paper_active = True
     monitor.paper_latency_ms = {v: s.latency_s * 1000 for v, s in sim.items()}
@@ -1305,6 +1337,8 @@ async def run_monitor(
         engine = attach_survival_engine(monitor, settings, session_uid)
     paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
         else None
+    shadow = (attach_paper_trader(monitor, store, settings, shadow=True)
+              if paper is not None and settings.paper_shadow_min_signal_age_s > 0 else None)
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
@@ -1360,8 +1394,10 @@ async def run_monitor(
         except Exception as exc:
             log.warning("monitor.refresh_failed", error=repr(exc)[:300])
         if paper is not None:
-            apply_probed_latency(monitor, paper, store.db, datetime.now(UTC),
-                                 settings.paper_latency_mode == "sampled")
+            for trader in (paper, shadow):
+                if trader is not None:
+                    apply_probed_latency(monitor, trader, store.db, datetime.now(UTC),
+                                         settings.paper_latency_mode == "sampled")
             try:
                 from moneymaker.execution.settlement import settle_paper
 
@@ -1461,8 +1497,9 @@ async def run_monitor(
             await probe_task
         await updates.close()
         await streams.stop_all()
-        if paper is not None:
-            await paper.drain()
+        for trader in (paper, shadow):
+            if trader is not None:
+                await trader.drain()
         monitor.tracker.close_all(datetime.now(UTC))
         for task in (recorder_task, engine_task):
             if task is not None:

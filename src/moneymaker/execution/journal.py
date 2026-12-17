@@ -25,14 +25,14 @@ CREATE TABLE IF NOT EXISTS {table} (
 );
 CREATE INDEX IF NOT EXISTS {table}_started ON {table} (started_at);
 """
-TABLES = ("trades", "paper_trades")
+TABLES = ("trades", "paper_trades", "paper_trades_shadow")
 
 
 class TradeJournal:
     """Stores every pair trade in the trades (or paper_trades) table of the match database."""
 
     def __init__(self, db: sqlite3.Connection, table: str = "trades") -> None:
-        """Creates table on db if needed; table is trades or paper_trades."""
+        """Creates table on db if needed; table is one of TABLES."""
         if table not in TABLES:
             raise ValueError(f"unknown trade table {table}")
         self.db, self.table = db, table

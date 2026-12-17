@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     paper_latency_mode: Literal["sampled", "median"] = "sampled"
     paper_cash: Decimal = Decimal(1000)
     paper_min_signal_age_s: float = 2.0
+    # A second paper trader with its own entry age, run beside the first on the same signals
+    # and books so two ages can be compared; it journals to paper_trades_shadow and halts with
+    # data/HALT.shadow. 0 turns it off.
+    paper_shadow_min_signal_age_s: float = 0.0
     paper_max_book_age_s: float = 10.0
     paper_first_leg_limit: Literal["planned", "edge"] = "planned"
     # Paper trades are refused while a venue's newest message was read more than this long

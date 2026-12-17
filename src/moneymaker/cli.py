@@ -514,7 +514,7 @@ def cmd_survival_storage(days: float) -> None:
         store.close()
 
 
-def cmd_trades(paper: bool, hours: float) -> None:
+def cmd_trades(paper: bool, hours: float, shadow: bool = False) -> None:
     """Prints trade counts, money and fill quality from the live or paper journal."""
     from datetime import UTC, datetime, timedelta
 
@@ -522,7 +522,7 @@ def cmd_trades(paper: bool, hours: float) -> None:
     from moneymaker.execution.journal import summarize_trades
     from moneymaker.matching.store import MatchStore
 
-    table = "paper_trades" if paper else "trades"
+    table = "paper_trades_shadow" if shadow else "paper_trades" if paper else "trades"
     store = MatchStore(get_settings().match_db_path)
     s = summarize_trades(store.db, table, datetime.now(UTC) - timedelta(hours=hours))
     print(f"{table}, last {hours:g} h: {s['trades']} trades · "
@@ -917,6 +917,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     p = sub.add_parser("trades", help="summarize live or paper trades")
     p.add_argument("--paper", action="store_true", help="read the paper_trades table")
+    p.add_argument("--shadow", action="store_true",
+                   help="read the shadow paper trader's table (paper_trades_shadow)")
     p.add_argument("--hours", type=float, default=24)
 
     p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
@@ -1014,7 +1016,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "notify-test":
             asyncio.run(cmd_notify_test())
         elif args.cmd == "trades":
-            cmd_trades(args.paper, args.hours)
+            cmd_trades(args.paper, args.hours, args.shadow)
         elif args.cmd == "halt":
             asyncio.run(cmd_halt(args.reason))
         elif args.cmd == "resume":
