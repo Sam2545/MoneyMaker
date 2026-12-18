@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     paper_max_kalshi_feed_lag_ms: float = 150.0
     paper_max_pm_feed_lag_ms: float = 400.0
     paper_max_start_delay_ms: float = 100.0
+    # Paper trades are also refused while a venue has sent no book update for this long (0
+    # turns a check off): a stalled feed sends nothing, so the lag check above cannot see it.
+    # PM's longest normal pause is about 200-500 ms a minute on the server.
+    paper_max_pm_silence_ms: float = 500.0
+    paper_max_kalshi_silence_ms: float = 0.0
     ntfy_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0

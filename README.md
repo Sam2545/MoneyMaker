@@ -199,6 +199,12 @@ and $20 in hourly and 3 and $30 in daily and weekly, at least 60 s apart. Anythi
 reason and expected profit, so `trades --paper` shows per class what was traded, its net, and
 what the limits gave up (`execution/horizons.py`).
 
+Paper trades are refused while either feed is behind: its newest message was read more than
+`PAPER_MAX_PM_FEED_LAG_MS` / `PAPER_MAX_KALSHI_FEED_LAG_MS` after the exchange stamped it, or
+it has sent no book update for `PAPER_MAX_PM_SILENCE_MS` (default 500) /
+`PAPER_MAX_KALSHI_SILENCE_MS` (default 0, off). A stalled feed sends nothing, so its last
+message still looks on time; only the silence check catches it before the backlog arrives.
+
 To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
 default). A second paper trader then gets every edge right after the first and enters at that
 age instead, with its own simulated cash, budgets and caps, journal (`paper_trades_shadow`) and
