@@ -1019,6 +1019,25 @@ def test_behind_names_a_feed_read_past_its_limit():
     assert mon.behind({"pm": 400}) is None
 
 
+def test_behind_names_a_feed_silent_past_its_limit():
+    """A feed that has sent nothing for longer than its silence limit should be named even
+    though its last message arrived on time; the lag check comes first."""
+    mon, clock, _ = setup()
+    assert mon.behind({}, {"pm": 500}) is None
+    b = pm_book("0.50")
+    b.updated_ts = b.exchange_ts = clock.now
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) is None
+    clock.now += timedelta(milliseconds=400)
+    assert mon.behind({"pm": 250}, {"pm": 500}) is None
+    clock.now += timedelta(milliseconds=1500)
+    assert mon.behind({"pm": 250}, {"pm": 500}) == "pm feed silent 1,900 ms (limit 500 ms)"
+    assert mon.behind({"pm": 250}) is None
+    assert mon.behind({}, {"kalshi": 500}) is None
+    mon.last_feed_lag_ms["pm"] = 300.0
+    assert mon.behind({"pm": 250}, {"pm": 500}) == "pm feed 300 ms behind (limit 250 ms)"
+
+
 def test_an_old_trade_time_on_a_snapshot_is_not_a_backlog():
     """A PM snapshot stamped with an hours-old last trade should not mark the feed behind,
     while a lag of a second should."""

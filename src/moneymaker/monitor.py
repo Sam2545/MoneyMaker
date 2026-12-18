@@ -458,17 +458,29 @@ class Monitor:
         for venue in venues:
             self.venue_seen.setdefault(venue, now + timedelta(seconds=grace_s))
 
-    def behind(self, limits_ms: dict[str, float]) -> str | None:
+    def behind(self, limits_ms: dict[str, float],
+               silence_ms: dict[str, float] | None = None) -> str | None:
         """Returns why the monitor is behind a venue's feed, or None when it is current.
 
         A venue is behind when its newest message was processed more than its limit after the
-        exchange stamped it, as when a burst of buffered messages is still being read. Venues
-        without a limit are not checked.
+        exchange stamped it, as when a burst of buffered messages is still being read, or when
+        it has sent no book update for longer than its silence_ms limit. A stalled feed sends
+        nothing, so its last message still looks on time and only the silence check catches
+        it. Venues without a limit are not checked.
         """
         for venue, limit in limits_ms.items():
             lag = self.last_feed_lag_ms.get(venue)
             if lag is not None and lag > limit:
                 return f"{venue} feed {lag:,.0f} ms behind (limit {limit:g} ms)"
+        if silence_ms:
+            now = self.clock()
+            for venue, limit in silence_ms.items():
+                last = self.last_book_at.get(venue)
+                if last is None:
+                    continue
+                quiet = (now - last).total_seconds() * 1000
+                if quiet > limit:
+                    return f"{venue} feed silent {quiet:,.0f} ms (limit {limit:g} ms)"
         return None
 
     def stale_feed(self, now: datetime) -> str | None:
@@ -1174,8 +1186,10 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
                         first_leg_limit=settings.paper_first_leg_limit)
     lag_limits = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_feed_lag_ms),
                                        ("pm", settings.paper_max_pm_feed_lag_ms)) if ms}
+    silence = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_silence_ms),
+                                    ("pm", settings.paper_max_pm_silence_ms)) if ms}
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
-                        behind=lambda: monitor.behind(lag_limits),
+                        behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
     if shadow:
         main = monitor.on_edge
@@ -1203,7 +1217,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     log.info("monitor.paper_trading", pm_latency_ms=settings.paper_pm_latency_ms,
              kalshi_latency_ms=settings.paper_kalshi_latency_ms,
              cash=str(settings.paper_cash), first_leg_limit=settings.paper_first_leg_limit,
-             max_feed_lag_ms=lag_limits, max_start_delay_ms=settings.paper_max_start_delay_ms)
+             max_feed_lag_ms=lag_limits, max_silence_ms=silence,
+             max_start_delay_ms=settings.paper_max_start_delay_ms)
     return trader
 
 
