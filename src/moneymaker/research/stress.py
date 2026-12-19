@@ -13,6 +13,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
+from moneymaker.research import feedgate
 from moneymaker.research.latency import Latencies, LatencyModel, ProbeRuns, quantile
 from moneymaker.research.replay import EdgeCache, EpisodeResult, ExecParams, RunConfig, run
 from moneymaker.research.runs import LATE_S, TRADED, recorded_hours, tape_lags, totals
@@ -42,10 +43,12 @@ class Scenario:
     lag_q: float = 0.5
     exec_changes: tuple[tuple[str, object], ...] = ()
     fee_scale: float = 1.0
+    feed_gate: bool = True
 
 
 SCENARIOS = (
     Scenario("base (probe latency, median feed lag)"),
+    Scenario("feed gate off", feed_gate=False),
     Scenario("probe p90 latency", latency="p90"),
     Scenario("probe p99 latency", latency="p99"),
     Scenario("cold connection", latency="idle"),
@@ -80,6 +83,7 @@ def scenario_row(results: list[EpisodeResult], hours: float) -> dict:
     traded = t["traded"] or 1
     return {"per_day": t["net"] * 24 / hours if hours else 0.0, "trades": t["traded"],
             "hedged_pct": 100 * t["hedged"] / traded, "one_sided": t["one_sided"],
+            "feed_behind": t["feed_behind"],
             "unwind_loss": t["unwind_loss"], "worst_trade": min(profits, default=0.0)}
 
 
@@ -135,14 +139,16 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, float
     episodes = load_episodes(db, since, until)
     probes = ProbeRuns.load(db)
     hours = recorded_hours(db, since, until)
-    lags = {q: tape_lags(episodes, q) for q in {s.lag_q for s in SCENARIOS} | {0.5}}
+    gate = feedgate.build(episodes, feedgate.GateLimits.from_settings())
+    lags = {(q, g): tape_lags(episodes, q, gate if g else None)
+            for q in {s.lag_q for s in SCENARIOS} | {0.5} for g in (True, False)}
     table: dict[str, dict[str, dict]] = {}
     extras: dict[str, dict] = {}
     for label, age in ages.items():
         table[label] = {}
         for sc in SCENARIOS:
             eps = scale_fees(episodes, sc.fee_scale)
-            lag_pm, lag_k = lags[sc.lag_q]
+            lag_pm, lag_k = lags[(sc.lag_q, sc.feed_gate)]
             try:
                 lat = Latencies(LatencyModel.parse(sc.latency), probes, ts(since), ts(until))
             except ValueError as exc:
@@ -150,18 +156,19 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, float
                 continue
             params = replace(ExecParams(), **dict(sc.exec_changes))
             results = run(eps, FixedAge(age, params), lat.draw,
-                          RunConfig("lagged", lag_pm, lag_k, max(age, 1.0), seed))
+                          RunConfig("lagged", lag_pm, lag_k, max(age, 1.0), seed,
+                                    gate if sc.feed_gate else None))
             table[label][sc.name] = scenario_row(results, hours)
             if sc is SCENARIOS[0]:
                 extras[label] = {**worst_periods(results), "peak_capital": peak_capital(results)}
-        lag_pm, lag_k = lags[0.5]
+        lag_pm, lag_k = lags[(0.5, True)]
         k_ms = quantile(probes.samples("kalshi", ts(since), ts(until)), 0.5) * 1000
         cache = EdgeCache()
         breakeven = None
         for pm_ms in BREAKEVEN_PM_MS:
             lat = Latencies(LatencyModel.parse(f"{pm_ms},{k_ms}"), probes, ts(since), ts(until))
             results = run(episodes, FixedAge(age), lat.draw,
-                          RunConfig("lagged", lag_pm, lag_k, max(age, 1.0), seed), cache)
+                          RunConfig("lagged", lag_pm, lag_k, max(age, 1.0), seed, gate), cache)
             if scenario_row(results, hours)["per_day"] > 0:
                 breakeven = pm_ms
         extras.setdefault(label, {})["breakeven_pm_ms"] = breakeven
@@ -187,14 +194,14 @@ def summary_lines(r: StressResult) -> list[str]:
     for label, age in r.ages.items():
         lines.append(f"-- {label}: entry at {age:.2f} s")
         lines.append(f"{'scenario':<36}{'$/day':>8}{'trades':>8}{'hedged':>8}{'1-sided':>8}"
-                     f"{'worst $':>9}")
+                     f"{'worst $':>9}{'held':>6}")
         for name, row in r.table[label].items():
             if "error" in row:
                 lines.append(f"{name:<36}  {row['error']}")
                 continue
             lines.append(f"{name:<36}{row['per_day']:8.2f}{row['trades']:8.0f}"
                          f"{row['hedged_pct']:7.0f}%{row['one_sided']:8.0f}"
-                         f"{row['worst_trade']:9.2f}")
+                         f"{row['worst_trade']:9.2f}{row.get('feed_behind', 0):6.0f}")
         x = r.extras.get(label, {})
         be = x.get("breakeven_pm_ms")
         lines.append(f"worst day {x.get('worst_day')} ${x.get('worst_day_net', 0):.2f}, worst hour "

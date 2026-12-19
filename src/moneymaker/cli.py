@@ -594,7 +594,8 @@ def cmd_replay(args) -> None:
         rr = replay_window(db, strategy, since=since, until=until,
                            latency=LatencyModel.parse(args.latency), fill_model=args.fill_model,
                            lag_q=int(args.fill_lag[1:]) / 100, max_age=args.max_age,
-                           seed=args.seed, check=not args.no_check)
+                           seed=args.seed, check=not args.no_check,
+                           feed_gate=not args.no_feed_gate)
         print("\n".join(summary_lines(rr, strategy)))
         if not args.no_save:
             print(f"stored as replay run {save(db, rr, strategy)}")
@@ -648,7 +649,8 @@ def cmd_research_search(args) -> None:
     since, until = research_window(args.days)
     smooth = args.smooth if args.smooth is not None else s.research_smooth_s
     cfg = search.SearchConfig(smooth_s=smooth, bootstrap=args.bootstrap or s.research_bootstrap,
-                              include_late=args.include_late, latency=args.latency)
+                              include_late=args.include_late, latency=args.latency,
+                              feed_gate=not args.no_feed_gate)
     db = sqlite3.connect(s.research_db, timeout=60)
     try:
         r = search.search(db, since, until, cfg, current=args.current)
@@ -694,6 +696,7 @@ def cmd_research_nightly() -> None:
         ("survival", lambda: cmd_research_survival(None)),
         ("search", lambda: cmd_research_search(SimpleNamespace(
             days=None, smooth=None, bootstrap=None, include_late=False, latency="probe",
+            no_feed_gate=False,
             current=None))),
         ("stress", lambda: cmd_research_stress(None, None)),
     )
@@ -1171,6 +1174,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
     p.add_argument("--smooth", type=float, help="neighbourhood half-width, s (RESEARCH_SMOOTH_S)")
     p.add_argument("--bootstrap", type=int, help="repetitions (RESEARCH_BOOTSTRAP)")
+    p.add_argument("--no-feed-gate", action="store_true",
+                   help="enter even while the live trader would count a feed as behind")
     p.add_argument("--include-late", action="store_true",
                    help="count trades entered under 3 minutes before close")
     p.add_argument("--latency", default="probe", help="probe, p50/p90/p99, idle or PM_MS,K_MS")
@@ -1206,6 +1211,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--hedge-delay-ms", type=float, default=0.0)
     p.add_argument("--depth-fraction", type=float, default=0.5)
     p.add_argument("--no-check", action="store_true", help="skip the paper-trade check")
+    p.add_argument("--no-feed-gate", action="store_true",
+                   help="enter even while the live trader would count a feed as behind")
     p.add_argument("--no-save", action="store_true", help="print only; do not store the run")
 
     p = sub.add_parser("opportunities", help="summarize recorded opportunity episodes")

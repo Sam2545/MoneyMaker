@@ -218,15 +218,20 @@ def load_episodes(db: sqlite3.Connection, since: str, until: str) -> list[Episod
 
 
 def feed_lags(episodes: list[Episode]) -> tuple[list[float], list[float]]:
-    """Returns every taped (Kalshi, PM) feed lag in seconds (receive minus exchange time)."""
+    """Returns the (Kalshi, PM) feed lag in seconds (receive minus exchange time) of every
+    newly stamped message on the tapes. A state that repeats a venue's last stamp, as when the
+    other venue moved, is not a message of that venue: its receive minus exchange time is how
+    long the venue has been quiet, not how late we read it."""
     k, pm, seen = [], [], set()
     for e in episodes:
         if id(e.tape) in seen:
             continue
         seen.add(id(e.tape))
+        prev_k = prev_pm = None
         for s in e.tape.states:
-            if s.k_exchange_t is not None:
+            if s.k_exchange_t is not None and s.k_exchange_t != prev_k:
                 k.append(s.t - s.k_exchange_t)
-            if s.pm_exchange_t is not None:
+            if s.pm_exchange_t is not None and s.pm_exchange_t != prev_pm:
                 pm.append(s.t - s.pm_exchange_t)
+            prev_k, prev_pm = s.k_exchange_t, s.pm_exchange_t
     return k, pm

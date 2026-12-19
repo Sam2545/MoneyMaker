@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
+from moneymaker.research import feedgate
 from moneymaker.research.check import CheckResult, paper_check
 from moneymaker.research.latency import Latencies, LatencyModel, ProbeRuns, quantile
 from moneymaker.research.replay import (
@@ -86,19 +87,26 @@ def recorded_hours(db: sqlite3.Connection, since: str, until: str) -> float:
     return n / 60
 
 
-def tape_lags(episodes: list[Episode], q: float) -> tuple[float, float]:
-    """Returns the q quantile of taped (PM, Kalshi) feed lags, in seconds, floored at 0."""
-    k, pm = feed_lags(episodes)
+def tape_lags(episodes: list[Episode], q: float, gate=None) -> tuple[float, float]:
+    """Returns the q quantile of taped (PM, Kalshi) feed lags, in seconds, floored at 0. With a
+    gate, only lags read while it was open: a trade it lets through never meets the others."""
+    if gate is not None:
+        k, pm = gate.open_lags("kalshi"), gate.open_lags("pm")
+    else:
+        k, pm = feed_lags(episodes)
     return max(quantile(pm, q), 0.0), max(quantile(k, q), 0.0)
 
 
 def replay_window(db: sqlite3.Connection, strategy, *, since: str, until: str,
                   latency: LatencyModel, fill_model: str = "lagged", lag_q: float = 0.5,
-                  max_age: float = 1.0, seed: int = 1, check: bool = True) -> ReplayRun:
-    """Loads the window's episodes, replays them under strategy and checks against paper."""
+                  max_age: float = 1.0, seed: int = 1, check: bool = True,
+                  feed_gate: bool = True) -> ReplayRun:
+    """Loads the window's episodes, replays them under strategy and checks against paper.
+    feed_gate refuses entries while the live trader would count a feed as behind."""
     episodes = load_episodes(db, since, until)
-    lag_pm, lag_k = tape_lags(episodes, lag_q)
-    config = RunConfig(fill_model, lag_pm, lag_k, max_age, seed)
+    gate = feedgate.build(episodes, feedgate.GateLimits.from_settings()) if feed_gate else None
+    lag_pm, lag_k = tape_lags(episodes, lag_q, gate)
+    config = RunConfig(fill_model, lag_pm, lag_k, max_age, seed, gate)
     lat = Latencies(latency, ProbeRuns.load(db), ts(since), ts(until))
     results = run(episodes, strategy, lat.draw, config)
     return ReplayRun(results, paper_check(db, episodes, since, until) if check else None,
@@ -109,15 +117,16 @@ def totals(results: list[EpisodeResult], *, skip_late: bool = False) -> dict:
     """Returns weighted counts and money over results; skip_late leaves out trades entered
     under LATE_S before close (stale quotes there make paper profit look better than it is)."""
     out = {"episodes": 0.0, "entered": 0.0, "traded": 0.0, "hedged": 0.0, "one_sided": 0.0,
-           "no_fill": 0.0, "refused": 0.0, "unknown": 0.0, "net": 0.0, "expected": 0.0,
+           "no_fill": 0.0, "refused": 0.0, "unknown": 0.0, "feed_behind": 0.0, "net": 0.0,
+           "expected": 0.0,
            "unwind_loss": 0.0, "contracts": 0.0}
     for r in results:
         w = r.episode.weight
         late = (skip_late and r.state is not None and r.state.seconds_to_close is not None
                 and r.state.seconds_to_close < LATE_S)
         out["episodes"] += w
-        if r.outcome == "unknown":
-            out["unknown"] += w
+        if r.outcome in ("unknown", "feed_behind"):
+            out[r.outcome] += w
         if not r.entered or late:
             continue
         out["entered"] += w

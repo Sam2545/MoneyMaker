@@ -547,6 +547,7 @@ class RunConfig:
     lag_k_s: float = 0.007
     max_age: float = 1.0
     seed: int = 1
+    gate: object | None = None     # research.feedgate.FeedGate: refuse entries while it is behind
 
 
 @dataclass
@@ -570,21 +571,31 @@ def replay_episode(ep: Episode, strategy: Strategy, draw: Callable[[float], tupl
                    config: RunConfig, cache: EdgeCache) -> EpisodeResult:
     """Shows the strategy each live state of ep from its min_age to max_age and simulates the
     first entry. Without an entry the outcome is not_alive (the opportunity ended first),
-    skipped (the strategy declined while it was alive) or unknown (our view of it ended)."""
+    skipped (the strategy declined while it was alive), unknown (our view of it ended) or
+    feed_behind (the strategy wanted to enter but config.gate held every such state, as the
+    live trader refuses while a feed is behind; it then tries again on the next state)."""
     tape = ep.tape
     i = tape.first_at_or_after(ep.start + strategy.min_age)
+    held = False
+
+    def none(outcome: str) -> EpisodeResult:
+        return EpisodeResult(ep, False, "feed_behind" if held else outcome)
+
     while i < len(tape.states):
         s = tape.states[i]
         if ep.end is not None and s.t >= ep.end - 1e-6:
-            return EpisodeResult(ep, False, "not_alive" if ep.terminated else "unknown")
+            return none("not_alive" if ep.terminated else "unknown")
         if s.t > ep.until + EPS:
             break
         if s.t - ep.start > config.max_age + EPS:
-            return EpisodeResult(ep, False, "skipped")
+            return none("skipped")
         edge = cache.get(ep, i)
         if edge is not None and edge.contracts >= 1 and edge.net > 0:
             state = decision_state(ep, i, edge, cache)
             params = strategy.decide(state)
+            if params is not None and config.gate is not None and config.gate.behind(s.t):
+                held = True
+                params = None
             if params is not None:
                 pm_s, k_s = draw(s.t)
                 timing = Timing(pm_s, k_s, config.lag_pm_s, config.lag_k_s, config.fill_model)
@@ -592,8 +603,8 @@ def replay_episode(ep: Episode, strategy: Strategy, draw: Callable[[float], tupl
                 return EpisodeResult(ep, True, result.outcome, state, timing, result)
         i += 1
     if ep.end is not None and ep.end <= ep.start + strategy.min_age and ep.terminated:
-        return EpisodeResult(ep, False, "not_alive")
-    return EpisodeResult(ep, False, "unknown")
+        return none("not_alive")
+    return none("unknown")
 
 
 def run(episodes: list[Episode], strategy: Strategy, latency_draw: Callable, config: RunConfig,

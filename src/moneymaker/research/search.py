@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 
+from moneymaker.research import feedgate
 from moneymaker.research.latency import Latencies, LatencyModel, ProbeRuns
 from moneymaker.research.replay import EdgeCache, ExecParams, RunConfig, run
 from moneymaker.research.runs import LATE_S, TRADED, code_version, recorded_hours, tape_lags
@@ -65,6 +66,7 @@ class SearchConfig:
     include_late: bool = False
     seed: int = 1
     latency: str = "probe"
+    feed_gate: bool = True
 
 
 @dataclass
@@ -239,8 +241,9 @@ def search(db: sqlite3.Connection, since: str, until: str, cfg: SearchConfig,
     ages = tuple(sorted(set(AGES) | {round(current, 2)}))
     cur = ages.index(round(current, 2))
     episodes = load_episodes(db, since, until)
-    lag_pm, lag_k = tape_lags(episodes, 0.5)
-    run_config = RunConfig("lagged", lag_pm, lag_k, max(ages), cfg.seed)
+    gate = feedgate.build(episodes, feedgate.GateLimits.from_settings()) if cfg.feed_gate else None
+    lag_pm, lag_k = tape_lags(episodes, 0.5, gate)
+    run_config = RunConfig("lagged", lag_pm, lag_k, max(ages), cfg.seed, gate)
     lat = Latencies(LatencyModel.parse(cfg.latency), ProbeRuns.load(db), ts(since), ts(until))
     m = profit_matrix(episodes, ages, lat.draw, run_config, exec_params or ExecParams(),
                       cfg.include_late)
@@ -308,9 +311,10 @@ def latest_a_star(db: sqlite3.Connection) -> float | None:
 def summary_lines(r: SearchResult) -> list[str]:
     """Returns the printed search: the whole-window curve, a* and the test verdict."""
     late = "incl." if r.config.include_late else "excl."
+    gate = "" if r.config.feed_gate else ", feed gate off"
     lines = [f"entry-age search {r.since[:16]} to {r.until[:16]} UTC, recorder on {r.hours:.1f} h "
              f"({late} last 3 min; latency {r.config.latency}, PM fill lag "
-             f"{r.lag_pm_s * 1000:.0f} ms)",
+             f"{r.lag_pm_s * 1000:.0f} ms{gate})",
              f"{'age':>5} {'trades':>7} {'1-sided':>7} {'$/day':>7}  {'90% range':>17}  "
              f"{'vs current (90%)':>19}"]
     star = r.a_star

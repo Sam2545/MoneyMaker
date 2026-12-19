@@ -20,7 +20,7 @@ Nothing here changes a trading setting automatically. Reports recommend; you dec
 | 2026-12-18 | Mini becomes the research box. It keeps everything it pulls. |
 | 2026-12-19 | Step 1 (`research-pull`) built; the launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific on the mini. |
 | 2026-12-19 | Step 2 (`replay-engine`) built: `moneymaker replay`. Paper check on the first 7-day window: 95 of 96 paper trades agree, replayed net $41.97 against paper's $41.90. |
-| 2026-12-19 | Step 3 (`research-search`) built: `research-survival`, `research-search`, `research-stress`, all run by `research-nightly` (about 15 s). First result: over 7 days 0.04-0.06 s beat 0.15 s, but a* = 0.04 s chosen on the oldest 70% was **not supported** on the newest 30% (-$8.39 to +$0.40/day). At 0.15 s the stress that hurts is PM feed lag (p90 halves $/day, p99 ends it); order latency, cold connections, thinner books, a lost top level and +20% fees each cost 0-15%. |
+| 2026-12-19 | Step 3 (`research-search`) built: `research-survival`, `research-search`, `research-stress`, all run by `research-nightly` (about 15 s). Then adjusted to the lag-cooldown gate (feed gate in the replay, fill lag from gate-open new messages). Result with both: 0.15 s makes $10.68/day (22 trades); ages 0.01-0.08 s look $2-24/day better over the week, but a* = 0.04 s chosen on the oldest 70% is **not supported** on the newest 30% (-$3.34 to +$5.04/day). At 0.15 s the gate holds 91 episodes and costs about $1.60/day in replay (an upper bound); PM lag p99 now costs 41% instead of all of it, and nothing else over 15%. |
 | 2026-12-19 03:03 | Server `SURVIVAL_SHORT_SAMPLE` 0.10 -> 0.30 (episodes shorter than `SURVIVAL_KEEP_MIN_S` = 0.10 s). Old `.env` saved as `/home/moneymaker/env.bak-20261218`. |
 | - | Output: an HTML report with charts on the mini, plus a headline on the mini's own ntfy topic. |
 | - | Distance from strike and volatility start as stand-ins computed from the books; a spot price feed comes only if they turn out to predict anything (section 4.3). |
@@ -111,10 +111,23 @@ Times are server receive times (`received_at`). Entering at the first taped stat
 | PM unwind | previous + `L_pm` | tape at send + `L_pm/2 + lag_pm` |
 
 `L_*` are order round trips. `lag_*` is the feed lag: how far our view of a book trails the exchange,
-measured on the tape as `received_at - exchange_at` (server, 2026-12-17: PM median 82 ms, p90 136 ms;
-Kalshi 7 ms). The paper trader fills at the ack time against the live view, which flatters early
+measured on the tape as `received_at - exchange_at` of each newly stamped message (a state that repeats
+a venue's last stamp because the other venue moved is not counted: its difference is how long the venue
+was quiet). Over Dec 17-19: PM median 33 ms, p90 104 ms, p99 1.2 s; Kalshi 7 ms; the monitor's own
+heartbeat median is 44 ms. (Until 2026-12-19 every state was counted, which gave PM 85 ms and made early
+entries look worse.) The paper trader fills at the ack time against the live view, which flatters early
 entries. The replay's `--fill-model paper` reproduces that for the paper-trade check;
 `lagged` (the default) uses the table above.
+
+**Feed gate** (`research/feedgate.py`, on by default; `--no-feed-gate` turns it off). Live, the paper
+trader refuses while a feed's newest message was read over its lag limit (PM 400, Kalshi 150 ms), and
+for a cooldown after each breach (3 x the run's worst breach, 0.3-2 s; `monitor.FeedCooldown`). The
+replay runs the taped messages through the same `FeedCooldown` and, like the live trader, skips the
+states it holds and tries the next one; an episode with no entry because of it is `feed_behind`. The
+fill lag quantiles are then taken over messages read while the gate was open (PM median 32 ms, p90 81,
+p99 172), since a trade the gate lets through cannot meet the others. Limits of the rebuild: the tape
+only covers recorded episodes, and silence cannot be seen, so it holds at most as often as live
+(about 10% of the first 2 s of recorded episodes).
 
 Latency comes from one of:
 - `probe`: each trade draws from the `latency_probes.samples_ms` of the nearest probe run (the default);
@@ -303,7 +316,8 @@ worst single trade:
 |---|---|
 | Probe p90 / p99 latency | `L_pm`, `L_k` at that quantile |
 | Cold connection | `L_*` = the probe's `idle_ms` |
-| PM feed lag p90 / p99 | `lag_pm` at that quantile |
+| Feed gate off | entries allowed while a feed is behind (optimistic: the fill lag stays the gate-off median while the real lag was over the limit) |
+| PM feed lag p90 / p99 | `lag_pm` at that quantile of gate-open messages |
 | Thinner books | `depth_fraction` 0.25 and 0.10 |
 | Top level gone | the hedge leg's best level removed (someone else took it) |
 | Fees +20% | both venues |
