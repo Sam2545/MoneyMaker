@@ -36,6 +36,10 @@ def test_refusal_reasons_fall_into_named_kinds():
     assert refusal_kind("15min: 15min budget is full") == "budget"
     assert refusal_kind("15min: market cap is full") == "per-market $ cap"
     assert refusal_kind("edge 0.0050/ct is below 0.01") == "edge < 1¢"
+    assert refusal_kind("pm feed 412 ms behind (limit 250 ms)") == "feed behind"
+    assert refusal_kind("pm feed silent 1,022 ms (limit 500 ms)") == "feed behind"
+    assert refusal_kind("pm feed settling: 640 ms left after 412 ms behind") == "feed behind"
+    assert refusal_kind("event loop 140 ms behind (limit 100 ms)") == "feed behind"
     assert refusal_kind("something new") == "other"
 
 
@@ -51,6 +55,8 @@ def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
                 "15min")] * 12
     trades.append((h, "KXETHD-Y", "refused", "kalshi book 42.0 s old (limit 10 s)", 50.0, 0, 0,
                    "15min"))
+    trades.append((h, "KXETHD-Z", "refused", "pm feed settling: 640 ms left after 412 ms behind",
+                   7.0, 0, 0, "15min"))
     db = db_with(trades, [(1, 0.4, 10, h), (2, -3.0, 0, h),
                           (3, -4.0, 0, END - timedelta(hours=1))])
     title, body = build(db, END, log_dir=tmp_path, blocked_series=("KXXRP15M",))
@@ -61,8 +67,9 @@ def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
     assert lines[4] == "All-time settled -$6.60 since Dec 11 (without blocked series -$2.60)"
     assert " 15min: 1 traded · net +$0.40 · settled +$0.40 on 1" in body
     assert " hourly: 1 traded · net +$0.30 · settled -$3.00 on 1" in body
-    assert "REFUSED 13 · $12.00 expected" in body
+    assert "REFUSED 14 · $12.00 expected" in body
     assert " stale book: 1 · $50.00 (not counted)" in body
+    assert " feed behind: 1 · $7.00 (not counted)" in body
     assert " per-market trade cap: 12 · $12.00" in body
     assert "⚠️ 1 hedges paid nothing (KXBTCD)" in body
     assert "💡 per-market trade cap blocked 12 trades ($12.00, mostly KXETHD-X)" in body

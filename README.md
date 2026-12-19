@@ -205,6 +205,17 @@ it has sent no book update for `PAPER_MAX_PM_SILENCE_MS` (default 500) /
 `PAPER_MAX_KALSHI_SILENCE_MS` (default 0, off). A stalled feed sends nothing, so its last
 message still looks on time; only the silence check catches it before the backlog arrives.
 
+A feed that just recovered often breaches again: in the server's PM lag (Dec 17-19), 42% of
+on-time messages in the first 0.25 s after a breach were followed by another breach within
+1 s, 18% at 1-2 s and none after 2 s. So after any breach the feed stays counted as behind
+for `PAPER_FEED_COOLDOWN_FACTOR` (default 3) × the worst breach of the run, at least
+`PAPER_FEED_COOLDOWN_MIN_MS` (300) and at most `PAPER_FEED_COOLDOWN_MAX_MS` (2000): a
+260 ms lag holds about 0.8 s, anything past about 670 ms the full 2 s. Breaches within 5 s
+of each other are one run. A silent gap counts by its length, except one across a change of
+watched markets (a 15-minute rollover). Refusals read `pm feed settling: … ms left after …`;
+the heartbeat's `feed_breaches` counts breaches since start, and factor 0 turns the hold off.
+Feed-behind refusals, like stale-book ones, are left out of the refused expected total.
+
 The Polymarket US book feed is read over `PM_WS_CONNECTIONS` sockets (default 2), the second
 opened `PM_WS_STAGGER_S` (default 3) seconds after the first. Polymarket batches updates per
 socket, so each socket misses some states the other gets, and each is first about half the

@@ -189,9 +189,12 @@ def settled_totals(db: sqlite3.Connection, start: datetime | None = None) -> dic
 
 
 STALE_BOOK_REASON = re.compile(r"book (?:\d+(?:\.\d+)? s old|has no update time)")
+FEED_BEHIND_REASON = re.compile(r"ms behind \(limit|feed silent [\d,]+ ms|feed settling:")
 HORIZON_ORDER = ("15min", "hourly", "daily", "weekly", "long")
 
 
 def is_stale_refusal(reason: str | None) -> bool:
-    """Returns True when a refusal was for a stale book, whose edge was likely never real."""
-    return bool(reason and STALE_BOOK_REASON.search(reason))
+    """Returns True when a refusal was for a stale book or a feed (or the event loop) running
+    behind, whose edge was likely never real."""
+    return bool(reason and (STALE_BOOK_REASON.search(reason)
+                            or FEED_BEHIND_REASON.search(reason)))
