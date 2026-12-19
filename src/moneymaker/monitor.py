@@ -43,7 +43,7 @@ from moneymaker.opportunities import (
     write_daily,
 )
 from moneymaker.orderbook import OrderBook
-from moneymaker.timing import Stopwatch
+from moneymaker.timing import Reservoir, Stopwatch
 from moneymaker.venues.kalshi.client import KalshiClient
 from moneymaker.venues.polymarket_us.client import PolymarketUSClient
 
@@ -269,11 +269,11 @@ class Monitor:
         self.close_listeners: list[Callable[[Episode], None]] = []
         self.book_s = 0.0
         self.book_max_s = 0.0
-        self.book_samples: list[float] = []
+        self.book_samples: list[float] = Reservoir()
         self.last_book_at: dict[str, datetime] = {}
         self.venue_gap_max_s: dict[str, float] = {}
         self.listen_s = 0.0
-        self.feed_lag_ms: dict[str, list[float]] = defaultdict(list)
+        self.feed_lag_ms: dict[str, list[float]] = defaultdict(Reservoir)
         self.last_feed_lag_ms: dict[str, float] = {}
         self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
@@ -1501,11 +1501,11 @@ async def run_monitor(
                     pm.ws_first.clear()
                     pm.ws_dropped = 0
                 monitor.listen_s = 0.0
-                monitor.feed_lag_ms = defaultdict(list)
+                monitor.feed_lag_ms = defaultdict(Reservoir)
                 last_cpu = time.process_time()
                 monitor.book_s = monitor.book_max_s = 0.0
                 monitor.skipped = 0
-                monitor.book_samples = []
+                monitor.book_samples = Reservoir()
                 monitor.venue_gap_max_s = {}
                 if heartbeat_path is not None:
                     touch_heartbeat(heartbeat_path, tick)
