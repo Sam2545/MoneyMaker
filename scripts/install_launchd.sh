@@ -6,6 +6,8 @@
 # pushed to the phone.
 # Commands: install, uninstall, status, render DIR.
 # The AI discovery pipeline (moneymaker match) is not scheduled; run it manually.
+# `research <command>` manages only the research box's nightly job (docs/RESEARCH.md), which
+# pulls the server's data and never trades, and leaves every other agent alone.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,6 +19,8 @@ MATCH="btc|bitcoin|eth|sol|xrp"
 BACKUP_HOUR=3
 BACKUP_MINUTE=17
 DAILY_HOUR=8
+RESEARCH_HOUR=7
+MODE=trading
 
 # Prints $1 with XML special characters escaped.
 xml_escape() {
@@ -106,6 +110,21 @@ $(strings /bin/bash "$REPO/scripts/run_job.sh" daily-report --send)
     <dict>
         <key>Hour</key>
         <integer>${DAILY_HOUR}</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+EOF
+            ;;
+        research)
+            cat <<EOF
+    <key>ProgramArguments</key>
+    <array>
+$(strings /bin/bash "$REPO/scripts/run_job.sh" research-nightly)
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>${RESEARCH_HOUR}</integer>
         <key>Minute</key>
         <integer>0</integer>
     </dict>
@@ -215,11 +234,23 @@ status() {
             | grep -E '^[[:space:]]*(state|pid|last exit code|runs) =' \
             || echo "not loaded"
     done
+    if [ "$MODE" = research ]; then
+        echo "--- last research log lines"
+        tail -n 5 "$(ls -t "$REPO"/data/logs/research-nightly-*.log 2>/dev/null | head -n 1)" \
+            2>/dev/null || echo "no runs yet"
+        return
+    fi
     echo "--- heartbeat"
     "$REPO/scripts/healthcheck.sh" || true
     echo "--- snapshots"
     ls -lh "$REPO/data/backups" 2>/dev/null | tail -n 5 || echo "none yet"
 }
+
+if [ "${1:-}" = research ]; then
+    MODE=research
+    JOBS=(research)
+    shift
+fi
 
 case "${1:-}" in
     install) install ;;
@@ -230,7 +261,7 @@ case "${1:-}" in
         render "$2"
         ;;
     *)
-        echo "usage: $0 {install|uninstall|status|render DIR}" >&2
+        echo "usage: $0 [research] {install|uninstall|status|render DIR}" >&2
         exit 2
         ;;
 esac

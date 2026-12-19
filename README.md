@@ -261,6 +261,23 @@ next to what actually happened.
 its own SQLite connection, and none of this changes what the monitor or paper trader do. The
 recording tables stay local and are not copied to Supabase.
 
+## Research box (Mac mini)
+
+The mini no longer trades. It pulls the server's recorded data every night and keeps all of it, for
+replays, survival fits, threshold searches and reports ([docs/RESEARCH.md](docs/RESEARCH.md)).
+
+```bash
+uv run moneymaker research-pull            # copy the server's new rows into data/research.db and check
+uv run moneymaker research-pull --check    # only compare the local copy with the server's row counts
+scripts/install_launchd.sh research install   # nightly job at 07:00 (research-nightly); research status / uninstall
+```
+
+The pull runs `src/moneymaker/research/export_script.py` on the server over `ssh $RESEARCH_SSH_HOST`
+(default `ashburn`, key without passphrase), as `RESEARCH_SERVER_USER`, reading
+`RESEARCH_SERVER_DB` in one read transaction; nothing is deployed there. After merging, the mini must
+hold exactly the server's row count in each table's id range, or the run fails; two failed runs in a
+row send an urgent ntfy. Runs are logged in the `research_pulls` table.
+
 ## Online copy (Supabase)
 
 `moneymaker sync` copies new episodes, paper and live trades, and each status summary to a

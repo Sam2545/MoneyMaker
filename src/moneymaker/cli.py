@@ -514,6 +514,61 @@ def cmd_survival_storage(days: float) -> None:
         store.close()
 
 
+def research_pull_once(check_only: bool = False) -> bool:
+    """Runs one research pull or check, prints the outcome, and sends an urgent ntfy after the
+    second failed pull in a row. Returns True on success."""
+    import asyncio
+
+    from moneymaker.config import get_settings
+    from moneymaker.research.pull import (
+        PullError,
+        failures_in_a_row,
+        open_db,
+        pull,
+        ssh_transport,
+        summary_lines,
+    )
+
+    s = get_settings()
+    db = open_db(s.research_db)
+    try:
+        transport = ssh_transport(s.research_ssh_host, s.research_server_db,
+                                  s.research_server_user)
+        try:
+            result = pull(db, transport, check_only=check_only)
+        except PullError as exc:
+            error = str(exc)
+            print(f"research pull failed: {error}")
+            failed = failures_in_a_row(db)
+            if not check_only and failed >= 2 and s.ntfy_topic is not None:
+                from moneymaker.notify import Notifier
+
+                async def alert() -> None:
+                    n = Notifier(s.ntfy_server, s.ntfy_topic.get_secret_value())
+                    try:
+                        await n.send("research pull failing",
+                                     f"{failed} pulls in a row failed. Last error: {error[:300]}",
+                                     tags="warning", urgent=True)
+                    finally:
+                        await n.aclose()
+
+                asyncio.run(alert())
+            return False
+        if check_only:
+            print("copy matches the server for every append table")
+        else:
+            print("\n".join(summary_lines(db, result)))
+        return True
+    finally:
+        db.close()
+
+
+def cmd_research_nightly() -> None:
+    """Runs the nightly research steps in order; for now the pull. Exits 1 if a step fails."""
+    if not research_pull_once():
+        raise SystemExit(1)
+
+
 def cmd_trades(paper: bool, hours: float, shadow: bool = False) -> None:
     """Prints trade counts, money and fill quality from the live or paper journal."""
     from datetime import UTC, datetime, timedelta
@@ -961,6 +1016,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("survival-storage", help="size of the survival recording tables")
     p.add_argument("--days", type=float, default=30.0, help="days to project growth over")
 
+    p = sub.add_parser("research-pull",
+                       help="copy the server's new research rows into RESEARCH_DB and check it")
+    p.add_argument("--check", action="store_true",
+                   help="only compare the local copy with the server's row counts")
+
+    sub.add_parser("research-nightly", help="the research box's nightly steps (pull, ...)")
+
     p = sub.add_parser("opportunities", help="summarize recorded opportunity episodes")
     p.add_argument("--hours", type=float, default=24.0)
     p.add_argument("--merge-gap", type=float, default=120.0,
@@ -1056,6 +1118,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_survival_bench(args.hours)
         elif args.cmd == "survival-storage":
             cmd_survival_storage(args.days)
+        elif args.cmd == "research-pull":
+            if not research_pull_once(check_only=args.check):
+                raise SystemExit(1)
+        elif args.cmd == "research-nightly":
+            cmd_research_nightly()
         elif args.cmd == "opportunities":
             from moneymaker.config import get_settings
             from moneymaker.matching.store import MatchStore
