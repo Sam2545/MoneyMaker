@@ -84,12 +84,20 @@ class Settings(BaseSettings):
     survival_fit_days: float = 7.0
     survival_min_at_risk: int = 30
     survival_refit_min: float = 60.0
+    # Research box (docs/RESEARCH.md): the mini pulls the server's research tables into
+    # research_db over ssh and keeps everything it pulls.
+    research_db: Path = Path("data/research.db")
+    research_ssh_host: str = "ashburn"
+    research_server_db: str = "/home/moneymaker/MoneyMaker/data/matches.db"
+    research_server_user: str = "moneymaker"
     pm_fee_theta: Decimal | None = None
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0
     kalshi_ws_silence_s: float = 30.0
     feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
+    pm_ws_connections: int = 2
+    pm_ws_stagger_s: float = 3.0
 
     @property
     def kalshi_rest_url(self) -> str:

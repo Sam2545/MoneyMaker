@@ -295,3 +295,165 @@ async def test_pm_account_reads_need_keys_and_allowlist():
     with pytest.raises(ForbiddenEndpoint):
         await client._signed_get("/v1/aeropay/deposits")
     await client.aclose()
+
+
+def test_ns_keeps_nanosecond_order():
+    """Two transactTimes in the same microsecond should still compare in order."""
+    from moneymaker.venues.polymarket_us.client import _ns
+
+    a, b = _ns("2026-12-18T14:00:01.123456789Z"), _ns("2026-12-18T14:00:01.123456790Z")
+    assert a is not None and b is not None and b - a == 1
+    assert _ns("2026-12-18T14:00:01Z") == _ns("2026-12-18T14:00:01.000000000Z")
+    assert _ns(None) is None and _ns("garbage") is None
+
+
+def scripted_client(stagger_s: float = 0.0):
+    """Returns a client whose _stream_ws reads books and up/down events from one queue per
+    connection, and the dict of those queues."""
+    import asyncio
+
+    client = PolymarketUSClient(Settings(_env_file=None, pm_ws_stagger_s=stagger_s))
+    client.signer = object()
+    feeds: dict[int, asyncio.Queue] = {}
+    started: dict[int, float] = {}
+
+    async def fake_stream(ids, *, conn=0, on_state=None):
+        """Yields one book per scripted (slug, transactTime, ask) and reports up/down."""
+        feed = feeds.setdefault(conn, asyncio.Queue())
+        started[conn] = asyncio.get_running_loop().time()
+        books = {slug: OrderBook(parse_market(MARKET).venue, slug) for slug in ids}
+        on_state(True)
+        while True:
+            item = await feed.get()
+            if item == "down":
+                for b in books.values():
+                    b.invalidate()
+                on_state(False)
+                continue
+            if item == "up":
+                on_state(True)
+                continue
+            slug, tt, ask = item
+            md = {**BOOK["marketData"], "marketSlug": slug, "transactTime": tt,
+                  "offers": [{"px": {"value": ask}, "qty": "5"}]}
+            apply_market_data(books[slug], md)
+            yield books[slug]
+
+    client._stream_ws = fake_stream
+    return client, feeds, started
+
+
+async def _stop(reader, stream):
+    """Cancels the reading task, waits for it, then closes the stream."""
+    import asyncio
+    import contextlib
+
+    reader.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await reader
+    await stream.aclose()
+
+
+async def _wait_for(cond, timeout=1.0):
+    """Polls cond until it holds or the timeout passes."""
+    import asyncio
+
+    end = asyncio.get_running_loop().time() + timeout
+    while not cond():
+        assert asyncio.get_running_loop().time() < end, "timed out"
+        await asyncio.sleep(0.001)
+
+
+async def test_redundant_stream_yields_each_state_once_and_never_an_older_one():
+    """With two connections, a state should be yielded once, from whichever connection had it
+    first, and a late older state should never overwrite a newer one."""
+    import asyncio
+
+    client, feeds, _ = scripted_client()
+    stream = client._stream_redundant(["a"], 2)
+    got: list = []
+
+    async def read():
+        async for book in stream:
+            got.append((book.exchange_ns, book.best_ask()[0]))
+            seen.append(book)
+
+    seen: list = []
+    reader = asyncio.create_task(read())
+    await _wait_for(lambda: len(feeds) == 2)
+    t1, t2, t3 = ("2026-12-18T14:00:01.000000001Z", "2026-12-18T14:00:01.000000002Z",
+                  "2026-12-18T14:00:01.000000003Z")
+    feeds[0].put_nowait(("a", t1, "0.50"))
+    await _wait_for(lambda: len(got) == 1)
+    feeds[1].put_nowait(("a", t1, "0.50"))   # same state on B: duplicate
+    feeds[1].put_nowait(("a", t2, "0.51"))   # B is first with t2
+    await _wait_for(lambda: len(got) == 2)
+    feeds[0].put_nowait(("a", t2, "0.51"))   # A late with t2: duplicate
+    feeds[1].put_nowait(("a", t3, "0.52"))
+    await _wait_for(lambda: len(got) == 3)
+    feeds[0].put_nowait(("a", t2, "0.51"))   # an older state arriving last: dropped
+    await asyncio.sleep(0.01)
+    await _stop(reader, stream)
+    assert [p for _, p in got] == [D("0.50"), D("0.51"), D("0.52")]
+    assert len({id(b) for b in seen}) == 1, "the consumer should always get the shared book"
+    assert seen[0].best_ask()[0] == D("0.52")
+    assert client.ws_first == {0: 1, 1: 2}
+    assert client.ws_dropped == 3
+
+
+async def test_redundant_stream_invalidates_only_when_every_connection_is_down():
+    """One connection dropping should leave the shared book synced; all dropping should
+    invalidate it, and the next snapshot should restore it even with an unchanged stamp."""
+    import asyncio
+
+    client, feeds, _ = scripted_client()
+    stream = client._stream_redundant(["a"], 2)
+    seen: list = []
+
+    async def read():
+        async for book in stream:
+            seen.append(book)
+
+    reader = asyncio.create_task(read())
+    await _wait_for(lambda: len(feeds) == 2)
+    tt = "2026-12-18T14:00:01.000000001Z"
+    feeds[0].put_nowait(("a", tt, "0.50"))
+    await _wait_for(lambda: len(seen) == 1)
+    book = seen[0]
+    feeds[0].put_nowait("down")
+    await asyncio.sleep(0.01)
+    assert book.synced, "B is still up"
+    feeds[1].put_nowait("down")
+    await _wait_for(lambda: not book.synced)
+    feeds[1].put_nowait("up")
+    feeds[1].put_nowait(("a", tt, "0.50"))   # same stamp as before the outage
+    await _wait_for(lambda: book.synced)
+    await _stop(reader, stream)
+    assert book.best_ask()[0] == D("0.50")
+
+
+async def test_redundant_stream_staggers_connection_starts():
+    """The second connection should open pm_ws_stagger_s after the first."""
+    import asyncio
+
+    client, _, started = scripted_client(stagger_s=0.05)
+    stream = client._stream_redundant(["a"], 2)
+    reader = asyncio.create_task(anext(stream))
+    await _wait_for(lambda: len(started) == 2)
+    await _stop(reader, stream)
+    assert started[1] - started[0] >= 0.045
+
+
+async def test_stream_orderbooks_uses_the_configured_connection_count():
+    """stream_orderbooks should read every market over pm_ws_connections connections."""
+    import asyncio
+
+    client, feeds, _ = scripted_client()
+    stream = client.stream_orderbooks(["a", "b"])
+    reader = asyncio.create_task(anext(stream))
+    await _wait_for(lambda: len(feeds) == 2)
+    feeds[1].put_nowait(("b", "2026-12-18T14:00:01Z", "0.40"))
+    book = await asyncio.wait_for(reader, 1)
+    await stream.aclose()
+    await client.aclose()
+    assert book.venue_market_id == "b" and client.ws_first == {1: 1}

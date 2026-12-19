@@ -1283,6 +1283,14 @@ def lag_quantiles(samples: list[float]) -> tuple[float | None, float | None]:
     return round(percentile(samples, 0.5), 1), round(percentile(samples, 0.95), 1)
 
 
+def pm_first_text(pm) -> str | None:
+    """Returns how many PM states each connection delivered first, as 'A:n B:m', or None."""
+    first = getattr(pm, "ws_first", None)
+    if not first:
+        return None
+    return " ".join(f"{chr(65 + i)}:{n}" for i, n in sorted(first.items()))
+
+
 def bench_row(monitor: Monitor, probe: LagProbe, recorder, session_uid: str, at: datetime,
               updates: int, survival: dict, gc_probe: GcProbe | None = None) -> dict:
     """Returns one minute's monitor cost sample for the monitor_heartbeats table.
@@ -1478,6 +1486,8 @@ async def run_monitor(
                          episodes_closed=monitor.tracker.closed,
                          updates=monitor.updates - last_updates, skipped=monitor.skipped,
                          errors=monitor.errors,
+                         pm_ws_first=pm_first_text(pm),
+                         pm_ws_dropped=getattr(pm, "ws_dropped", None),
                          loop_lag_ms_max=round(probe.max_ms, 1),
                          loop_lag_ms_p99=probe.p99(), **cost_fields(
                              monitor, monitor.updates - last_updates,
@@ -1487,6 +1497,9 @@ async def run_monitor(
                              and refreshing.done())
                 probe.reset()
                 gc_probe.reset()
+                if hasattr(pm, "ws_first"):
+                    pm.ws_first.clear()
+                    pm.ws_dropped = 0
                 monitor.listen_s = 0.0
                 monitor.feed_lag_ms = defaultdict(list)
                 last_cpu = time.process_time()

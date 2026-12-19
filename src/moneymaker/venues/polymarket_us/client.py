@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -114,6 +116,22 @@ def _ts(v: str | None) -> datetime | None:
     return datetime.fromisoformat(v.replace("Z", "+00:00"))
 
 
+def _ns(v: str | None) -> int | None:
+    """Returns a UTC ISO-8601 'Z' timestamp as integer nanoseconds since the epoch, or None.
+
+    transactTime carries nanoseconds that datetime drops; two states of a market a few
+    hundred nanoseconds apart must still compare in order.
+    """
+    if not v or not v.endswith("Z"):
+        return None
+    head, _, frac = v[:-1].partition(".")
+    try:
+        secs = int(datetime.fromisoformat(head + "+00:00").timestamp())
+    except ValueError:
+        return None
+    return secs * 1_000_000_000 + int((frac + "000000000")[:9] or 0)
+
+
 GENERIC_SIDES = {"yes", "no", "up", "down", "over", "under"}
 
 
@@ -166,6 +184,23 @@ def apply_market_data(book: OrderBook, md: dict[str, Any]) -> None:
         yes_asks=[(_dec(lvl["px"]), _dec(lvl["qty"])) for lvl in md.get("offers") or []],
         exchange_ts=_ts(md.get("transactTime")),
     )
+    book.exchange_ns = _ns(md.get("transactTime"))
+
+
+def is_stale(current: OrderBook, incoming: OrderBook) -> bool:
+    """Returns True when incoming holds no state newer than current: the same transactTime
+    (PM resends a state unchanged on every socket) or an older one.
+
+    An unsynced current book takes anything, so the first snapshot after every connection
+    was down always lands. A state without a stamp is never called stale.
+    """
+    if not current.synced:
+        return False
+    if current.exchange_ns is not None and incoming.exchange_ns is not None:
+        return incoming.exchange_ns <= current.exchange_ns
+    if current.exchange_ts is not None and incoming.exchange_ts is not None:
+        return incoming.exchange_ts <= current.exchange_ts
+    return False
 
 
 def _amount(v: Any) -> Decimal:
@@ -382,6 +417,10 @@ class PolymarketUSClient:
         self._limiter = TokenBucket(rate=rate_per_s, capacity=rate_per_s)
         s = self.settings
         self.signer = None
+        self.ws_first: Counter[int] = Counter()
+        """States each connection delivered first, by connection index (redundant streams)."""
+        self.ws_dropped = 0
+        """States dropped as duplicates or older than one already applied."""
         if s.polymarket_us_key_id and s.polymarket_us_secret_key:
             secret = s.polymarket_us_secret_key.get_secret_value()
             self.signer = PolymarketUSSigner(s.polymarket_us_key_id, secret)
@@ -600,7 +639,8 @@ class PolymarketUSClient:
         if self.signer is None:
             log.warning("polymarket_us.no_keys_polling_rest")
             return self.poll_orderbooks(venue_market_ids)
-        return self._stream_sharded(venue_market_ids)
+        return self._stream_sharded(venue_market_ids,
+                                    copies=max(1, self.settings.pm_ws_connections))
 
     async def snapshot_books(
         self, venue_market_ids: Sequence[str], timeout_s: float = 45.0
@@ -616,14 +656,79 @@ class PolymarketUSClient:
             return {}
         return await collect_books(self._stream_sharded(ids), ids, timeout_s, "polymarket_us")
 
-    def _stream_sharded(self, venue_market_ids: Sequence[str]) -> AsyncIterator[OrderBook]:
-        """Returns one merged stream over connections of at most MAX_MARKETS_PER_CONNECTION."""
+    def _stream_sharded(
+        self, venue_market_ids: Sequence[str], copies: int = 1
+    ) -> AsyncIterator[OrderBook]:
+        """Returns one merged stream over shards of at most MAX_MARKETS_PER_CONNECTION markets,
+        each shard read over copies redundant connections."""
         ids = list(venue_market_ids)
-        shards = [
-            self._stream_ws(ids[i : i + MAX_MARKETS_PER_CONNECTION])
-            for i in range(0, len(ids), MAX_MARKETS_PER_CONNECTION)
-        ] or [self._stream_ws([])]
-        return merge_streams(shards)
+        chunks = [ids[i : i + MAX_MARKETS_PER_CONNECTION]
+                  for i in range(0, len(ids), MAX_MARKETS_PER_CONNECTION)] or [[]]
+        if copies <= 1:
+            return merge_streams([self._stream_ws(c) for c in chunks])
+        return merge_streams([self._stream_redundant(c, copies) for c in chunks])
+
+    async def _stream_redundant(
+        self, venue_market_ids: Sequence[str], copies: int
+    ) -> AsyncIterator[OrderBook]:
+        """Reads the same markets over several connections and yields only news.
+
+        Each connection keeps its own books; this stream yields one shared book per market,
+        which takes a connection's state only when its transactTime is newer than the state
+        already applied. A duplicate or a late, older state from the slower connection is
+        dropped, so the consumer sees each state once, from whichever connection had it first.
+        One connection reconnecting leaves the shared books alone; they are invalidated only
+        while every connection is down. Connection i starts i * pm_ws_stagger_s seconds after
+        the first, so their handshakes and any later reconnects fall apart.
+        """
+        shared = {slug: OrderBook(self.venue, slug) for slug in venue_market_ids}
+        up = [False] * copies
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        stagger = self.settings.pm_ws_stagger_s
+
+        def on_state(conn: int, is_up: bool) -> None:
+            """Records a connection going up or down; invalidates when none is left."""
+            up[conn] = is_up
+            if not any(up):
+                for book in shared.values():
+                    book.invalidate()
+
+        async def pump(conn: int) -> None:
+            """Applies one connection's newer states to the shared books and queues them."""
+            try:
+                if conn:
+                    await asyncio.sleep(conn * stagger)
+                source = self._stream_ws(venue_market_ids, conn=conn,
+                                         on_state=lambda u: on_state(conn, u))
+                async with contextlib.aclosing(source) as stream:
+                    async for book in stream:
+                        out = shared.get(book.venue_market_id)
+                        if out is None:
+                            continue
+                        if is_stale(out, book):
+                            self.ws_dropped += 1
+                            continue
+                        out.replace(book.yes_bids.items(), book.yes_asks.items(),
+                                    exchange_ts=book.exchange_ts)
+                        out.exchange_ns = book.exchange_ns
+                        self.ws_first[conn] += 1
+                        queue.put_nowait(out)
+            except Exception as exc:
+                queue.put_nowait(exc)
+
+        tasks = [asyncio.create_task(pump(i)) for i in range(copies)]
+        try:
+            while True:
+                item = await queue.get()
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            for t in tasks:
+                t.cancel()
+            for t in tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
 
     async def poll_orderbooks(
         self, venue_market_ids: Sequence[str], interval_s: float = 2.0
@@ -639,9 +744,13 @@ class PolymarketUSClient:
             elapsed = asyncio.get_running_loop().time() - started
             await asyncio.sleep(max(0.0, interval_s - elapsed))
 
-    async def _stream_ws(self, venue_market_ids: Sequence[str]) -> AsyncIterator[OrderBook]:
+    async def _stream_ws(
+        self, venue_market_ids: Sequence[str], *, conn: int = 0,
+        on_state: Callable[[bool], None] | None = None,
+    ) -> AsyncIterator[OrderBook]:
         """Subscribes to market data and yields each book on every full snapshot.
-        Reconnects with backoff on disconnect or heartbeat timeout.
+        Reconnects with backoff on disconnect or heartbeat timeout. on_state hears True once
+        subscribed and False on each disconnect; conn only labels the log lines.
         """
         assert self.signer is not None
         books = {slug: OrderBook(self.venue, slug) for slug in venue_market_ids}
@@ -665,7 +774,9 @@ class PolymarketUSClient:
                             "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
                             "marketSlugs": slugs[i : i + SUBSCRIBE_CHUNK],
                         }}))
-                    log.info("polymarket_us.ws_subscribed", markets=len(slugs))
+                    log.info("polymarket_us.ws_subscribed", markets=len(slugs), conn=conn)
+                    if on_state is not None:
+                        on_state(True)
                     # One deadline for the connection, pushed forward at most every
                     # DEADLINE_RENEW_S, instead of a timer created and cancelled per message.
                     async with asyncio.timeout(HEARTBEAT_TIMEOUT_S) as deadline:
@@ -691,9 +802,12 @@ class PolymarketUSClient:
                             yield book
             except (OSError, TimeoutError, websockets.WebSocketException) as exc:
                 delay = backoff_delay(attempt, cap=self.settings.reconnect_max_backoff_s)
-                log.warning("polymarket_us.ws_reconnect", error=repr(exc), delay=round(delay, 2))
+                log.warning("polymarket_us.ws_reconnect", error=repr(exc), delay=round(delay, 2),
+                            conn=conn)
                 for book in books.values():
                     book.invalidate()
+                if on_state is not None:
+                    on_state(False)
                 attempt += 1
                 await asyncio.sleep(delay)
 
