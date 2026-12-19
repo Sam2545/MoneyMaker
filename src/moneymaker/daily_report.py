@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from moneymaker.execution.settlement import HORIZON_ORDER, is_stale_refusal
+from moneymaker.execution.settlement import (
+    FEED_BEHIND_REASON,
+    HORIZON_ORDER,
+    STALE_BOOK_REASON,
+    is_stale_refusal,
+)
 
 WINDOW = timedelta(hours=24)
 PROBES_EXPECTED = 24
@@ -26,7 +31,8 @@ VENUE_LABELS = {"kalshi": "Kalshi", "pm": "PM", "polymarket_us": "PM"}
 
 # (category, pattern) in match order; the first match names a refusal's reason.
 REFUSAL_KINDS = (
-    ("stale book", re.compile(r"book (?:\d+(?:\.\d+)? s old|has no update time)")),
+    ("stale book", STALE_BOOK_REASON),
+    ("feed behind", FEED_BEHIND_REASON),
     ("per-market trade cap", re.compile(r"already traded \d+ times")),
     ("per-market $ cap", re.compile(r"market cap is full")),
     ("30/60 s rule", re.compile(r"traded less than \d+ s ago")),
@@ -35,6 +41,8 @@ REFUSAL_KINDS = (
     ("long-dated", re.compile(r"trades are not taken")),
     ("sized to 0", re.compile(r"sized to 0")),
 )
+# Refusal kinds whose edges were likely never real, left out of the expected total.
+UNCOUNTED = ("stale book", "feed behind")
 # Refusal kinds a raised limit would let through, and so worth a suggestion.
 TUNABLE = ("per-market trade cap", "per-market $ cap", "30/60 s rule", "budget")
 LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) .*?(monitor\.feed_stale|"
@@ -224,7 +232,7 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
     ranked = sorted(kinds.items(), key=lambda kv: -sum(r[3] for r in kv[1]))
     for i, (name, rows) in enumerate(ranked):
         total = sum(r[3] for r in rows)
-        note = " (not counted)" if name == "stale book" else ""
+        note = " (not counted)" if name in UNCOUNTED else ""
         top = ""
         if i == 0 and len(rows) >= 5:
             market, n = Counter(r[0] for r in rows).most_common(1)[0]

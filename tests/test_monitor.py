@@ -1052,6 +1052,116 @@ def test_an_old_trade_time_on_a_snapshot_is_not_a_backlog():
     assert mon.behind({"pm": 400}) == "pm feed 1,000 ms behind (limit 400 ms)"
 
 
+def test_feed_cooldown_holds_for_a_multiple_of_the_worst_breach_within_bounds():
+    """A breach should hold factor x its size, at least min_s and at most max_s; a smaller
+    breach in the same run keeps the run's worst size, and a breach after a quiet stretch
+    starts a new run. Lags and gaps within their limits are not breaches."""
+    from moneymaker.monitor import FeedCooldown
+
+    cd = FeedCooldown({"pm": 250}, {"pm": 500})
+    cd.observe("pm", T0, lag_ms=250, gap_ms=500)
+    assert cd.holding(T0) is None and cd.breaches == 0
+    cd.observe("pm", T0, lag_ms=260)
+    assert cd.holding(T0) == "pm feed settling: 780 ms left after 260 ms behind"
+    assert cd.holding(T0 + timedelta(milliseconds=780)) is None
+    at = T0 + timedelta(seconds=1)
+    cd.observe("pm", at, lag_ms=900)
+    assert cd.holding(at) == "pm feed settling: 2,000 ms left after 900 ms behind"
+    at += timedelta(seconds=1)
+    cd.observe("pm", at, lag_ms=260)
+    assert cd.holding(at) == "pm feed settling: 2,000 ms left after 900 ms behind"
+    at += timedelta(seconds=6)
+    cd.observe("pm", at, lag_ms=255)
+    assert cd.holding(at) == "pm feed settling: 765 ms left after 255 ms behind"
+    assert cd.breaches == 4
+
+
+def test_feed_cooldown_has_a_floor_and_never_shortens_a_hold():
+    """A tiny breach should still hold min_s, and a later shorter hold should not cut an
+    earlier, longer one short."""
+    from moneymaker.monitor import FeedCooldown
+
+    cd = FeedCooldown({"kalshi": 10}, {}, factor=3, min_s=0.3, max_s=2)
+    cd.observe("kalshi", T0, lag_ms=20)
+    assert cd.holding(T0) == "kalshi feed settling: 300 ms left after 20 ms behind"
+    cd = FeedCooldown({"pm": 250}, {}, factor=3, min_s=0.3, max_s=2)
+    cd.observe("pm", T0, lag_ms=600)
+    cd.until["pm"] = T0 + timedelta(seconds=5)
+    cd.observe("pm", T0 + timedelta(seconds=1), lag_ms=300)
+    assert cd.until["pm"] == T0 + timedelta(seconds=5)
+
+
+def test_monitor_stays_behind_after_a_lag_breach_until_the_feed_settles():
+    """Once a lagging message is followed by an on-time one, behind() should name the
+    cooldown instead of clearing at once, and clear when the hold ends."""
+    from moneymaker.monitor import FeedCooldown
+
+    mon, clock, _ = setup()
+    mon.feed_cooldown = FeedCooldown({"pm": 250}, {"pm": 500})
+    b = pm_book("0.50")
+    b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(milliseconds=400)
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) == "pm feed 400 ms behind (limit 250 ms)"
+    clock.advance(0.1)
+    b = pm_book("0.51")
+    b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(milliseconds=50)
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) == \
+        "pm feed settling: 1,100 ms left after 400 ms behind"
+    for left in ("700", "300", None):
+        clock.advance(0.4)
+        b = pm_book("0.52")
+        b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(milliseconds=50)
+        mon.on_book("pm", b)
+        assert mon.behind({"pm": 250}, {"pm": 500}) == (
+            left and f"pm feed settling: {left} ms left after 400 ms behind")
+
+
+def test_monitor_holds_after_a_silent_gap_and_ignores_old_trade_stamps():
+    """A gap between updates past the silence limit should start a hold sized by the gap,
+    while a snapshot stamped with an hours-old trade time is not a lag breach."""
+    from moneymaker.monitor import FeedCooldown
+
+    mon, clock, _ = setup()
+    mon.feed_cooldown = FeedCooldown({"pm": 250}, {"pm": 500})
+    b = pm_book("0.50")
+    b.updated_ts, b.exchange_ts = clock.now, clock.now - timedelta(hours=1)
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) is None
+    clock.advance(0.6)
+    b = pm_book("0.51")
+    b.updated_ts = b.exchange_ts = clock.now
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) == \
+        "pm feed settling: 1,800 ms left after 600 ms silent"
+    assert mon.feed_cooldown.breaches == 1
+
+
+def test_a_gap_across_a_change_of_watched_markets_is_not_a_breach():
+    """Quiet while new markets are subscribed, as at a 15-minute rollover, should not start a
+    hold; the same gap with the watched markets unchanged should."""
+    from moneymaker.monitor import FeedCooldown
+
+    mon, clock, _ = setup()
+    mon.feed_cooldown = FeedCooldown({"pm": 250}, {"pm": 500})
+    b = pm_book("0.50")
+    b.updated_ts = b.exchange_ts = clock.now
+    mon.on_book("pm", b)
+    clock.advance(1)
+    mon.set_pairs([])
+    mon.set_pairs([monitored()])
+    clock.advance(2)
+    b.updated_ts = b.exchange_ts = clock.now
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) is None
+    clock.advance(3)
+    mon.set_pairs([monitored()])
+    b.updated_ts = b.exchange_ts = clock.now
+    mon.on_book("pm", b)
+    assert mon.behind({"pm": 250}, {"pm": 500}) == \
+        "pm feed settling: 2,000 ms left after 3,000 ms silent"
+
+
 def deep_book(yes_ask: str, deep_size: int) -> OrderBook:
     """Returns kalshi_book(yes_ask) with a second ask level five cents up of deep_size."""
     b = kalshi_book(yes_ask)
