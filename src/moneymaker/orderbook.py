@@ -51,6 +51,9 @@ class OrderBook:
     updated_ts: datetime | None = None
     synced: bool = False
     version: int = field(default=0, compare=False, repr=False)
+    exchange_ns: int | None = field(default=None, compare=False, repr=False)
+    """The exchange's own nanosecond stamp of the current state, where the venue sends one:
+    finer than exchange_ts, it orders states of the same market arriving on several sockets."""
     _top: tuple | None = field(default=None, init=False, compare=False, repr=False)
 
     def invalidate(self) -> None:

@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     kalshi_ws_silence_s: float = 30.0
     feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
+    pm_ws_connections: int = 2
+    pm_ws_stagger_s: float = 3.0
 
     @property
     def kalshi_rest_url(self) -> str:

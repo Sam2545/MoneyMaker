@@ -205,6 +205,17 @@ it has sent no book update for `PAPER_MAX_PM_SILENCE_MS` (default 500) /
 `PAPER_MAX_KALSHI_SILENCE_MS` (default 0, off). A stalled feed sends nothing, so its last
 message still looks on time; only the silence check catches it before the backlog arrives.
 
+The Polymarket US book feed is read over `PM_WS_CONNECTIONS` sockets (default 2), the second
+opened `PM_WS_STAGGER_S` (default 3) seconds after the first. Polymarket batches updates per
+socket, so each socket misses some states the other gets, and each is first about half the
+time: in an 8-hour test the merged feed saw a state 11 ms sooner on average, and 50–90 ms
+sooner at the 90th–99th percentile. Every socket keeps its own books; the monitor gets one
+shared book per market, which takes a socket's state only if its `transactTime` (nanoseconds)
+is newer than the one applied. Duplicates and late older states are dropped, so feed lag, gaps
+and silence count each state once. One socket reconnecting leaves the shared books alone; they
+go unsynced only while every socket is down. The heartbeat logs `pm_ws_first` (states each
+socket delivered first, `A:n B:m`) and `pm_ws_dropped`. Set `PM_WS_CONNECTIONS=1` for one socket.
+
 To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
 default). A second paper trader then gets every edge right after the first and enters at that
 age instead, with its own simulated cash, budgets and caps, journal (`paper_trades_shadow`) and
