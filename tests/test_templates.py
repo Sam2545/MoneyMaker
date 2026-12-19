@@ -153,8 +153,12 @@ class FakeKalshi:
         self.markets = markets
         self.requested: list[str] = []
 
-    async def list_series(self):
-        """Returns the series of the fixture markets plus one unrelated series."""
+    async def list_series(self, category=None):
+        """Returns the series of the fixture markets plus one unrelated series, all Crypto,
+        and records the category asked for."""
+        self.categories = [*getattr(self, "categories", []), category]
+        if category not in (None, "Crypto"):
+            return []
         tickers = {m.venue_market_id.split("-", 1)[0] for m in self.markets} | {"KXOTHER"}
         return [{"ticker": t, "category": "Crypto", "fee_multiplier": 1} for t in tickers]
 
@@ -215,6 +219,7 @@ async def test_matcher_run_fetches_template_series_and_prices_pairs():
     assert "KXETHD" in kalshi.requested
     assert {p.match.kalshi.venue_market_id for p in run.pairs} == {BTC_K, BTC2_K, ETH_K}
     assert "KXETHD" in matcher.series
+    assert set(kalshi.categories) == {"Crypto"}, "only the scope's series should be listed"
 
 
 def test_merge_suspends_user_approval_when_rules_change():

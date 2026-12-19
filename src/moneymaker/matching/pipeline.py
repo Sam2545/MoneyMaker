@@ -104,7 +104,9 @@ async def fetch_markets(
     With only_series, only those in-scope Kalshi series are fetched.
     """
     pm_categories, kalshi_categories = SCOPES[scope]
-    series = await kalshi.list_series()
+    # Only the scope's categories: the full series list holds the event loop ~200 ms to decode.
+    lists = await asyncio.gather(*(kalshi.list_series(category=c) for c in kalshi_categories))
+    series = list({s["ticker"]: s for ss in lists for s in ss}.values())
     multipliers = {
         s["ticker"]: Decimal(str(s.get("fee_multiplier", 1)))
         for s in series
