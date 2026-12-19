@@ -682,8 +682,38 @@ def cmd_research_stress(days: float | None, age: float | None) -> None:
         db.close()
 
 
+def cmd_research_report(notify: bool) -> None:
+    """Writes the HTML report from the newest stored runs; with notify, sends its headline."""
+    import asyncio
+    import sqlite3
+
+    from moneymaker.config import get_settings
+    from moneymaker.research import report
+
+    s = get_settings()
+    db = sqlite3.connect(s.research_db, timeout=60)
+    try:
+        r = report.build(db, s.research_reports_dir, days=s.research_window_days)
+    finally:
+        db.close()
+    print("\n".join(r.lines))
+    print(f"report written to {r.path.resolve()}")
+    if notify and s.ntfy_topic is not None:
+        from moneymaker.notify import Notifier
+
+        async def send() -> bool:
+            n = Notifier(s.ntfy_server, s.ntfy_topic.get_secret_value())
+            try:
+                return await n.send(r.title, "\n".join(r.lines), tags="bar_chart")
+            finally:
+                await n.aclose()
+
+        print("headline sent" if asyncio.run(send()) else "headline not sent")
+
+
 def cmd_research_nightly() -> None:
-    """Runs the nightly research steps in order: pull, survival, entry-age search, stress.
+    """Runs the nightly research steps in order: pull, survival, entry-age search, stress, and
+    the report, whose headline goes to the phone.
 
     Later steps still run on the data already held when the pull fails. Exits 1 if any step
     failed.
@@ -699,6 +729,7 @@ def cmd_research_nightly() -> None:
             no_feed_gate=False,
             current=None))),
         ("stress", lambda: cmd_research_stress(None, None)),
+        ("report", lambda: cmd_research_report(True)),
     )
     for name, step in steps:
         print(f"--- {name}")
@@ -1165,7 +1196,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="only compare the local copy with the server's row counts")
 
     sub.add_parser("research-nightly",
-                   help="the research box's nightly steps: pull, survival, search, stress")
+                   help="the research box's nightly steps: pull, survival, search, stress, report")
+
+    p = sub.add_parser("research-report", help="write the HTML research report")
+    p.add_argument("--notify", action="store_true", help="also send the headline by ntfy")
 
     p = sub.add_parser("research-survival", help="survival curves of 15-minute episodes")
     p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
@@ -1315,6 +1349,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raise SystemExit(1)
         elif args.cmd == "replay":
             cmd_replay(args)
+        elif args.cmd == "research-report":
+            cmd_research_report(args.notify)
         elif args.cmd == "research-survival":
             cmd_research_survival(args.days)
         elif args.cmd == "research-search":

@@ -309,7 +309,10 @@ shows $/recorded day with a 90% range from resampling whole market-close windows
 difference from the paper trader's current age. It picks a* on the oldest 70% of recorded time as the
 age whose worst nearby 5th percentile (within ±`RESEARCH_SMOOTH_S`, 0.03 s) is highest, and calls it
 supported only if it still beats the current age at the 5th percentile on the newest 30%.
-`research-nightly` runs pull, survival, search and stress, and stores each in `research.db`.
+`research-nightly` runs pull, survival, search, stress and `research-report`, stores each in
+`research.db`, writes `data/reports/YYYY-MM-DD/index.html` (open it in a browser; charts show values
+on hover) and sends a short headline by ntfy. `uv run moneymaker research-report` rebuilds today's page
+from the stored runs.
 
 The pull runs `src/moneymaker/research/export_script.py` on the server over `ssh $RESEARCH_SSH_HOST`
 (default `ashburn`, key without passphrase), as `RESEARCH_SERVER_USER`, reading
