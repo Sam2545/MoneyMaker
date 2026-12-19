@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     # PM's longest normal pause is about 200-500 ms a minute on the server.
     paper_max_pm_silence_ms: float = 500.0
     paper_max_kalshi_silence_ms: float = 0.0
+    # After a lag or silence breach, paper trades stay refused for factor x the worst breach of
+    # the run (lag or silence in ms), held between min and max: a 260 ms lag holds about
+    # 0.8 s, anything past about 670 ms the full 2 s. A feed that just recovered often breaches
+    # again within a second or two. Factor 0 turns the hold off.
+    paper_feed_cooldown_factor: float = 3.0
+    paper_feed_cooldown_min_ms: float = 300.0
+    paper_feed_cooldown_max_ms: float = 2000.0
     ntfy_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0

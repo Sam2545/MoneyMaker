@@ -275,6 +275,8 @@ class Monitor:
         self.listen_s = 0.0
         self.feed_lag_ms: dict[str, list[float]] = defaultdict(list)
         self.last_feed_lag_ms: dict[str, float] = {}
+        self.feed_cooldown: FeedCooldown | None = None
+        self.books_added_at: datetime | None = None
         self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
         self.paper_active = False
@@ -317,10 +319,13 @@ class Monitor:
             self.tracker.close(key, now, reason="market_closed" if gone else "pair_removed")
         self.pairs = new
         self.top_seen = {}
+        old_books = set(self.by_book)
         self.by_book = defaultdict(list)
         for p in pairs:
             self.by_book[("kalshi", p.kalshi.venue_market_id)].append(p)
             self.by_book[("pm", p.pm.venue_market_id)].append(p)
+        if set(self.by_book) - old_books:
+            self.books_added_at = now
         for key in set(self.books) - set(self.by_book):
             del self.books[key]
         return ({p.kalshi.venue_market_id for p in pairs}, {p.pm.venue_market_id for p in pairs})
@@ -335,9 +340,14 @@ class Monitor:
         self.updates += 1
         seen = self.clock()
         prev = self.last_book_at.get(venue)
+        gap_ms = lag_ms = None
         if prev is not None:
             gap = (seen - prev).total_seconds()
             self.venue_gap_max_s[venue] = max(self.venue_gap_max_s.get(venue, 0.0), gap)
+            # A gap across a change of watched markets, as at a 15-minute rollover while the
+            # new markets are listed and subscribed, is expected quiet, not a feed breach.
+            if self.books_added_at is None or not prev < self.books_added_at <= seen:
+                gap_ms = gap * 1000
         self.last_book_at[venue] = seen
         self.venue_seen[venue] = seen
         if venue in self.stale:
@@ -348,10 +358,12 @@ class Monitor:
         xts = book.exchange_ts
         if xts is not None and book.updated_ts is not None and xts != self.last_exchange.get(key):
             self.last_exchange[key] = xts
-            lag_ms = (book.updated_ts - xts).total_seconds() * 1000
-            self.feed_lag_ms[venue].append(lag_ms)
-            if lag_ms <= BACKLOG_MAX_MS:
-                self.last_feed_lag_ms[venue] = lag_ms
+            lag = (book.updated_ts - xts).total_seconds() * 1000
+            self.feed_lag_ms[venue].append(lag)
+            if lag <= BACKLOG_MAX_MS:
+                self.last_feed_lag_ms[venue] = lag_ms = lag
+        if self.feed_cooldown is not None:
+            self.feed_cooldown.observe(venue, seen, lag_ms, gap_ms)
         pairs = self.by_book.get(key, ())
         if self.needs_evaluation(key, book, pairs):
             for pair in pairs:
@@ -466,7 +478,8 @@ class Monitor:
         exchange stamped it, as when a burst of buffered messages is still being read, or when
         it has sent no book update for longer than its silence_ms limit. A stalled feed sends
         nothing, so its last message still looks on time and only the silence check catches
-        it. Venues without a limit are not checked.
+        it. Venues without a limit are not checked. With a feed_cooldown, a venue also stays
+        behind for a while after its last breach, while its feed may still be unsettled.
         """
         for venue, limit in limits_ms.items():
             lag = self.last_feed_lag_ms.get(venue)
@@ -481,6 +494,8 @@ class Monitor:
                 quiet = (now - last).total_seconds() * 1000
                 if quiet > limit:
                     return f"{venue} feed silent {quiet:,.0f} ms (limit {limit:g} ms)"
+        if self.feed_cooldown is not None:
+            return self.feed_cooldown.holding(self.clock())
         return None
 
     def stale_feed(self, now: datetime) -> str | None:
@@ -576,6 +591,69 @@ PACIFIC = ZoneInfo("America/Los_Angeles")
 BACKLOG_MAX_MS = 60_000.0
 """Feed lags above this are not a read backlog: Polymarket stamps a snapshot with the market's
 last trade time, which can be hours old in a quiet market. The stale-feed guard covers silence."""
+
+COOLDOWN_RUN_GAP_S = 5.0
+"""Breaches of one venue's feed less than this far apart are one run, whose worst breach sets
+the cooldown; after a quiet stretch this long the next breach starts a new run."""
+
+
+@dataclass
+class FeedCooldown:
+    """Keeps a venue's feed counted as behind for a while after it breaches its lag or silence
+    limit, for a time that grows with the worst breach of the current run.
+
+    A feed that recovers after a breach often breaches again: in the server's recorded PM
+    lag (Dec 17-19), 42% of on-time messages within 0.25 s of a breach were followed by
+    another breach within 1 s, about 30% up to 1 s after, 18% at 1-2 s and none after 2 s.
+    Holding for factor x the run's worst breach, between min_s and max_s, caught 87% of those
+    messages at factor 3, 0.3-2 s, blocking about a quarter fewer on-time ones than a flat 2 s.
+    A breach is a newly stamped message read more than its lag limit late, or a gap between
+    two book updates longer than the silence limit; the gap counts in ms like a lag. The
+    monitor leaves out gaps across a change of watched markets: 105 of the 106 minutes with a
+    PM gap over 2 s (Dec 18) were 15-minute rollovers, and none was a feed problem.
+    """
+
+    lag_ms: dict[str, float]
+    silence_ms: dict[str, float]
+    factor: float = 3.0
+    min_s: float = 0.3
+    max_s: float = 2.0
+    peak: dict[str, tuple[float, str]] = field(default_factory=dict)
+    last: dict[str, datetime] = field(default_factory=dict)
+    until: dict[str, datetime] = field(default_factory=dict)
+    breaches: int = 0
+
+    def observe(self, venue: str, now: datetime, lag_ms: float | None = None,
+                gap_ms: float | None = None) -> None:
+        """Records a breach when a new message's lag or the gap before it is past its limit."""
+        limit = self.lag_ms.get(venue)
+        if lag_ms is not None and limit and lag_ms > limit:
+            self.breach(venue, now, lag_ms, f"{lag_ms:,.0f} ms behind")
+        limit = self.silence_ms.get(venue)
+        if gap_ms is not None and limit and gap_ms > limit:
+            self.breach(venue, now, gap_ms, f"{gap_ms:,.0f} ms silent")
+
+    def breach(self, venue: str, now: datetime, size_ms: float, what: str) -> None:
+        """Adds a breach of size_ms to the venue's run and extends its hold."""
+        last = self.last.get(venue)
+        if last is None or (now - last).total_seconds() > COOLDOWN_RUN_GAP_S:
+            self.peak.pop(venue, None)
+        if size_ms > self.peak.get(venue, (0.0, ""))[0]:
+            self.peak[venue] = (size_ms, what)
+        self.last[venue] = now
+        self.breaches += 1
+        hold = min(self.max_s, max(self.min_s, self.factor * self.peak[venue][0] / 1000))
+        until = now + timedelta(seconds=hold)
+        self.until[venue] = max(self.until.get(venue, until), until)
+
+    def holding(self, now: datetime) -> str | None:
+        """Returns why a venue's feed is still cooling down after a breach, or None."""
+        for venue, until in self.until.items():
+            left = (until - now).total_seconds() * 1000
+            if left > 0:
+                return (f"{venue} feed settling: {left:,.0f} ms left after "
+                        f"{self.peak[venue][1]}")
+        return None
 
 COALESCE_SLICE_S = 0.005
 """How long a stream may apply buffered messages before letting queued evaluations run."""
@@ -1188,6 +1266,12 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
                                        ("pm", settings.paper_max_pm_feed_lag_ms)) if ms}
     silence = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_silence_ms),
                                     ("pm", settings.paper_max_pm_silence_ms)) if ms}
+    if monitor.feed_cooldown is None and settings.paper_feed_cooldown_factor > 0:
+        # Main and shadow traders share one cooldown: the same feeds, limits and breaches.
+        monitor.feed_cooldown = FeedCooldown(
+            lag_limits, silence, factor=settings.paper_feed_cooldown_factor,
+            min_s=settings.paper_feed_cooldown_min_ms / 1000,
+            max_s=settings.paper_feed_cooldown_max_ms / 1000)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
                         behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
@@ -1218,6 +1302,10 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
              kalshi_latency_ms=settings.paper_kalshi_latency_ms,
              cash=str(settings.paper_cash), first_leg_limit=settings.paper_first_leg_limit,
              max_feed_lag_ms=lag_limits, max_silence_ms=silence,
+             feed_cooldown=(None if monitor.feed_cooldown is None else
+                            {"factor": monitor.feed_cooldown.factor,
+                             "min_ms": monitor.feed_cooldown.min_s * 1000,
+                             "max_ms": monitor.feed_cooldown.max_s * 1000}),
              max_start_delay_ms=settings.paper_max_start_delay_ms)
     return trader
 
@@ -1486,6 +1574,8 @@ async def run_monitor(
                          episodes_closed=monitor.tracker.closed,
                          updates=monitor.updates - last_updates, skipped=monitor.skipped,
                          errors=monitor.errors,
+                         feed_breaches=(monitor.feed_cooldown.breaches
+                                        if monitor.feed_cooldown else None),
                          pm_ws_first=pm_first_text(pm),
                          pm_ws_dropped=getattr(pm, "ws_dropped", None),
                          loop_lag_ms_max=round(probe.max_ms, 1),
