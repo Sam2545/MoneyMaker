@@ -318,6 +318,10 @@ class ExecParams:
     hedge_delay: float = 0.0
     unwind_slip: float = 0.05
     depth_fraction: float = 0.5
+    # Stress settings (docs/RESEARCH.md 7): the hedge leg's best level is gone (someone took it
+    # first), and every unhedged contract is sold at the worst PM bid seen in the next 2 s.
+    drop_hedge_top: bool = False
+    worst_unwind: bool = False
 
 
 @dataclass(frozen=True)
@@ -383,6 +387,22 @@ def take_first(fills: tuple[tuple[float, float], ...], n: float) -> list[tuple[f
     return out
 
 
+WORST_UNWIND_S = 2.0
+
+
+def worst_bid(tape: Tape, start: float, end: float, side: str) -> float | None:
+    """Returns the lowest best bid for side seen on the tape in [start, end], or None."""
+    worst = None
+    i = max(tape.index_at(start), 0)
+    while i < len(tape.states) and tape.times[i] <= end + EPS:
+        s = tape.states[i]
+        bids = sell_levels(s.pm_bids, s.pm_asks, side)
+        if bids and (worst is None or bids[0][0] < worst):
+            worst = bids[0][0]
+        i += 1
+    return worst
+
+
 def simulate(ep: Episode, s: State, edge: PairEdge, params: ExecParams, timing: Timing
              ) -> Outcome:
     """Simulates one entry decided at state s and returns its outcome.
@@ -446,6 +466,8 @@ def simulate(ep: Episode, s: State, edge: PairEdge, params: ExecParams, timing: 
         t += timing.k_s
         if b is not None and b.k_synced:
             levels2 = buy_levels(b.k_bids, b.k_asks, edge.k_side)
+            if params.drop_hedge_top:
+                levels2 = levels2[1:]
             p2 = fill(levels2, price, remaining, True, params.depth_fraction)
             got = sum(c for _, c in p2)
             if got > EPS:
@@ -459,6 +481,16 @@ def simulate(ep: Episode, s: State, edge: PairEdge, params: ExecParams, timing: 
     out.k_fill_price = cost2 / f2 if f2 > EPS else None
     if f2 > EPS:
         out.locked_net = f2 - f2 * per1 - (cost2 + fee2)
+
+    if remaining > EPS and params.worst_unwind:
+        worst = worst_bid(tape, t, min(t + WORST_UNWIND_S, ep.until), edge.pm_side)
+        if worst is None:
+            return replace(out, outcome="unknown")
+        pieces = [(worst, remaining)]
+        out.unwind_loss = remaining * per1 - (worst * remaining - pm_fee(pieces, pair.pm_rate))
+        out.unwound_contracts = remaining
+        out.outcome = "partial" if f2 > EPS else "unwound"
+        return out
 
     # Unwind: sell what is left at the bid we see now minus the slippage.
     if remaining > EPS:
@@ -564,12 +596,13 @@ def replay_episode(ep: Episode, strategy: Strategy, draw: Callable[[float], tupl
     return EpisodeResult(ep, False, "unknown")
 
 
-def run(episodes: list[Episode], strategy: Strategy, latency_draw: Callable, config: RunConfig
-        ) -> list[EpisodeResult]:
+def run(episodes: list[Episode], strategy: Strategy, latency_draw: Callable, config: RunConfig,
+        cache: EdgeCache | None = None) -> list[EpisodeResult]:
     """Replays every episode under strategy. latency_draw(t, rng) returns (pm_s, k_s); each
     episode gets its own seeded random stream, so a result does not depend on which other
-    episodes are in the run."""
-    cache = EdgeCache()
+    episodes are in the run, and runs that differ only in strategy draw the same latencies.
+    Pass one cache to runs over the same episodes and fees to price each state once."""
+    cache = cache or EdgeCache()
     out = []
     for ep in episodes:
         rng = random.Random(f"{config.seed}:{ep.uid}")

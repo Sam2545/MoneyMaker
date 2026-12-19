@@ -287,6 +287,19 @@ trades, hedge rate, one-sided fills, net and $/day, with and without the last 3 
 and stores the run in `replay_runs` / `replay_results`. Short episodes kept only for a sample count
 1 / sample share.
 
+```bash
+uv run moneymaker research-survival        # share of 15-minute episodes still open at each age
+uv run moneymaker research-search          # $/day at every entry age 0-1 s, 90% ranges, a*, test verdict
+uv run moneymaker research-stress          # current age and a* under slow orders, lagging feeds, thin books...
+```
+
+`research-search` replays the last `RESEARCH_WINDOW_DAYS` (7) at every age from 0.00 to 1.00 s and
+shows $/recorded day with a 90% range from resampling whole market-close windows, and the same for the
+difference from the paper trader's current age. It picks a* on the oldest 70% of recorded time as the
+age whose worst nearby 5th percentile (within ±`RESEARCH_SMOOTH_S`, 0.03 s) is highest, and calls it
+supported only if it still beats the current age at the 5th percentile on the newest 30%.
+`research-nightly` runs pull, survival, search and stress, and stores each in `research.db`.
+
 The pull runs `src/moneymaker/research/export_script.py` on the server over `ssh $RESEARCH_SSH_HOST`
 (default `ashburn`, key without passphrase), as `RESEARCH_SERVER_USER`, reading
 `RESEARCH_SERVER_DB` in one read transaction; nothing is deployed there. After merging, the mini must
