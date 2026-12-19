@@ -563,6 +563,45 @@ def research_pull_once(check_only: bool = False) -> bool:
         db.close()
 
 
+def cmd_replay(args) -> None:
+    """Replays recorded episodes under one strategy, prints the summary and stores the run."""
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+    from moneymaker.research.latency import LatencyModel
+    from moneymaker.research.replay import ExecParams
+    from moneymaker.research.runs import replay_window, save, summary_lines
+    from moneymaker.research.strategies import build
+
+    def utc(text: str | None, default: datetime) -> str:
+        t = datetime.fromisoformat(text) if text else default
+        t = t if t.tzinfo else t.replace(tzinfo=UTC)
+        return t.astimezone(UTC).isoformat(timespec="milliseconds")
+
+    now = datetime.now(UTC)
+    until = utc(args.until, now)
+    since = utc(args.since, datetime.fromisoformat(until) - timedelta(days=args.days))
+    exec_params = ExecParams(
+        max_contracts=args.max_contracts, min_edge=args.min_edge_cents / 100,
+        leg1_limit=args.leg1, leg1_extra=args.leg1_extra_cents / 100,
+        hedge_extra=args.hedge_extra_cents / 100, retry_allow=args.retry_allow_cents / 100,
+        hedge_delay=args.hedge_delay_ms / 1000, depth_fraction=args.depth_fraction)
+    strategy = build(args.strategy, age=args.age, min_cents=args.min_cents,
+                     exec_params=exec_params)
+    db = sqlite3.connect(get_settings().research_db, timeout=60)
+    try:
+        rr = replay_window(db, strategy, since=since, until=until,
+                           latency=LatencyModel.parse(args.latency), fill_model=args.fill_model,
+                           lag_q=int(args.fill_lag[1:]) / 100, max_age=args.max_age,
+                           seed=args.seed, check=not args.no_check)
+        print("\n".join(summary_lines(rr, strategy)))
+        if not args.no_save:
+            print(f"stored as replay run {save(db, rr, strategy)}")
+    finally:
+        db.close()
+
+
 def cmd_research_nightly() -> None:
     """Runs the nightly research steps in order; for now the pull. Exits 1 if a step fails."""
     if not research_pull_once():
@@ -1023,6 +1062,33 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sub.add_parser("research-nightly", help="the research box's nightly steps (pull, ...)")
 
+    p = sub.add_parser("replay", help="replay recorded 15-minute episodes under a strategy")
+    p.add_argument("--strategy", choices=["fixed_age", "age_edge"], default="fixed_age")
+    p.add_argument("--age", type=float, default=0.15, help="entry age in seconds")
+    p.add_argument("--min-cents", type=float, help="age_edge: minimum net edge, cents/contract")
+    p.add_argument("--days", type=float, default=7.0, help="window length ending at --until")
+    p.add_argument("--since", help="window start (ISO, UTC unless given)")
+    p.add_argument("--until", help="window end (ISO, UTC unless given; default now)")
+    p.add_argument("--latency", default="probe",
+                   help="probe (draw from the probes), p50/p90/p99, or PM_MS,K_MS")
+    p.add_argument("--fill-model", choices=["lagged", "paper"], default="lagged")
+    p.add_argument("--fill-lag", default="p50", help="feed-lag quantile for lagged fills")
+    p.add_argument("--max-age", type=float, default=1.0, help="stop looking after this age")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--max-contracts", type=float, default=10)
+    p.add_argument("--min-edge-cents", type=float, default=1.0,
+                   help="refuse entries whose planned edge is below this, cents/contract")
+    p.add_argument("--leg1", choices=["edge", "planned"], default="edge",
+                   help="PM limit: highest price keeping the minimum edge, or the planned price")
+    p.add_argument("--leg1-extra-cents", type=float, default=0.0)
+    p.add_argument("--hedge-extra-cents", type=float, default=0.0,
+                   help="added to the first Kalshi attempt's break-even limit")
+    p.add_argument("--retry-allow-cents", type=float, default=3.0)
+    p.add_argument("--hedge-delay-ms", type=float, default=0.0)
+    p.add_argument("--depth-fraction", type=float, default=0.5)
+    p.add_argument("--no-check", action="store_true", help="skip the paper-trade check")
+    p.add_argument("--no-save", action="store_true", help="print only; do not store the run")
+
     p = sub.add_parser("opportunities", help="summarize recorded opportunity episodes")
     p.add_argument("--hours", type=float, default=24.0)
     p.add_argument("--merge-gap", type=float, default=120.0,
@@ -1121,6 +1187,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "research-pull":
             if not research_pull_once(check_only=args.check):
                 raise SystemExit(1)
+        elif args.cmd == "replay":
+            cmd_replay(args)
         elif args.cmd == "research-nightly":
             cmd_research_nightly()
         elif args.cmd == "opportunities":

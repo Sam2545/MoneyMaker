@@ -1,0 +1,232 @@
+"""Loads recorded 15-minute episodes and their pairs' book tapes from the research database.
+
+An episode's book states are the rows of its pair's tape (pair_ticks) from its open until its
+recorded_until (docs/SURVIVAL.md 3.3). Episodes shorter than the session's keep_min_s were kept
+only for a short_sample share, so each kept short episode weighs 1 / short_sample
+(docs/RESEARCH.md 2.2).
+"""
+from __future__ import annotations
+
+import bisect
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+# Recording statuses whose tape is whole through recorded_until.
+USABLE = ("complete", "truncated")
+# End reasons that mean the opportunity itself ended (docs/SURVIVAL.md 2.1).
+TERMINATIONS = ("edge_gone", "depth_gone", "market_closed")
+DEFAULT_KEEP_MIN_S = 0.25
+DEFAULT_SHORT_SAMPLE = 0.10
+
+Levels = list[tuple[float, float]]
+
+
+def ts(text: str | None) -> float | None:
+    """Returns a stored ISO time as epoch seconds, or None."""
+    return datetime.fromisoformat(text).timestamp() if text else None
+
+
+def utc_text(t: float) -> str:
+    """Returns epoch seconds as stored times are written (UTC ISO, milliseconds), for comparing
+    against stored times as text."""
+    return datetime.fromtimestamp(t, UTC).isoformat(timespec="milliseconds")
+
+
+def levels(text: str) -> Levels:
+    """Returns a stored level list ([[price, size], ...]) as floats."""
+    return [(float(p), float(s)) for p, s in json.loads(text)]
+
+
+@dataclass(frozen=True)
+class State:
+    """One taped book state of a pair: both books' YES bids and asks, best first."""
+
+    t: float
+    k_synced: bool
+    pm_synced: bool
+    k_bids: Levels
+    k_asks: Levels
+    pm_bids: Levels
+    pm_asks: Levels
+    k_exchange_t: float | None
+    pm_exchange_t: float | None
+    k_age_ms: float | None
+    pm_age_ms: float | None
+
+
+@dataclass
+class Tape:
+    """A pair's taped states in time order."""
+
+    times: list[float] = field(default_factory=list)
+    states: list[State] = field(default_factory=list)
+
+    def index_at(self, t: float) -> int:
+        """Returns the index of the latest state at or before t, or -1."""
+        return bisect.bisect_right(self.times, t) - 1
+
+    def at(self, t: float) -> State | None:
+        """Returns the latest state at or before t, or None."""
+        i = self.index_at(t)
+        return self.states[i] if i >= 0 else None
+
+    def first_at_or_after(self, t: float) -> int:
+        """Returns the index of the first state at or after t (len(states) if none)."""
+        return bisect.bisect_left(self.times, t - 1e-6)
+
+
+@dataclass(frozen=True)
+class PairInfo:
+    """What replay needs to know about a pair as it was when recorded."""
+
+    kalshi_id: str
+    pm_id: str
+    asset: str
+    polarity: str
+    k_rate: float
+    pm_rate: float
+    k_quantum: float
+    k_tick: float
+    pm_tick: float
+    close: float | None
+
+
+@dataclass
+class Episode:
+    """One recorded 15-minute episode with its weight and its pair's tape."""
+
+    uid: str
+    session: str
+    pair: PairInfo
+    start: float
+    end: float | None
+    end_reason: str | None
+    until: float
+    status: str
+    weight: float
+    opener: str | None
+    open_cents: float | None
+    tape: Tape
+
+    @property
+    def terminated(self) -> bool:
+        """Returns True when the opportunity itself ended (not only our view of it)."""
+        return self.end_reason in TERMINATIONS
+
+
+def session_sampling(db: sqlite3.Connection) -> dict[str, tuple[float, float]]:
+    """Returns each session's (keep_min_s, short_sample) from its stored config."""
+    out = {}
+    for uid, config in db.execute("SELECT session_uid, config FROM collector_sessions"):
+        s = json.loads(config or "{}").get("survival", {})
+        out[uid] = (float(s.get("survival_keep_min_s", DEFAULT_KEEP_MIN_S)),
+                    float(s.get("survival_short_sample", DEFAULT_SHORT_SAMPLE)))
+    return out
+
+
+def tick_sizes(db: sqlite3.Connection, ids: set[str]) -> dict[str, float]:
+    """Returns the stored tick size of each market id that has one."""
+    out = {}
+    for market_id, tick in db.execute(
+            "SELECT market_id, json_extract(snapshot, '$.tick_size') FROM markets"):
+        if market_id in ids and tick is not None:
+            out[market_id] = float(tick)
+    return out
+
+
+def pair_infos(db: sqlite3.Connection) -> dict[tuple[str, str], PairInfo]:
+    """Returns each recorded pair's latest snapshot as a PairInfo (pairs with a known polarity)."""
+    rows = db.execute("SELECT kalshi_id, pm_id, asset, routed, fees, kalshi_close, pm_close "
+                      "FROM pair_snapshots ORDER BY id").fetchall()
+    ticks = tick_sizes(db, {r[0] for r in rows} | {r[1] for r in rows})
+    out = {}
+    for k, p, asset, routed, fees, k_close, pm_close in rows:
+        polarity = json.loads(routed)[2] if routed else None
+        if polarity not in ("same", "inverted"):
+            continue
+        f = json.loads(fees or "{}")
+        closes = [c for c in (ts(k_close), ts(pm_close)) if c is not None]
+        out[(k, p)] = PairInfo(
+            k, p, asset or "?", polarity,
+            k_rate=float(f.get("kalshi_rate") or 0.07),
+            pm_rate=float(f.get("pm_theta") or f.get("pm_rate") or 0.0695),
+            k_quantum=float(f.get("kalshi_quantum") or 0.01),
+            k_tick=ticks.get(k, 0.01), pm_tick=ticks.get(p, 0.01),
+            close=min(closes) if closes else None)
+    return out
+
+
+def load_tape(db: sqlite3.Connection, kalshi_id: str, pm_id: str, lo: float, hi: float) -> Tape:
+    """Returns the pair's taped states with receive times in [lo, hi]."""
+    lo_text = utc_text(lo)
+    tape = Tape()
+    rows = db.execute(
+        "SELECT received_at, k_synced, pm_synced, k_bids, k_asks, pm_bids, pm_asks, "
+        "k_exchange_at, pm_exchange_at, k_age_ms, pm_age_ms FROM pair_ticks "
+        "WHERE kalshi_id = ? AND pm_id = ? AND received_at >= ? ORDER BY received_at, seq",
+        (kalshi_id, pm_id, lo_text))
+    for r in rows:
+        t = ts(r[0])
+        if t < lo:
+            continue
+        if t > hi:
+            break
+        tape.times.append(t)
+        tape.states.append(State(t, bool(r[1]), bool(r[2]), levels(r[3]), levels(r[4]),
+                                 levels(r[5]), levels(r[6]), ts(r[7]), ts(r[8]), r[9], r[10]))
+    return tape
+
+
+def load_episodes(db: sqlite3.Connection, since: str, until: str) -> list[Episode]:
+    """Returns the episodes opened in [since, until) whose recording is usable, with their tapes.
+
+    Episodes of pairs without a usable snapshot are left out. Each pair's tape is read once,
+    covering all of its episodes.
+    """
+    sampling = session_sampling(db)
+    pairs = pair_infos(db)
+    rows = db.execute(
+        "SELECT r.episode_uid, r.session_uid, r.kalshi_id, r.pm_id, r.started_at, r.ended_at, "
+        "r.end_reason, r.recorded_until, r.status, o.open_leg, o.open_cents "
+        "FROM episode_recordings r LEFT JOIN opportunities o ON o.episode_uid = r.episode_uid "
+        f"WHERE r.status IN ({', '.join('?' for _ in USABLE)}) "
+        "AND r.started_at >= ? AND r.started_at < ? ORDER BY r.started_at",
+        (*USABLE, since, until)).fetchall()
+    by_pair: dict[tuple[str, str], list[Episode]] = {}
+    for uid, session, k, p, start, end, reason, rec_until, status, opener, open_cents in rows:
+        info = pairs.get((k, p))
+        if info is None:
+            continue
+        st, en = ts(start), ts(end)
+        keep_min, share = sampling.get(session, (DEFAULT_KEEP_MIN_S, DEFAULT_SHORT_SAMPLE))
+        short = en is not None and en - st < keep_min
+        weight = 1 / share if short and share > 0 else 1.0
+        ep = Episode(uid, session, info, st, en, reason, ts(rec_until), status, weight,
+                     opener, open_cents, Tape())
+        by_pair.setdefault((k, p), []).append(ep)
+    out = []
+    for (k, p), eps in by_pair.items():
+        tape = load_tape(db, k, p, min(e.start for e in eps) - 0.001,
+                         max(e.until for e in eps) + 0.001)
+        for e in eps:
+            e.tape = tape
+            out.append(e)
+    out.sort(key=lambda e: e.start)
+    return out
+
+
+def feed_lags(episodes: list[Episode]) -> tuple[list[float], list[float]]:
+    """Returns every taped (Kalshi, PM) feed lag in seconds (receive minus exchange time)."""
+    k, pm, seen = [], [], set()
+    for e in episodes:
+        if id(e.tape) in seen:
+            continue
+        seen.add(id(e.tape))
+        for s in e.tape.states:
+            if s.k_exchange_t is not None:
+                k.append(s.t - s.k_exchange_t)
+            if s.pm_exchange_t is not None:
+                pm.append(s.t - s.pm_exchange_t)
+    return k, pm
