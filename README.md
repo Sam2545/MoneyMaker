@@ -272,6 +272,21 @@ uv run moneymaker research-pull --check    # only compare the local copy with th
 scripts/install_launchd.sh research install   # nightly job at 07:00 (research-nightly); research status / uninstall
 ```
 
+```bash
+uv run moneymaker replay --age 0.05                     # replay the last 7 days entering at 0.05 s
+uv run moneymaker replay --age 0.05 --latency p90 --fill-lag p90   # pessimistic timing
+uv run moneymaker replay --strategy age_edge --age 0.03 --min-cents 2 --leg1-extra-cents 1
+```
+
+`replay` runs every recorded 15-minute episode in the window through the executor's rules (PM leg,
+Kalshi hedge at break-even with two +3¢ retries, unwind at bid − 5¢, half of each level), with latency
+drawn from the hourly probes and the PM fill read where the order met the book (send + half the round
+trip + the taped feed lag; `--fill-model paper` reads it at the ack, as paper trading does). It first
+replays the window's real paper trades with their own latencies and prints how many agree, then prints
+trades, hedge rate, one-sided fills, net and $/day, with and without the last 3 minutes before close,
+and stores the run in `replay_runs` / `replay_results`. Short episodes kept only for a sample count
+1 / sample share.
+
 The pull runs `src/moneymaker/research/export_script.py` on the server over `ssh $RESEARCH_SSH_HOST`
 (default `ashburn`, key without passphrase), as `RESEARCH_SERVER_USER`, reading
 `RESEARCH_SERVER_DB` in one read transaction; nothing is deployed there. After merging, the mini must

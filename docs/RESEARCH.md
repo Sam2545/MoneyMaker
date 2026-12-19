@@ -19,6 +19,7 @@ Nothing here changes a trading setting automatically. Reports recommend; you dec
 | 2026-12-18 | Mac-era data deleted from the server and the mini. Server tape from 2026-12-17 10:06 UTC on is the only replay-grade data. A backup from just before the purge is on the server: `data/backups/pre-mac-purge-20261218T020951Z.db.gz`. |
 | 2026-12-18 | Mini becomes the research box. It keeps everything it pulls. |
 | 2026-12-19 | Step 1 (`research-pull`) built; the launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific on the mini. |
+| 2026-12-19 | Step 2 (`replay-engine`) built: `moneymaker replay`. Paper check on the first 7-day window: 95 of 96 paper trades agree, replayed net $41.97 against paper's $41.90. |
 | 2026-12-19 03:03 | Server `SURVIVAL_SHORT_SAMPLE` 0.10 -> 0.30 (episodes shorter than `SURVIVAL_KEEP_MIN_S` = 0.10 s). Old `.env` saved as `/home/moneymaker/env.bak-20261218`. |
 | - | Output: an HTML report with charts on the mini, plus a headline on the mini's own ntfy topic. |
 | - | Distance from strike and volatility start as stand-ins computed from the books; a spot price feed comes only if they turn out to predict anything (section 4.3). |
@@ -150,7 +151,9 @@ class Strategy(Protocol):
     def decide(self, s: DecisionState) -> Entry | None: ...
 ```
 
-`DecisionState` carries the feature row of section 4.1 plus the raw books. Built-in strategies:
+`DecisionState` (`research/replay.py`) carries the feature columns of section 4.1 that exist so
+far: volatility is missing until `pair_marks`, and update counts are the taped book changes in the last
+100 ms (at most one per 10 ms), until the recorder counters arrive. Built-in strategies:
 
 - `fixed_age(a)`: enter at the first state at or after age `a`; the paper trader's rule.
 - `age_edge(a, min_cents)`: also require a minimum net edge.
@@ -163,9 +166,12 @@ the data window, the code version and the dataset cutoff (`max(pair_ticks.id)`),
 
 ### 3.4 Check against real paper trades
 
-Each run first replays every real paper trade in its window at the trade's own decision time, with
-`--fill-model paper`. It reports how many outcomes agree and how far nets differ. Below 85% agreement
-the run is marked `check_failed` and its report says so.
+Each run first replays every real paper trade in its window (main and shadow traders) at the trade's
+own decision time, with `--fill-model paper`, its planned size (`planned`) and the round trips the
+paper simulator drew for it (the `leg1` and `leg2_0` send and ack times in its journal `timings`). It
+reports how many outcomes agree and how far nets differ. With at least 10 trades compared and below 85%
+agreement the run is marked `check_failed` and its summary says so. Paper trades from times without
+tape (recorder off) are counted as `no tape` and left out of the agreement.
 
 ## 4. Features and labels
 
@@ -334,9 +340,11 @@ src/moneymaker/research/
   pull.py       ssh export, merge, check, optional server prune
   db.py         research.db schema and migrations (feature_rows, replay_runs, replay_results, ...)
   tape.py       loads episodes, weights and per-pair tapes; book state at any time
-  latency.py    probe samples, quantiles, feed-lag distributions
-  replay.py     timing model, execution rules, outcomes
-  strategies.py fixed_age, age_edge, lookup, model
+  latency.py    probe samples, quantiles
+  replay.py     pricing, decision-state features, timing model, execution rules, outcomes
+  strategies.py fixed_age, age_edge (lookup, model later)
+  check.py      the paper-trade check
+  runs.py       a run over a window: summary, replay_runs / replay_results
   features.py   feature_rows builder
   search.py     grid search, bootstrap, smoothing, support rule
   stress.py     scenarios
@@ -349,7 +357,7 @@ src/moneymaker/research/
 | Command | Does |
 |---|---|
 | `moneymaker research-pull [--check]` | pull and verify; `--check` only compares counts (built) |
-| `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model lagged\|paper]` | one replay run, printed summary |
+| `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model lagged\|paper]` | one replay run, printed summary, stored in `replay_runs` / `replay_results` (built; see `--help` for the price and size options) |
 | `moneymaker research-features [--days N]` | build or extend `feature_rows` |
 | `moneymaker research-search [--days 7]` | grid search and support |
 | `moneymaker research-stress` | stress table |
