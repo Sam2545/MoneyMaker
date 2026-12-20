@@ -100,6 +100,7 @@ class Settings(BaseSettings):
     research_window_days: float = 7.0
     research_smooth_s: float = 0.03
     research_bootstrap: int = 2000
+    research_reports_dir: Path = Path("data/reports")
     pm_fee_theta: Decimal | None = None
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0

@@ -20,6 +20,7 @@ Nothing here changes a trading setting automatically. Reports recommend; you dec
 | 2026-12-18 | Mini becomes the research box. It keeps everything it pulls. |
 | 2026-12-19 | Step 1 (`research-pull`) built; the launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific on the mini. |
 | 2026-12-19 | Step 2 (`replay-engine`) built: `moneymaker replay`. Paper check on the first 7-day window: 95 of 96 paper trades agree, replayed net $41.97 against paper's $41.90. |
+| 2026-12-19 | Step 4 (`research-report`) built on top of step 3 (not yet merged): `research-report [--notify]`, last step of `research-nightly`. Pages: summary tiles, verdict, `V(a)` with 90% band and the last 24 h, difference from current, survival by opener, stress tables, replay vs paper for both traders, data health. With the feed gate, `V(a)` is $0 past about 0.46 s: entries that late almost all fell while the PM feed was behind. |
 | 2026-12-19 | Step 3 (`research-search`) built: `research-survival`, `research-search`, `research-stress`, all run by `research-nightly` (about 15 s). Then adjusted to the lag-cooldown gate (feed gate in the replay, fill lag from gate-open new messages). Result with both: 0.15 s makes $10.68/day (22 trades); ages 0.01-0.08 s look $2-24/day better over the week, but a* = 0.04 s chosen on the oldest 70% is **not supported** on the newest 30% (-$3.34 to +$5.04/day). At 0.15 s the gate holds 91 episodes and costs about $1.60/day in replay (an upper bound); PM lag p99 now costs 41% instead of all of it, and nothing else over 15%. |
 | 2026-12-19 03:03 | Server `SURVIVAL_SHORT_SAMPLE` 0.10 -> 0.30 (episodes shorter than `SURVIVAL_KEEP_MIN_S` = 0.10 s). Old `.env` saved as `/home/moneymaker/env.bak-20261218`. |
 | - | Output: an HTML report with charts on the mini, plus a headline on the mini's own ntfy topic. |
@@ -345,8 +346,9 @@ probes' `idle_ms` (an order after 150 s without one). Built in `research/stress.
 
 ## 9. Reports and notifications
 
-- `moneymaker research-report` writes `data/reports/YYYY-MM-DD/index.html` (self-contained, with
-  embedded PNGs) and keeps them all:
+- `moneymaker research-report` writes `data/reports/YYYY-MM-DD/index.html` (`RESEARCH_REPORTS_DIR`;
+  self-contained: inline SVG charts with a hover read-out and a table view each, light and dark, no
+  outside files or new dependencies) and keeps them all. Built in `research/report.py`; about 8 s:
   - survival curves (all episodes, and by opener and edge band) with confidence bands;
   - `V(a)` 0-1 s with its 90% band, the chosen `a*` and its smoothing window, current settings marked;
   - the 7-day curve against the last 24 h;
@@ -354,9 +356,10 @@ probes' `idle_ms` (an order after 150 s without one). Built in `research/stress.
   - the paper-trade check;
   - replayed against real paper results for both traders (main and shadow);
   - data health: pull status, rows per table, short-sample share, feed lag.
-- ntfy (the mini's own `NTFY_TOPIC`) at 07:30 Pacific: data pulled, `a*` and its $/day against current
-  settings, whether supported, worst stress result, and the `V(a)` chart attached as an image. Pull
-  failures are urgent.
+- ntfy (the mini's own `NTFY_TOPIC`) as the last nightly step, a few minutes after 07:00 Pacific:
+  current age and its $/day, `a*` and its $/day and whether supported, the worst stress result (other
+  than `feed gate off`), and the paper-check agreement. Pull failures are urgent. No image yet: the
+  report's charts are SVG, and a phone preview needs a PNG, which would need a plotting dependency.
 - I can publish any report as a page when you want to share one.
 
 ## 10. Code layout, commands and jobs
@@ -374,6 +377,8 @@ src/moneymaker/research/
   search.py     profit matrix, bootstrap, smoothing, support; search_runs
   stress.py     scenarios, breakeven latency, worst periods, peak capital; stress_runs
   survival.py   Kaplan-Meier fits per stratum from opportunities; survival_runs
+  feedgate.py   the paper trader's lag gate and cooldown rebuilt from the tape
+  report.py     the HTML report (inline SVG charts) and the phone headline
   features.py   feature_rows builder
   search.py     grid search, bootstrap, smoothing, support rule
   stress.py     scenarios
@@ -391,7 +396,8 @@ src/moneymaker/research/
 | `moneymaker research-search [--days 7]` | grid search and support (built) |
 | `moneymaker research-stress [--age A]` | stress table for the current age and a* (built) |
 | `moneymaker research-report [--send]` | HTML report, optional ntfy |
-| `moneymaker research-nightly` | pull, then features, search, stress and report, in order (today: pull, survival, search, stress) |
+| `moneymaker research-report [--notify]` | the HTML report from the newest stored runs; `--notify` sends the headline (built) |
+| `moneymaker research-nightly` | pull, then features, search, stress and report, in order (today: pull, survival, search, stress, report with headline) |
 
 The launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific.
 `scripts/install_launchd.sh research {install|uninstall|status|render DIR}` manages only this job, so the
