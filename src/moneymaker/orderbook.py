@@ -183,6 +183,23 @@ class OrderBook:
             return sorted(self.yes_asks.items())
         return sorted(((ONE - p, s) for p, s in self.yes_bids.items()))
 
+    def best_buy_price(self, side: Side) -> Decimal | None:
+        """Returns the best price a buyer of side pays, or None when there is nothing to buy.
+
+        Equals buy_levels(side)[0][0] without sorting the side: it reads the cached top
+        levels when they are there, and otherwise scans the side once.
+        """
+        cached = self._top
+        if cached is not None and cached[0] >= 1:
+            # A cached side shorter than n is the whole side, so an empty one means none.
+            bids, asks = cached[1]
+            if side is Side.YES:
+                return asks[0][0] if asks else None
+            return ONE - bids[0][0] if bids else None
+        if side is Side.YES:
+            return min(self.yes_asks) if self.yes_asks else None
+        return ONE - max(self.yes_bids) if self.yes_bids else None
+
     def walk(self, side: Side, size: Decimal, limit: Decimal | None = None) -> Fill:
         """Simulates buying up to size contracts of side, stopping at limit price if given."""
         remaining, cost, worst = size, ZERO, None

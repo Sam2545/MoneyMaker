@@ -78,20 +78,27 @@ def price_pair(
     Walks both ladders together and stops before the first marginal contract whose
     pre-rounding edge is below min_edge_per_contract. Each visible level is used up to
     depth_haircut of its size. Fees are then rounded per leg as one order each.
+
+    When either side is empty, or the best prices already fall short of
+    min_edge_per_contract, nothing can be sized: the ladders are not built and the empty
+    Edge is returned straight away. Most evaluations end here.
     """
+    pa, pb = a.book.best_buy_price(a.side), b.book.best_buy_price(b.side)
+    if pa is None or pb is None:
+        return _unsized(label, None, a, b)
+    rate_a, rate_b = fees.rate(a.market), fees.rate(b.market)
+    top_marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
+    if top_marginal < min_edge_per_contract:
+        return _unsized(label, top_marginal, a, b)
+
     ladder_a = [(p, s * depth_haircut) for p, s in a.book.buy_levels(a.side)]
     ladder_b = [(p, s * depth_haircut) for p, s in b.book.buy_levels(b.side)]
-    rate_a, rate_b = fees.rate(a.market), fees.rate(b.market)
     fills_a: list[tuple[Decimal, Decimal]] = []
     fills_b: list[tuple[Decimal, Decimal]] = []
     total = ZERO
     i = j = 0
-    rem_a = ladder_a[0][1] if ladder_a else ZERO
-    rem_b = ladder_b[0][1] if ladder_b else ZERO
-    top_marginal = None
-    if ladder_a and ladder_b:
-        pa, pb = ladder_a[0][0], ladder_b[0][0]
-        top_marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
+    rem_a = ladder_a[0][1]
+    rem_b = ladder_b[0][1]
     while i < len(ladder_a) and j < len(ladder_b):
         pa, pb = ladder_a[i][0], ladder_b[j][0]
         marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
@@ -128,6 +135,21 @@ def price_pair(
         top_marginal=top_marginal,
         fills_a=tuple(fills_a),
         fills_b=tuple(fills_b),
+    )
+
+
+def _unsized(label: str, top_marginal: Decimal | None, a: Leg, b: Leg) -> Edge:
+    """Returns the Edge price_pair gives when no contract can be sized."""
+    return Edge(
+        label=label,
+        contracts=ZERO,
+        cost=ZERO,
+        fees=ZERO,
+        net=ZERO,
+        days_to_settle=days_until(a.market, b.market),
+        top_marginal=top_marginal,
+        fills_a=(),
+        fills_b=(),
     )
 
 
