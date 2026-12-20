@@ -94,7 +94,7 @@ LIVE_TRADING=true uv run moneymaker test-order polymarket_us <slug> yes 0.05
 
 ## Latency probe (real orders, hourly, nothing fills)
 
-`moneymaker latency-probe` (the hourly `com.moneymaker.latency` agent, the only scheduled job
+`moneymaker latency-probe` (the server's hourly `moneymaker-probe` timer, the only scheduled job
 with `LIVE_TRADING=true`) places 10 resting 1-contract $0.01 buys per venue, one at a time,
 in a long-dated market, on whichever side has the dearer best ask (at least $0.05), and
 cancels each. Each venue is probed separately. It stores one row per
@@ -176,7 +176,7 @@ AUTO_TRADING=paper uv run moneymaker monitor --scope crypto --match "btc|bitcoin
 uv run moneymaker trades --paper --hours 24
 ```
 
-With `AUTO_TRADING=paper` (in `.env` for the launchd monitor) the monitor hands every live edge
+With `AUTO_TRADING=paper` (in the server's `.env`) the monitor hands every live edge
 to the executor once its episode has lasted `PAPER_MIN_SIGNAL_AGE_S` (default 2 s), at most once
 per episode and one trade at a time per market. Orders go to simulated venues that wait
 `PAPER_PM_LATENCY_MS` (default 200) or `PAPER_KALSHI_LATENCY_MS` (default 100), the measured
@@ -233,7 +233,7 @@ age instead, with its own simulated cash, budgets and caps, journal (`paper_trad
 halt file (`data/HALT.shadow`). Simulated orders only read the books, so neither trader changes
 what the other fills. The status adds one `shadow at ... s entry` line with its trades and
 net since restart, and `trades --shadow --hours N` prints its full summary. Shadow trades are
-not settled or copied to Supabase; compare the two by journal net.
+not settled; compare the two by journal net.
 
 `trades --paper` prints trades by status, net profit (locked on hedged contracts minus unwind
 losses) against what the signals expected, second-leg completion (the go-live bar is 90%) and
@@ -269,8 +269,7 @@ fixed ages, records the predicted chance it lasts the PM leg (0.25 s) and both l
 next to what actually happened.
 `alternate` switches recording on and off every `SURVIVAL_ALTERNATE_MIN` (60) minutes, so
 `survival-bench` can compare the two. Rows go through a bounded queue to a writer thread with
-its own SQLite connection, and none of this changes what the monitor or paper trader do. The
-recording tables stay local and are not copied to Supabase.
+its own SQLite connection, and none of this changes what the monitor or paper trader do.
 
 ## Research box (Mac mini)
 
@@ -280,7 +279,7 @@ replays, survival fits, threshold searches and reports ([docs/RESEARCH.md](docs/
 ```bash
 uv run moneymaker research-pull            # copy the server's new rows into data/research.db and check
 uv run moneymaker research-pull --check    # only compare the local copy with the server's row counts
-scripts/install_launchd.sh research install   # nightly job at 07:00 (research-nightly); research status / uninstall
+scripts/install_launchd.sh install   # nightly job at 07:00 (research-nightly); also status / uninstall
 ```
 
 ```bash
@@ -320,126 +319,20 @@ The pull runs `src/moneymaker/research/export_script.py` on the server over `ssh
 hold exactly the server's row count in each table's id range, or the run fails; two failed runs in a
 row send an urgent ntfy. Runs are logged in the `research_pulls` table.
 
-## Online copy (Supabase)
-
-`moneymaker sync` copies new episodes, paper and live trades, and each status summary to a
-Supabase Postgres database; the launchd job `com.moneymaker.sync` runs it every 5 minutes and
-does nothing until `SUPABASE_DB_URL` is set. The mini's SQLite database stays the source of
-truth: rows copy by local id with inserts that skip rows already there, so a failed or repeated
-run never loses or duplicates anything, and three failed runs in a row send an urgent ntfy alert.
-
-One-time setup:
-1. Supabase → Account → Security: turn on two-factor login.
-2. Make a password for the writer account on the mini:
-   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
-3. Supabase → SQL Editor: paste `deploy/supabase/schema.sql`, replace
-   `REPLACE_WITH_A_LONG_RANDOM_PASSWORD` with that password **in the editor only**, and run it.
-   It creates the private `moneymaker` schema (not served by Supabase's auto-generated API),
-   the tables with row-level security, and `mm_writer`, which can only insert rows.
-4. Supabase → **Connect** → Session pooler: copy the connection string, change the username
-   from `postgres.<ref>` to `mm_writer.<ref>`, and put the writer password in place of
-   `[YOUR-DATABASE-PASSWORD]`. Add it to the mini's `.env` as `SUPABASE_DB_URL=...` (never to
-   git or chat).
-5. On the mini: `uv run moneymaker sync --check` (should say it connected over TLS), then
-   `uv run moneymaker sync` for the first copy and `scripts/install_launchd.sh install`.
-
-After pulling a version that adds tables or columns, rerun `deploy/supabase/schema.sql` in the
-SQL editor (it only adds what is missing) before restarting the monitor and sync, or the sync
-fails on the new columns until you do.
-
-Browse it from any computer in Supabase's Table Editor: pick schema `moneymaker`. The database
-accepts logins from any IP, so the writer password and your Supabase login are what protect it.
-
-## Running on a Mac mini
-
-The Mac mini is the main host. It runs three LaunchAgents, started at login:
-`com.moneymaker.monitor` (restarted if it exits), `com.moneymaker.backup` (nightly snapshot) and
-`com.moneymaker.healthcheck` (heartbeat check every minute). AI discovery is **not** scheduled:
-run `uv run moneymaker match --scope crypto --match "btc|bitcoin|eth|sol|xrp"` by hand when you
-want to look for new templates, then `moneymaker review` to grade them; the monitor picks up new
-approvals at its next refresh.
-
-**One main copy of `data/matches.db`.** Once the mini runs, it holds the main database: grade
-pairs (`review`) and run `match` there, locally or over SSH. Do not keep writing a separate
-`data/matches.db` on the laptop; the two would diverge with no way to merge them.
-
-1. **Keep it awake and running.** System Settings → Energy: turn on *Prevent automatic sleeping
-   when the display is off* and *Start up automatically after a power failure* (or
-   `sudo pmset -a sleep 0 disksleep 0 autorestart 1`). Turn on automatic login for the user that
-   runs the agents (System Settings → Users & Groups), since LaunchAgents only start in a
-   logged-in session. Use wired ethernet, and put the mini on a UPS before it trades.
-2. **No surprise reboots.** System Settings → General → Software Update → Automatic Updates:
-   turn off *Install macOS updates* (keep security responses and system files on if you like)
-   and install updates yourself when nothing is running.
-3. **FileVault.** With FileVault on, automatic login is disabled and the mini waits at the unlock
-   screen after every reboot, so the agents stay down until someone logs in. Either keep
-   FileVault on and log in after reboots (use `sudo fdesetup authrestart` for planned restarts),
-   or turn it off and accept that the keys below sit unencrypted on disk.
-4. **Remote access (optional).** To grade pairs or pull backups from the laptop, turn on
-   System Settings → General → Sharing → *Remote Login* for your user only, with key-based SSH.
-   Keep it reachable on your home network or over [Tailscale](https://tailscale.com); do not
-   forward port 22 on your router.
-5. **Install.** Install [uv](https://docs.astral.sh/uv/) (it lands in `~/.local/bin`), clone the
-   repo to `~/personal/MoneyMaker` and run `uv sync`. Copy these from your laptop, which are not
-   in git:
-   - `.env` (API keys; add `MONITOR_PING_URL`, see step 8), `chmod 600`,
-   - `secrets/kalshi.pem` (`chmod 600`),
-   - `data/matches.db`, your decisions and templates. Copy a consistent snapshot with
-     `sqlite3 data/matches.db ".backup /tmp/matches.db"` and move that file, not the live
-     `-wal` / `-shm` files.
-6. **Start.** `scripts/install_launchd.sh install` writes the three plists to
-   `~/Library/LaunchAgents` with this repo's path and starts them with
-   `launchctl bootstrap gui/$UID`. `scripts/install_launchd.sh render DIR` only writes them to
-   DIR for inspection.
-7. **Backups.** `com.moneymaker.backup` snapshots `data/matches.db` at 03:17 into
-   `data/backups/matches-<UTC>.db.gz`, checks each with `pragma integrity_check` and keeps the
-   newest 14. These stay on the mini, so copy one off it regularly from the laptop:
-   `scripts/pull_backup.sh --mac you@<mini>.local` snapshots, copies and verifies it into
-   `data/backups/`. To restore, `scripts/install_launchd.sh uninstall`, `gunzip -c` the snapshot
-   over `data/matches.db`, delete any `matches.db-wal` / `-shm`, and install again.
-8. **Liveness alerts.** The monitor writes `data/monitor.heartbeat` every minute and
-   `com.moneymaker.healthcheck` GETs `MONITOR_PING_URL` from `.env` only while that heartbeat is
-   under 3 minutes old. Point it at a dead-man's-switch check (for example a free
-   [healthchecks.io](https://healthchecks.io) check with a 1-minute period and a few minutes'
-   grace) so you are emailed when pings stop, whether the monitor wedged, crashed, or the mini
-   lost power or network. Each ping is a `POST` carrying `data/status.txt`, which the monitor
-   rewrites every 5 minutes: today's opportunity episodes and, with `AUTO_TRADING=paper`, the
-   last 24 hours of paper trades (count by status, net vs expected, second-leg completion, and
-   one line per capital class).
-   Open the check on healthchecks.io and click an entry under **Events** to read it.
-   **Phone updates.** Install the free [ntfy](https://ntfy.sh) app, make up a long random topic
-   (e.g. from `python3 -c "import secrets; print('mm-' + secrets.token_urlsafe(18))"`), subscribe
-   to it in the app, and add `NTFY_TOPIC=<that topic>` to `.env`. Anyone who knows the topic
-   can read it, so treat it as a password; messages hold only counts and profits. Then
-   `uv run moneymaker notify-test` sends a test and, after `scripts/install_launchd.sh install`,
-   the monitor pushes the status summary (opportunities, paper trades, worst event-loop delay)
-   once at start and every `NOTIFY_EVERY_HOURS` (default 2), followed by that interval's
-   trades, best net first (up to 15, kept under ntfy's 4 KB limit): average fill prices, the
-   per-contract edge after fees, contracts traded against those available, and net against
-   expected. It also sends an urgent alert whenever
-   `data/HALT` or `data/HALT.paper` appears. At 8am local time the `com.moneymaker.daily` agent
-   sends the 24-hour summary (`moneymaker daily-report`, add `--send` to push it): settled
-   profit, locked against expected, each capital class, refusals by reason, feed and latency
-   probe health, and up to three suggestions.
-9. **Check.** `scripts/install_launchd.sh status` shows each agent's state, the heartbeat age
-   and the newest snapshots. Logs go to `data/logs/monitor-YYYY-MM-DD.log` and
-   `data/logs/launchd-<job>.log`, daily summaries to
-   `data/logs/opportunities-YYYY-MM-DD.{json,md}`, and `uv run moneymaker opportunities` prints
-   the last 24 hours.
-10. **Update.** `git pull && uv sync && scripts/install_launchd.sh install` restarts the agents
-    on the new code. `scripts/install_launchd.sh uninstall` stops and removes them.
-
-`scripts/run_job.sh <command> [args...]` runs any `moneymaker` command the same way the agent does,
+`scripts/run_job.sh <command> [args...]` runs any `moneymaker` command the way the nightly job does,
 appending to `data/logs/<command>-YYYY-MM-DD.log`.
 
-## Running on a VPS (Oracle Cloud Always Free)
+## Running on the server (VPS)
 
-An alternative to the Mac mini; run only one of the two.
+The server runs the monitor and every scheduled job; the Mac mini only does research (above).
+The steps below use Oracle Cloud Always Free as the example host.
 
 The monitor runs as the systemd service `moneymaker-monitor` under a dedicated `moneymaker` user,
 starts at boot without anyone logging in and restarts 30 s after it exits. Its output goes to
 journald; daily summaries still go to `data/logs/opportunities-YYYY-MM-DD.{json,md}`. AI
-discovery (`moneymaker match`) is not scheduled, as on the Mac mini.
+discovery is not scheduled: run `uv run moneymaker match --scope crypto --match "btc|bitcoin|eth|sol|xrp"`
+by hand when you want to look for new templates, then `moneymaker review` to grade them; the
+monitor picks up new approvals at its next refresh.
 
 **One main copy of `data/matches.db`.** Once the VM runs, it holds the main database: grade pairs
 (`review`) and run `match` there over SSH. Do not keep writing a separate `data/matches.db` on the
@@ -489,9 +382,9 @@ laptop; the two would diverge with no way to merge them.
      Without `--move` the checkout is copied instead.
 
    `install` installs git, curl, sqlite3 and rsync, creates the `moneymaker` user, installs uv for
-   it, runs `uv sync`, creates `data/logs` and `secrets` (mode 700), writes
-   `/etc/systemd/system/moneymaker-monitor.service` and enables it. It starts the service only
-   once `.env` exists. It is safe to rerun. To change the monitor arguments, run it as
+   it, runs `uv sync`, creates `data/logs` and `secrets` (mode 700), writes the monitor service
+   and the backup, healthcheck, probe and daily timers from `deploy/` to `/etc/systemd/system`
+   and enables them. It starts them only once `.env` exists. It is safe to rerun. To change the monitor arguments, run it as
    `sudo MONITOR_ARGS='--scope crypto --match btc|eth' scripts/setup_vps.sh install`, or add an
    `Environment="MONITOR_ARGS=..."` override with `sudo systemctl edit moneymaker-monitor`.
 4. **Copy the files that are not in git.** From the laptop, with a consistent database snapshot:
@@ -537,6 +430,23 @@ laptop; the two would diverge with no way to merge them.
    [healthchecks.io](https://healthchecks.io) check with a 1-minute period and a few minutes'
    grace) so you are emailed when pings stop, whether the monitor wedged, crashed or the VM
    disappeared. Without `MONITOR_PING_URL` the check still runs and logs, but nothing alerts.
+   Each ping is a `POST` carrying `data/status.txt`, which the monitor rewrites every 5 minutes:
+   today's opportunity episodes and, with `AUTO_TRADING=paper`, the last 24 hours of paper
+   trades. Open the check on healthchecks.io and click an entry under **Events** to read it.
+8. **Phone updates.** Install the free [ntfy](https://ntfy.sh) app, make up a long random topic
+   (e.g. from `python3 -c "import secrets; print('mm-' + secrets.token_urlsafe(18))"`), subscribe
+   to it in the app, and add `NTFY_TOPIC=<that topic>` to `.env`. Anyone who knows the topic
+   can read it, so treat it as a password; messages hold only counts and profits.
+   `uv run moneymaker notify-test` sends a test. The monitor pushes the status summary once at
+   start and every `NOTIFY_EVERY_HOURS` (default 2), followed by that interval's trades, best
+   net first (up to 15, kept under ntfy's 4 KB limit), and an urgent alert whenever `data/HALT`
+   or `data/HALT.paper` appears. `moneymaker-daily.timer` sends the 24-hour summary
+   (`moneymaker daily-report --send`) at 8am Pacific: settled profit, locked against expected,
+   each capital class, refusals by reason, feed and latency probe health, and up to three
+   suggestions.
+9. **Order probe.** `moneymaker-probe.timer` runs `moneymaker latency-probe --orders 10` every
+   hour with `LIVE_TRADING=true` set in that unit only (see Latency probe above). Read its
+   results with `sudo journalctl -u moneymaker-probe -n 20`.
 
 ## Tests
 

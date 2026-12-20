@@ -13,7 +13,7 @@ import random
 import sqlite3
 from dataclasses import dataclass, field
 
-from moneymaker.research.tape import ts, utc_text
+from moneymaker.research.tape import ts
 
 VENUES = ("kalshi", "polymarket_us")
 
@@ -136,8 +136,3 @@ class Latencies:
             return self._fixed
         return (rng.choice(self.probes.run_at("polymarket_us", t)),
                 rng.choice(self.probes.run_at("kalshi", t)))
-
-
-def window_text(since: float, until: float) -> str:
-    """Returns a window as UTC text, for printing."""
-    return f"{utc_text(since)[:16]} to {utc_text(until)[:16]} UTC"

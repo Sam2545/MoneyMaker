@@ -70,7 +70,6 @@ class Settings(BaseSettings):
     ntfy_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0
-    supabase_db_url: SecretStr | None = None
     survival_engine: Literal["off", "on", "alternate"] = "off"
     # Episodes that started earlier are left out of survival fits, calibration and episode
     # reports. Before update batching went live (Dec 15 22:20 UTC) the event loop fell up to

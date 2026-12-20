@@ -1,0 +1,11 @@
+# Rendered by scripts/setup_vps.sh into /etc/systemd/system/moneymaker-daily.timer.
+[Unit]
+Description=Send the MoneyMaker daily paper summary at 8:00 am Pacific
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 America/Los_Angeles
+Persistent=true
+Unit=moneymaker-daily.service
+
+[Install]
+WantedBy=timers.target

@@ -603,13 +603,10 @@ cash counts as spendable only once the venue reports it so.
 
 ## 8. Storage and services
 
-**Implemented (2026-12-09).** SQLite on the mini remains the store of record. `moneymaker sync`
-(launchd, every 5 min, a separate process so database calls never touch the monitor's event
-loop) copies `opportunities`, `paper_trades`, `trades` and status snapshots into the private
-`moneymaker` schema of a Supabase Postgres project, keyed by local id with
-`ON CONFLICT DO NOTHING`. The owner chose a database reachable from any IP; it is protected by
-an insert-only `mm_writer` role whose password lives only in the mini's `.env`, row-level
-security, a schema the Data API does not serve, and the owner's 2FA login for browsing.
+**Removed (2026-12-20).** A `moneymaker sync` copy to a Supabase Postgres project was built on
+2026-12-09 but never switched on, and was removed. SQLite on the server is the store of record;
+the research box keeps its own copy (`data/research.db`, docs/RESEARCH.md). The Postgres plan
+below is kept for reference only.
 
 - **Postgres:**
   - `markets` (with `rules_hash`, embedding via pgvector)

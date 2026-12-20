@@ -251,8 +251,7 @@ As in 2.1, with `censored` stored on the episode.
 ### 4.1 Migrations
 
 `MatchStore` only has `_add_missing_columns` (nullable TEXT). Add ordered migrations keyed by
-`PRAGMA user_version`, each run once in a transaction. The Supabase side is idempotent SQL
-appended to `deploy/supabase/schema.sql`.
+`PRAGMA user_version`, each run once in a transaction.
 
 ### 4.2 Local SQLite
 
@@ -400,6 +399,8 @@ Migration 4 (rollout step 4) adds `threshold_research_runs`, with:
 
 ### 4.3 Supabase
 
+Not built: the Supabase copy was removed on 2026-12-20, so everything stays in SQLite.
+
 - Same tables in schema `moneymaker`, with `timestamptz`, `jsonb` and
   `add column if not exists` for `opportunities`.
 - RLS on every table. `mm_writer` gets only insert on the new tables, and every table is copied
@@ -423,7 +424,6 @@ Migration 4 (rollout step 4) adds `threshold_research_runs`, with:
 | `survival/km.py`, `strata.py`, `engine.py` | Fits and predictions (step 3). |
 | `survival/research.py` | Replay, profit matrix, bootstrap and validation (step 4). Its own process, never inside the monitor. |
 | `matching/store.py` | Versioned migrations. |
-| `sync.py`, `deploy/supabase/schema.sql` | New tables and columns. |
 | `execution/*` | No change. |
 
 ## 6. Rollout
