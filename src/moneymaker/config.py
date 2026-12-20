@@ -88,6 +88,9 @@ class Settings(BaseSettings):
     survival_kalshi_latency_ms: float = 100.0
     survival_recovery_s: float = 2.0
     survival_queue_max: int = 50_000
+    # Every this many ms while recording, one pair_marks row per watched 15-minute pair (best
+    # bid and ask of both books and their message counts). 0 turns marks off.
+    survival_mark_ms: float = 250.0
     survival_fit_days: float = 7.0
     survival_min_at_risk: int = 30
     survival_refit_min: float = 60.0

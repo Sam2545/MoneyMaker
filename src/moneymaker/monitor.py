@@ -276,6 +276,8 @@ class Monitor:
         self.feed_lag_ms: dict[str, list[float]] = defaultdict(list)
         self.last_feed_lag_ms: dict[str, float] = {}
         self.feed_cooldown: FeedCooldown | None = None
+        # Book messages applied per book this session; the survival recorder stores them.
+        self.book_updates: dict[BookKey, int] = defaultdict(int)
         self.books_added_at: datetime | None = None
         self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
@@ -338,6 +340,7 @@ class Monitor:
         t0 = time.perf_counter()
         key = (venue, book.venue_market_id)
         self.updates += 1
+        self.book_updates[key] += 1
         seen = self.clock()
         prev = self.last_book_at.get(venue)
         gap_ms = lag_ms = None
@@ -1323,12 +1326,13 @@ def attach_survival_recorder(monitor: Monitor, settings: Settings, session_uid: 
         kalshi_latency_s=settings.survival_kalshi_latency_ms / 1000,
         recovery_s=settings.survival_recovery_s, keep_min_s=settings.survival_keep_min_s,
         short_sample=settings.survival_short_sample, tick_ms=settings.survival_tick_ms,
-        queue_max=settings.survival_queue_max)
+        queue_max=settings.survival_queue_max, mark_s=settings.survival_mark_ms / 1000)
     recorder = SurvivalRecorder(session_uid, TickWriter(settings.match_db_path), config,
                                 fee_model=lambda: monitor.fee_model)
     monitor.evaluate_listeners.append(recorder.on_evaluate)
     monitor.watchers.append(recorder.watching)
     monitor.close_listeners.append(recorder.on_close)
+    recorder.book_updates = monitor.book_updates
     log.info("monitor.survival_recording", mode=settings.survival_engine, **config.as_dict())
     return recorder
 
@@ -1466,6 +1470,9 @@ async def run_monitor(
     gc_probe = GcProbe()
     gc_probe.install()
     recorder_task = asyncio.create_task(recorder.run()) if recorder is not None else None
+    marks_task = (asyncio.create_task(recorder.run_marks(
+        monitor.clock, lambda: monitor.pairs, lambda: monitor.books))
+        if recorder is not None else None)
     engine_task = (asyncio.create_task(engine.run(lambda: monitor.tracker.open.values(),
                                                   lambda: datetime.now(UTC)))
                    if engine is not None else None)
@@ -1619,7 +1626,7 @@ async def run_monitor(
             if trader is not None:
                 await trader.drain()
         monitor.tracker.close_all(datetime.now(UTC))
-        for task in (recorder_task, engine_task):
+        for task in (recorder_task, marks_task, engine_task):
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

@@ -428,3 +428,83 @@ def test_a_zero_tick_ms_keeps_every_state(tmp_path):
     rec.expire(clock())
     asyncio.run(rec.flush())
     assert len(ticks(store)) == 4
+
+
+def counted_setup(tmp_path, **cfg):
+    """Returns setup() with the recorder reading the monitor's book counters, as attached."""
+    mon, clock, store, rec = setup(tmp_path, **cfg)
+    rec.book_updates = mon.book_updates
+    return mon, clock, store, rec
+
+
+def test_ticks_carry_each_books_message_count(tmp_path):
+    """Updates that change nothing are not ticked but still counted on the next row."""
+    mon, clock, store, rec = counted_setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("pm", pm_book("0.50"))
+    clock.advance(0.2)
+    for _ in range(3):
+        mon.on_book("pm", pm_book("0.50"))          # same top: no new row
+    mon.on_book("kalshi", kalshi_book("0.41"))
+    clock.advance(0.1)
+    mon.on_book("kalshi", kalshi_book("0.49"))      # edge gone: the episode ends
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    rows = ticks(store)
+    assert [(r["k_updates"], r["pm_updates"]) for r in rows] == [(1, 1), (2, 4), (3, 4)]
+
+
+def test_a_coalesced_row_keeps_the_latest_counts(tmp_path):
+    mon, clock, store, rec = counted_setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    flicker(mon, clock, (0.0151, "0.41"), (0.001, "0.42"), (0.001, "0.43"), (0.1, "0.49"))
+    clock.advance(5)
+    rec.expire(clock())
+    asyncio.run(rec.flush())
+    assert [r["k_updates"] for r in ticks(store)] == [1, 4, 5]
+
+
+def marks(store: MatchStore) -> list[dict]:
+    return [dict(r) for r in store.db.execute(
+        "SELECT m.*, p.kalshi_id, p.pm_id, p.session_uid FROM pair_marks m "
+        "JOIN mark_pairs p ON p.id = m.pair ORDER BY m.id")]
+
+
+def test_marks_sample_watched_fifteen_minute_pairs(tmp_path):
+    mon, clock, store, rec = counted_setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    mon.on_book("kalshi", kalshi_book("0.41"))
+    rec.mark(clock(), mon.pairs, mon.books)
+    asyncio.run(rec.flush())
+    [m] = marks(store)
+    assert (m["kalshi_id"], m["pm_id"]) == pair().key
+    assert m["k_ask_mil"] == 410 and m["k_ask_size_c"] == 10_000 and m["k_synced"] == 1
+    assert m["pm_synced"] == 0 and m["pm_bid_mil"] is None
+    assert m["session_uid"] == "s1" and m["at_ms"] % 1000 == 0
+    assert (m["k_updates"], m["pm_updates"]) == (2, 0)
+    assert rec.heartbeat()["survival_marks"] == 1
+
+
+def test_no_marks_for_later_pairs_or_while_paused(tmp_path):
+    mon, clock, store, rec = counted_setup(tmp_path, close_in=timedelta(minutes=40))
+    rec.mark(clock(), mon.pairs, mon.books)
+    mon2, clock2, store2, rec2 = counted_setup(tmp_path / "b")
+    rec2.set_active(False, clock2())
+    rec2.mark(clock2(), mon2.pairs, mon2.books)
+    asyncio.run(rec.flush())
+    asyncio.run(rec2.flush())
+    assert marks(store) == [] and marks(store2) == []
+
+
+def test_marks_are_taken_on_a_timer(tmp_path):
+    mon, clock, store, rec = counted_setup(tmp_path, mark_s=0.01)
+
+    async def go():
+        task = asyncio.create_task(rec.run_marks(clock, lambda: mon.pairs, lambda: mon.books))
+        await asyncio.sleep(0.055)
+        task.cancel()
+        await rec.flush()
+
+    asyncio.run(go())
+    assert 3 <= len(marks(store)) <= 6

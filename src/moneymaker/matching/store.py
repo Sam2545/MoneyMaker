@@ -302,6 +302,30 @@ CREATE TABLE IF NOT EXISTS episode_paths (
 );
 CREATE INDEX IF NOT EXISTS episode_paths_started ON episode_paths (started_at);
 """
+TICK_COUNTER_FIELDS_8 = (("k_updates", "INTEGER"), ("pm_updates", "INTEGER"))
+MIGRATION_8 = """
+CREATE TABLE IF NOT EXISTS mark_pairs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_uid TEXT NOT NULL,
+    kalshi_id TEXT NOT NULL,
+    pm_id TEXT NOT NULL,
+    UNIQUE (session_uid, kalshi_id, pm_id)
+);
+-- About a million rows a day, so kept narrow: times in ms since the epoch, prices in
+-- thousandths of a dollar, sizes in hundredths of a contract, all integers.
+CREATE TABLE IF NOT EXISTS pair_marks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pair INTEGER NOT NULL,          -- mark_pairs.id
+    at_ms INTEGER NOT NULL,
+    k_synced INTEGER NOT NULL,
+    pm_synced INTEGER NOT NULL,
+    k_bid_mil INTEGER, k_bid_size_c INTEGER, k_ask_mil INTEGER, k_ask_size_c INTEGER,
+    pm_bid_mil INTEGER, pm_bid_size_c INTEGER, pm_ask_mil INTEGER, pm_ask_size_c INTEGER,
+    k_updates INTEGER NOT NULL,
+    pm_updates INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pair_marks_pair ON pair_marks (pair, at_ms);
+"""
 PATH_FIELDS = ("episode_uid", "session_uid", "started_at", "format", "points", "truncated",
                "path")
 
@@ -377,7 +401,7 @@ class MatchStore:
         """Applies each numbered migration newer than the database's user_version, in order."""
         migrations = (self._migration_1, self._migration_2, self._migration_3,
                       self._migration_4, self._migration_5, self._migration_6,
-                      self._migration_7)
+                      self._migration_7, self._migration_8)
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, step in enumerate(migrations, start=1):
             if number <= version:
@@ -424,6 +448,16 @@ class MatchStore:
         for name, kind in HEARTBEAT_FIELDS_6:
             if name not in have:
                 self.db.execute(f"ALTER TABLE monitor_heartbeats ADD COLUMN {name} {kind}")
+
+    def _migration_8(self) -> None:
+        """Adds book-message counters to pair_ticks and the pair_marks table."""
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(pair_ticks)")}
+        for name, kind in TICK_COUNTER_FIELDS_8:
+            if name not in have:
+                self.db.execute(f"ALTER TABLE pair_ticks ADD COLUMN {name} {kind}")
+        for statement in MIGRATION_8.split(";"):
+            if statement.strip():
+                self.db.execute(statement)
 
     def _migration_7(self) -> None:
         """Adds episode_paths: each episode's tradeable size and edge over time."""
