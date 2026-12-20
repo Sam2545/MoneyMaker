@@ -594,7 +594,8 @@ def cmd_replay(args) -> None:
         rr = replay_window(db, strategy, since=since, until=until,
                            latency=LatencyModel.parse(args.latency), fill_model=args.fill_model,
                            lag_q=int(args.fill_lag[1:]) / 100, max_age=args.max_age,
-                           seed=args.seed, check=not args.no_check)
+                           seed=args.seed, check=not args.no_check,
+                           feed_gate=not args.no_feed_gate)
         print("\n".join(summary_lines(rr, strategy)))
         if not args.no_save:
             print(f"stored as replay run {save(db, rr, strategy)}")
@@ -602,9 +603,112 @@ def cmd_replay(args) -> None:
         db.close()
 
 
+def research_window(days: float | None, since: str | None = None, until: str | None = None
+                    ) -> tuple[str, str]:
+    """Returns (since, until) as stored-time UTC text: the given bounds, or the last days
+    (RESEARCH_WINDOW_DAYS by default) ending now."""
+    from datetime import UTC, datetime, timedelta
+
+    from moneymaker.config import get_settings
+
+    def utc(text: str | None, default: datetime) -> str:
+        t = datetime.fromisoformat(text) if text else default
+        t = t if t.tzinfo else t.replace(tzinfo=UTC)
+        return t.astimezone(UTC).isoformat(timespec="milliseconds")
+
+    end = utc(until, datetime.now(UTC))
+    span = days if days is not None else get_settings().research_window_days
+    return utc(since, datetime.fromisoformat(end) - timedelta(days=span)), end
+
+
+def cmd_research_survival(days: float | None) -> None:
+    """Fits and prints the survival curves of the window's 15-minute episodes, and stores them."""
+    import sqlite3
+
+    from moneymaker.config import get_settings
+    from moneymaker.research import survival
+
+    since, until = research_window(days)
+    db = sqlite3.connect(get_settings().research_db, timeout=60)
+    try:
+        f = survival.fit(db, since, until)
+        print("\n".join(survival.summary_lines(f)))
+        print(f"stored as survival run {survival.save(db, f)}")
+    finally:
+        db.close()
+
+
+def cmd_research_search(args) -> None:
+    """Runs the entry-age grid search, prints it and stores it."""
+    import sqlite3
+
+    from moneymaker.config import get_settings
+    from moneymaker.research import search
+
+    s = get_settings()
+    since, until = research_window(args.days)
+    smooth = args.smooth if args.smooth is not None else s.research_smooth_s
+    cfg = search.SearchConfig(smooth_s=smooth, bootstrap=args.bootstrap or s.research_bootstrap,
+                              include_late=args.include_late, latency=args.latency,
+                              feed_gate=not args.no_feed_gate)
+    db = sqlite3.connect(s.research_db, timeout=60)
+    try:
+        r = search.search(db, since, until, cfg, current=args.current)
+        print("\n".join(search.summary_lines(r)))
+        print(f"stored as search run {search.save(db, r)}")
+    finally:
+        db.close()
+
+
+def cmd_research_stress(days: float | None, age: float | None) -> None:
+    """Runs the stress scenarios for the current age and a* (or --age), prints and stores them."""
+    import sqlite3
+
+    from moneymaker.config import get_settings
+    from moneymaker.research import search, stress
+
+    since, until = research_window(days)
+    db = sqlite3.connect(get_settings().research_db, timeout=60)
+    try:
+        current = search.current_age(db)
+        ages = {"current": current}
+        other = age if age is not None else search.latest_a_star(db)
+        if other is not None and abs(other - current) > 1e-9:
+            ages["a*" if age is None else "requested"] = other
+        r = stress.stress(db, since, until, ages)
+        print("\n".join(stress.summary_lines(r)))
+        print(f"stored as stress run {stress.save(db, r)}")
+    finally:
+        db.close()
+
+
 def cmd_research_nightly() -> None:
-    """Runs the nightly research steps in order; for now the pull. Exits 1 if a step fails."""
-    if not research_pull_once():
+    """Runs the nightly research steps in order: pull, survival, entry-age search, stress.
+
+    Later steps still run on the data already held when the pull fails. Exits 1 if any step
+    failed.
+    """
+    import traceback
+    from types import SimpleNamespace
+
+    ok = research_pull_once()
+    steps = (
+        ("survival", lambda: cmd_research_survival(None)),
+        ("search", lambda: cmd_research_search(SimpleNamespace(
+            days=None, smooth=None, bootstrap=None, include_late=False, latency="probe",
+            no_feed_gate=False,
+            current=None))),
+        ("stress", lambda: cmd_research_stress(None, None)),
+    )
+    for name, step in steps:
+        print(f"--- {name}")
+        try:
+            step()
+        except Exception:
+            ok = False
+            print(f"research {name} failed:")
+            traceback.print_exc()
+    if not ok:
         raise SystemExit(1)
 
 
@@ -1060,7 +1164,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--check", action="store_true",
                    help="only compare the local copy with the server's row counts")
 
-    sub.add_parser("research-nightly", help="the research box's nightly steps (pull, ...)")
+    sub.add_parser("research-nightly",
+                   help="the research box's nightly steps: pull, survival, search, stress")
+
+    p = sub.add_parser("research-survival", help="survival curves of 15-minute episodes")
+    p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
+
+    p = sub.add_parser("research-search", help="entry-age search 0-1 s with intervals")
+    p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
+    p.add_argument("--smooth", type=float, help="neighbourhood half-width, s (RESEARCH_SMOOTH_S)")
+    p.add_argument("--bootstrap", type=int, help="repetitions (RESEARCH_BOOTSTRAP)")
+    p.add_argument("--no-feed-gate", action="store_true",
+                   help="enter even while the live trader would count a feed as behind")
+    p.add_argument("--include-late", action="store_true",
+                   help="count trades entered under 3 minutes before close")
+    p.add_argument("--latency", default="probe", help="probe, p50/p90/p99, idle or PM_MS,K_MS")
+    p.add_argument("--current", type=float,
+                   help="the age to compare against (default: the paper trader's)")
+
+    p = sub.add_parser("research-stress", help="stress scenarios for the current age and a*")
+    p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
+    p.add_argument("--age", type=float, help="age to test beside the current one (default a*)")
 
     p = sub.add_parser("replay", help="replay recorded 15-minute episodes under a strategy")
     p.add_argument("--strategy", choices=["fixed_age", "age_edge"], default="fixed_age")
@@ -1070,7 +1194,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--since", help="window start (ISO, UTC unless given)")
     p.add_argument("--until", help="window end (ISO, UTC unless given; default now)")
     p.add_argument("--latency", default="probe",
-                   help="probe (draw from the probes), p50/p90/p99, or PM_MS,K_MS")
+                   help="probe (draw from the probes), p50/p90/p99, idle (cold), or PM_MS,K_MS")
     p.add_argument("--fill-model", choices=["lagged", "paper"], default="lagged")
     p.add_argument("--fill-lag", default="p50", help="feed-lag quantile for lagged fills")
     p.add_argument("--max-age", type=float, default=1.0, help="stop looking after this age")
@@ -1087,6 +1211,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--hedge-delay-ms", type=float, default=0.0)
     p.add_argument("--depth-fraction", type=float, default=0.5)
     p.add_argument("--no-check", action="store_true", help="skip the paper-trade check")
+    p.add_argument("--no-feed-gate", action="store_true",
+                   help="enter even while the live trader would count a feed as behind")
     p.add_argument("--no-save", action="store_true", help="print only; do not store the run")
 
     p = sub.add_parser("opportunities", help="summarize recorded opportunity episodes")
@@ -1189,6 +1315,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raise SystemExit(1)
         elif args.cmd == "replay":
             cmd_replay(args)
+        elif args.cmd == "research-survival":
+            cmd_research_survival(args.days)
+        elif args.cmd == "research-search":
+            cmd_research_search(args)
+        elif args.cmd == "research-stress":
+            cmd_research_stress(args.days, args.age)
         elif args.cmd == "research-nightly":
             cmd_research_nightly()
         elif args.cmd == "opportunities":
