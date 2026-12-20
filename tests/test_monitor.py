@@ -211,7 +211,7 @@ def test_migration_upgrades_an_old_database(tmp_path):
     db.commit()
     db.close()
     store = MatchStore(path)
-    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == 8
     cols = {r["name"] for r in store.db.execute("PRAGMA table_info(opportunities)")}
     assert {"end_reason", "censored", "horizon", "episode_uid"} <= cols
     assert store.start_session("x", "t", None, {}) == []

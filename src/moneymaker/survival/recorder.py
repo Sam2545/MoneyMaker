@@ -11,7 +11,14 @@ finished; it is written when at least one of them is kept. Recordings of episode
 before keep_min_s are kept only for a short_sample share of them, picked by their uid.
 
 A pair's tape holds at most one row per tick_ms slot: a later state in the same slot replaces
-the earlier one, except that the states at an episode's open and close are always kept.
+the earlier one, except that the states at an episode's open and close are always kept. Each
+row carries both books' message counts so far this session (k_updates, pm_updates), so the
+updates between any two rows, or a row and a mark, are a difference even across coalesced or
+dropped states.
+
+Between episodes the tape is silent, so every mark_s the recorder also writes one narrow
+pair_marks row per watched 15-minute pair: both books' best bid and ask with sizes and the same
+message counts. Marks are taken only while recording is active.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -63,6 +70,7 @@ class RecorderConfig:
     tick_ms: float = 10.0
     queue_max: int = 50_000
     flush_s: float = 1.0
+    mark_s: float = 0.25
 
     @property
     def post_s(self) -> float:
@@ -80,7 +88,7 @@ class RecorderConfig:
                 "pm_latency_s": self.pm_latency_s, "kalshi_latency_s": self.kalshi_latency_s,
                 "recovery_s": self.recovery_s, "keep_min_s": self.keep_min_s,
                 "short_sample": self.short_sample, "tick_ms": self.tick_ms,
-                "queue_max": self.queue_max,
+                "queue_max": self.queue_max, "mark_s": self.mark_s,
                 "flush_s": self.flush_s, "post_s": self.post_s, "record_s": self.record_s}
 
 
@@ -153,9 +161,12 @@ class TickWriter:
         self.path = str(path)
         self.db: sqlite3.Connection | None = None
         self.lock = threading.Lock()
+        self.pair_ids: dict[tuple[str, str, str], int] = {}
 
-    def write(self, ticks: list[tuple], other: list[tuple[str, tuple]]) -> float:
-        """Inserts ticks and other (sql, values) rows in one transaction; returns seconds."""
+    def write(self, ticks: list[tuple], other: list[tuple[str, tuple]],
+              marks: list[tuple] = ()) -> float:
+        """Inserts ticks, marks and other (sql, values) rows in one transaction; returns
+        seconds."""
         t0 = time.perf_counter()
         with self.lock:
             if self.db is None:
@@ -164,9 +175,23 @@ class TickWriter:
             with self.db:
                 if ticks:
                     self.db.executemany(TICK_SQL, [tick_row(t) for t in ticks])
+                if marks:
+                    self.db.executemany(MARK_SQL, [mark_row(self.pair_id(m[0], m[2], m[3]), m)
+                                                   for m in marks])
                 for sql, values in other:
                     self.db.execute(sql, values)
         return time.perf_counter() - t0
+
+    def pair_id(self, session: str, kalshi_id: str, pm_id: str) -> int:
+        """Returns the mark_pairs id of a session's pair, adding it on first use."""
+        key = (session, kalshi_id, pm_id)
+        if key not in self.pair_ids:
+            self.db.execute("INSERT OR IGNORE INTO mark_pairs (session_uid, kalshi_id, pm_id) "
+                            "VALUES (?, ?, ?)", key)
+            self.pair_ids[key] = self.db.execute(
+                "SELECT id FROM mark_pairs WHERE session_uid = ? AND kalshi_id = ? AND pm_id = ?",
+                key).fetchone()[0]
+        return self.pair_ids[key]
 
     def close(self) -> None:
         """Closes the worker connection."""
@@ -180,7 +205,15 @@ TICK_COLUMNS = (
     "session_uid", "seq", "kalshi_id", "pm_id", "received_at", "trigger", "direction",
     "net_cents", "contracts", "k_synced", "pm_synced", "k_seq", "pm_seq", "k_bids", "k_asks",
     "pm_bids", "pm_asks", "k_exchange_at", "pm_exchange_at", "k_age_ms", "pm_age_ms",
+    "k_updates", "pm_updates",
 )
+MARK_COLUMNS = (
+    "pair", "at_ms", "k_synced", "pm_synced", "k_bid_mil", "k_bid_size_c", "k_ask_mil",
+    "k_ask_size_c", "pm_bid_mil", "pm_bid_size_c", "pm_ask_mil", "pm_ask_size_c", "k_updates",
+    "pm_updates",
+)
+MARK_SQL = (f"INSERT INTO pair_marks ({', '.join(MARK_COLUMNS)}) "
+            f"VALUES ({', '.join('?' * len(MARK_COLUMNS))})")
 TICK_SQL = (f"INSERT INTO pair_ticks ({', '.join(TICK_COLUMNS)}) "
             f"VALUES ({', '.join('?' * len(TICK_COLUMNS))})")
 RECORDING_SQL = (
@@ -206,11 +239,38 @@ def fee_terms(model: FeeModel | None, pair) -> dict[str, str | None]:
 
 def tick_row(t: tuple) -> tuple:
     """Returns a queued tick as pair_ticks values, converting levels and times."""
-    (session, seq, kalshi_id, pm_id, now, trigger, direction, net_cents, contracts, k, p) = t
+    (session, seq, kalshi_id, pm_id, now, trigger, direction, net_cents, contracts, k, p,
+     k_updates, pm_updates) = t
     return (session, seq, kalshi_id, pm_id, iso(now), trigger, direction, net_cents, contracts,
             int(k[0]), int(p[0]), k[1], p[1], levels_json(k[2]), levels_json(k[3]),
             levels_json(p[2]), levels_json(p[3]), iso_or_none(k[4]), iso_or_none(p[4]),
-            age_ms(now, k[5]), age_ms(now, p[5]))
+            age_ms(now, k[5]), age_ms(now, p[5]), k_updates, pm_updates)
+
+
+def top_of(book: OrderBook | None) -> tuple:
+    """Returns (synced, bid, bid size, ask, ask size) of a book's best levels."""
+    if book is None:
+        return (False, None, None, None, None)
+    bids, asks = book.top(1)
+    bid = bids[0] if bids else (None, None)
+    ask = asks[0] if asks else (None, None)
+    return (book.synced, *bid, *ask)
+
+
+def scaled(v: Decimal | None, factor: int) -> int | None:
+    """Returns v times factor rounded to an integer, or None."""
+    return None if v is None else int((v * factor).to_integral_value())
+
+
+def mark_row(pair_id: int, m: tuple) -> tuple:
+    """Returns a queued mark as pair_marks values (see MIGRATION_8 for the units)."""
+    _, now, _, _, k, p, k_updates, pm_updates = m
+    nums = []
+    for side in (k, p):
+        nums += [scaled(side[1], 1000), scaled(side[2], 100), scaled(side[3], 1000),
+                 scaled(side[4], 100)]
+    return (pair_id, round(now.timestamp() * 1000), int(k[0]), int(p[0]), *nums, k_updates,
+            pm_updates)
 
 
 @dataclass
@@ -246,6 +306,15 @@ class SurvivalRecorder:
     in_flight: int = 0
     write_s: float = 0.0
     spent: list[float] = field(default_factory=list)
+    book_updates: dict[tuple[str, str], int] = field(default_factory=dict)
+    marks: list[tuple] = field(default_factory=list)
+    marked: int = 0
+    mark_spent: list[float] = field(default_factory=list)
+
+    def counts(self, key: tuple[str, str]) -> tuple[int, int]:
+        """Returns the pair's (Kalshi, PM) book message counts so far this session."""
+        return (self.book_updates.get(("kalshi", key[0]), 0),
+                self.book_updates.get(("pm", key[1]), 0))
 
     def watching(self, key: tuple[str, str]) -> bool:
         """Returns True while a recording of the pair is running and needs every update."""
@@ -286,7 +355,8 @@ class SurvivalRecorder:
             pin = started or any(rec.ended_at == now for rec in covers)
             self._tape(tape, (self.session_uid, 0, pair.key[0], pair.key[1],
                               now, trigger, edge.label if live else None, net,
-                              float(edge.contracts) if live else None, k, p), covers, now, pin)
+                              float(edge.contracts) if live else None, k, p,
+                              *self.counts(pair.key)), covers, now, pin)
         self.spent.append(time.perf_counter() - t0)
 
     def on_close(self, episode: Episode) -> None:
@@ -416,15 +486,47 @@ class SurvivalRecorder:
             self._finish_all(now)
         self.active = active
 
+    def mark(self, now: datetime, pairs, books) -> None:
+        """Queues one pair_marks row per watched pair settling within 15 minutes.
+
+        pairs maps keys to pairs with kalshi, pm and settles; books maps (venue, market id) to
+        books. Marks past queue_max waiting are not taken.
+        """
+        if not self.active or self.config.mark_s <= 0:
+            return
+        t0 = time.perf_counter()
+        horizon = now + timedelta(minutes=15)
+        for key, pair in pairs.items():
+            settles = pair.settles
+            if settles is None or not now < settles <= horizon:
+                continue
+            if len(self.marks) >= self.config.queue_max:
+                self.dropped += 1
+                break
+            self.marks.append((self.session_uid, now, key[0], key[1],
+                               top_of(books.get(("kalshi", key[0]))),
+                               top_of(books.get(("pm", key[1]))), *self.counts(key)))
+            self.marked += 1
+        self.mark_spent.append(time.perf_counter() - t0)
+
+    async def run_marks(self, clock: Callable[[], datetime], pairs: Callable[[], dict],
+                        books: Callable[[], dict]) -> None:
+        """Takes a mark every mark_s until cancelled."""
+        if self.config.mark_s <= 0:
+            return
+        while True:
+            await asyncio.sleep(self.config.mark_s)
+            self.mark(clock(), pairs(), books())
+
     async def flush(self) -> None:
         """Hands everything queued to the writer thread and waits for it to commit."""
-        if not self.queue and not self.other:
+        if not self.queue and not self.other and not self.marks:
             return
-        ticks, other = self.queue, self.other
-        self.queue, self.other = [], []
+        ticks, other, marks = self.queue, self.other, self.marks
+        self.queue, self.other, self.marks = [], [], []
         self.in_flight = len(ticks)
         try:
-            self.write_s += await asyncio.to_thread(self.writer.write, ticks, other)
+            self.write_s += await asyncio.to_thread(self.writer.write, ticks, other, marks)
             self.written += len(ticks)
         except Exception as exc:
             log.warning("survival.write_failed", ticks=len(ticks), error=repr(exc)[:300])
@@ -447,6 +549,7 @@ class SurvivalRecorder:
     def heartbeat(self) -> dict[str, Any]:
         """Returns the last interval's recorder fields and resets the interval counters."""
         spent = [s * 1e6 for s in self.spent]
+        mark_spent = [s * 1e6 for s in self.mark_spent]
         out = {
             "survival_active": self.active, "survival_ticks": self.ticks,
             "survival_written": self.written, "survival_skipped": self.skipped,
@@ -456,7 +559,11 @@ class SurvivalRecorder:
             "survival_write_ms": round(self.write_s * 1000, 1),
             "survival_us_p95": round(percentile(spent, 0.95), 1) if spent else 0.0,
             "survival_us_p99": round(percentile(spent, 0.99), 1) if spent else 0.0,
+            "survival_marks": self.marked,
+            "survival_mark_us_p99": (round(percentile(mark_spent, 0.99), 1)
+                                     if mark_spent else 0.0),
         }
         self.spent = []
+        self.mark_spent = []
         self.write_s = 0.0
         return out

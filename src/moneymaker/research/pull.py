@@ -27,7 +27,7 @@ EXPORT_SCRIPT = Path(__file__).with_name("export_script.py")
 
 # Rows are only ever inserted, with autoincrement ids handed out under SQLite's write lock.
 APPEND_TABLES = (
-    "collector_sessions", "collector_session_ends", "pair_snapshots", "pair_ticks",
+    "collector_sessions", "collector_session_ends", "pair_snapshots", "pair_ticks", "mark_pairs", "pair_marks",
     "episode_recordings", "opportunities", "episode_paths", "paper_trades",
     "paper_trades_shadow", "latency_probes", "monitor_heartbeats", "survival_fits",
     "survival_predictions",

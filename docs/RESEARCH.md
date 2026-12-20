@@ -20,6 +20,7 @@ Nothing here changes a trading setting automatically. Reports recommend; you dec
 | 2026-12-18 | Mini becomes the research box. It keeps everything it pulls. |
 | 2026-12-19 | Step 1 (`research-pull`) built; the launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific on the mini. |
 | 2026-12-19 | Step 2 (`replay-engine`) built: `moneymaker replay`. Paper check on the first 7-day window: 95 of 96 paper trades agree, replayed net $41.97 against paper's $41.90. |
+| 2026-12-20 | Step 5 (`recorder-counters`) built, not deployed: running book-message counts on `pair_ticks`, the `pair_marks` / `mark_pairs` tables (migration 8), `SURVIVAL_MARK_MS`. Needs a server deploy and a `survival-bench` run after a day. |
 | 2026-12-19 | Step 4 (`research-report`) built on top of step 3 (not yet merged): `research-report [--notify]`, last step of `research-nightly`. Pages: summary tiles, verdict, `V(a)` with 90% band and the last 24 h, difference from current, survival by opener, stress tables, replay vs paper for both traders, data health. With the feed gate, `V(a)` is $0 past about 0.46 s: entries that late almost all fell while the PM feed was behind. |
 | 2026-12-19 | Step 3 (`research-search`) built: `research-survival`, `research-search`, `research-stress`, all run by `research-nightly` (about 15 s). Then adjusted to the lag-cooldown gate (feed gate in the replay, fill lag from gate-open new messages). Result with both: 0.15 s makes $10.68/day (22 trades); ages 0.01-0.08 s look $2-24/day better over the week, but a* = 0.04 s chosen on the oldest 70% is **not supported** on the newest 30% (-$3.34 to +$5.04/day). At 0.15 s the gate holds 91 episodes and costs about $1.60/day in replay (an upper bound); PM lag p99 now costs 41% instead of all of it, and nothing else over 15%. |
 | 2026-12-19 03:03 | Server `SURVIVAL_SHORT_SAMPLE` 0.10 -> 0.30 (episodes shorter than `SURVIVAL_KEEP_MIN_S` = 0.10 s). Old `.env` saved as `/home/moneymaker/env.bak-20261218`. |
@@ -255,14 +256,21 @@ confidence intervals.
 
 Small changes to `survival/recorder.py` and `monitor.py`, deployed to the server:
 
-1. **Update counters:** every `pair_ticks` row gets `k_updates` and `pm_updates`, the number of book
-   messages per venue since the pair's previous row. That gives updates in the last 100 ms exactly,
-   even with the 10 ms cap.
-2. **`pair_marks`:** for every watched 15-minute pair, every 250 ms, a narrow row with `at`, the mids,
-   spreads and top sizes of both books, and the update counts since the last mark. About 1 M rows and
-   60 MB a day. It covers the time between episodes, which the tape does not, so volatility, update rate
-   and drift before an episode opens can be measured. A spot price column joins it if section 4.4 says
-   so.
+1. **Update counters (built):** every `pair_ticks` row gets `k_updates` and `pm_updates`, each book's
+   message count so far in the session (`Monitor.book_updates`). Stored as running counts rather than
+   per-row deltas: coalesced or dropped states cannot make them wrong, and the updates between any two
+   rows, or a row and a mark, are a difference. That gives updates in the last 100 ms exactly, even with
+   the 10 ms cap, including before an episode opens (from the nearest mark).
+2. **`pair_marks` (built):** for every watched pair settling within 15 minutes, every
+   `SURVIVAL_MARK_MS` (250), a row with both books' best bid and ask with sizes, sync flags and the same
+   running counts. Taken only while recording is active, so `survival-bench`'s on/off comparison
+   includes its cost. Kept narrow: the pair is a number into `mark_pairs` (session and both ids), time
+   is integer ms (`at_ms`), prices integer thousandths (`*_mil`), sizes integer hundredths of a contract
+   (`*_size_c`). Measured: 68 bytes a row with its index, about 1 M rows and 71 MB a day for three pairs
+   (text ids and times were 306 bytes, 317 MB a day). `mark()` costs about 5 us for six pairs and the
+   counter 0.04 us a message. It covers the time between episodes, which the tape does not, so
+   volatility, update rate and drift before an episode opens can be measured. A spot price column
+   joins it if section 4.4 says so. `research-pull` copies `mark_pairs` and `pair_marks`.
 3. `SURVIVAL_SHORT_SAMPLE=0.30` (done 2026-12-19).
 
 None of this touches trading. `survival-bench` must still pass (at most 50 µs added to the p99 of
