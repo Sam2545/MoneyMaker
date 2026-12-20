@@ -950,75 +950,6 @@ async def cmd_latency_probe(orders: int) -> None:
         raise SystemExit("latency probe failed for " + "; ".join(failed))
 
 
-class PgRemote:
-    """Adapts a psycopg connection to the sync's executemany / commit interface."""
-
-    def __init__(self, conn) -> None:
-        self.conn = conn
-
-    def executemany(self, query, rows) -> None:
-        with self.conn.cursor() as cur:
-            cur.executemany(query, rows)
-
-    def commit(self) -> None:
-        self.conn.commit()
-
-
-def cmd_sync(check: bool) -> None:
-    """Copies new local records to the online Postgres copy; --check only tests the login."""
-    import sqlite3
-
-    from moneymaker.config import get_settings
-    from moneymaker.monitor import STATUS_PATH
-    from moneymaker.sync import FAIL_ALERT_AFTER, record_failure, record_success, run_sync
-
-    settings = get_settings()
-    if settings.supabase_db_url is None:
-        print("SUPABASE_DB_URL is not set; nothing to sync")
-        return
-    import psycopg
-    from psycopg.types.json import Jsonb
-
-    db = sqlite3.connect(settings.match_db_path, timeout=30)
-    try:
-        with psycopg.connect(settings.supabase_db_url.get_secret_value(), sslmode="require",
-                             connect_timeout=15, prepare_threshold=None) as conn:
-            if check:
-                version = conn.execute("show server_version").fetchone()[0]
-                print(f"connected over TLS to Postgres {version}")
-                return
-            marker = Path(settings.match_db_path).with_name("sync_marker.json")
-            sent = run_sync(db, PgRemote(conn), STATUS_PATH, wrap_json=Jsonb, marker=marker)
-        record_success(db)
-        print("synced " + ", ".join(f"{k} {v}" for k, v in sent.items()))
-    except psycopg.Error as exc:
-        reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
-        failures = record_failure(db, reason)
-        if failures == FAIL_ALERT_AFTER:
-            asyncio.run(alert_sync_failing(reason, failures))
-        raise SystemExit(f"sync failed ({failures} in a row): {reason}") from None
-    finally:
-        db.close()
-
-
-async def alert_sync_failing(reason: str, failures: int) -> None:
-    """Sends an urgent phone alert that the online copy has stopped updating."""
-    from moneymaker.config import get_settings
-    from moneymaker.notify import Notifier
-
-    s = get_settings()
-    if s.ntfy_topic is None:
-        return
-    n = Notifier(s.ntfy_server, s.ntfy_topic.get_secret_value())
-    try:
-        await n.send("MoneyMaker: online sync failing",
-                     f"{failures} syncs in a row failed: {reason}\nLocal records are safe; "
-                     "they will copy once the database accepts writes again.",
-                     tags="warning", urgent=True)
-    finally:
-        await n.aclose()
-
-
 async def cmd_halt(reason: str) -> None:
     """Writes the HALT file and cancels every resting order on both venues."""
     from moneymaker.execution.manual import halt_all
@@ -1140,9 +1071,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("latency-probe",
                        help="time resting $0.01 orders on each venue and store the medians")
     p.add_argument("--orders", type=int, default=10, help="orders per venue (1-20)")
-
-    p = sub.add_parser("sync", help="copy new records to the online Postgres copy")
-    p.add_argument("--check", action="store_true", help="only test the database login")
 
     p = sub.add_parser("trades", help="summarize live or paper trades")
     p.add_argument("--paper", action="store_true", help="read the paper_trades table")
@@ -1293,8 +1221,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "kalshi-transfer":
             asyncio.run(cmd_kalshi_transfer(args.amount, args.source, args.destination,
                                             args.yes))
-        elif args.cmd == "sync":
-            cmd_sync(args.check)
         elif args.cmd == "paper-settle":
             asyncio.run(cmd_paper_settle())
         elif args.cmd == "daily-report":

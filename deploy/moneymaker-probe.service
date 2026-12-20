@@ -1,0 +1,29 @@
+# Rendered by scripts/setup_vps.sh into /etc/systemd/system/moneymaker-probe.service.
+# Triggered hourly by moneymaker-probe.timer. The only job allowed to place real orders:
+# 10 resting $0.01 buys per venue, each cancelled. LIVE_TRADING is set here and nowhere else.
+[Unit]
+Description=MoneyMaker hourly order-latency probe
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+WorkingDirectory=@REPO@
+Environment="PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="UV_CACHE_DIR=@HOME@/.cache/uv"
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LIVE_TRADING=true
+ExecStart=@HOME@/.local/bin/uv run --no-sync moneymaker latency-probe --orders 10
+TimeoutStartSec=15min
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moneymaker-probe
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@REPO@/data @HOME@/.cache/uv

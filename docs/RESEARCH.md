@@ -408,9 +408,8 @@ src/moneymaker/research/
 | `moneymaker research-nightly` | pull, then features, search, stress and report, in order (today: pull, survival, search, stress, report with headline) |
 
 The launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific.
-`scripts/install_launchd.sh research {install|uninstall|status|render DIR}` manages only this job, so the
-old monitor, latency, healthcheck, daily and backup jobs stay off. (Plain `install_launchd.sh install`
-would turn those back on: never run it on the mini.) Logs go to `data/logs/research-YYYY-MM-DD.log`.
+`scripts/install_launchd.sh {install|uninstall|status|render DIR}` manages it; it is the only job the
+script knows, since the monitor and its jobs run on the server. Logs go to `data/logs/research-YYYY-MM-DD.log`.
 
 Settings (`config.py`, all `RESEARCH_*`): `RESEARCH_DB` (`data/research.db`), `RESEARCH_SSH_HOST`
 (`ashburn`), `RESEARCH_SERVER_DB`, `RESEARCH_SERVER_USER` (`moneymaker`), `RESEARCH_WINDOW_DAYS` (7), `RESEARCH_SMOOTH_S` (0.03),

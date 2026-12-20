@@ -12,7 +12,6 @@ dependencies = [
     "structlog>=24.4",
     "fastembed>=0.9.1",
     "numpy>=2.5.4",
-    "psycopg[binary]>=3.2",
     "orjson>=3.13.0",
     "uvloop>=0.24.0",
 ]

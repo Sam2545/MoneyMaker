@@ -1,6 +1,7 @@
 #!/bin/bash
-# Installs and manages the moneymaker-monitor service, its nightly database snapshot timer and
-# its heartbeat check timer on an Ubuntu VPS. Run with sudo.
+# Installs and manages the moneymaker-monitor service and its timers on an Ubuntu VPS: the
+# nightly database snapshot, the once-a-minute heartbeat check, the hourly order-latency probe
+# (the only job allowed to place real orders) and the 8am Pacific daily summary. Run with sudo.
 # The AI discovery pipeline (moneymaker match) is not scheduled; run it manually.
 set -euo pipefail
 
@@ -18,8 +19,12 @@ UNITS=(
     "$SERVICE.service"
     moneymaker-backup.service moneymaker-backup.timer
     moneymaker-healthcheck.service moneymaker-healthcheck.timer
+    moneymaker-probe.service moneymaker-probe.timer
+    moneymaker-daily.service moneymaker-daily.timer
 )
-ENABLED=("$SERVICE.service" moneymaker-backup.timer moneymaker-healthcheck.timer)
+TIMERS=(moneymaker-backup.timer moneymaker-healthcheck.timer moneymaker-probe.timer
+    moneymaker-daily.timer)
+ENABLED=("$SERVICE.service" "${TIMERS[@]}")
 
 usage() {
     cat >&2 <<EOF
@@ -205,7 +210,7 @@ install_units() {
 start_if_ready() {
     if [ -f "$REPO/.env" ]; then
         systemctl restart "$SERVICE"
-        systemctl restart moneymaker-backup.timer moneymaker-healthcheck.timer
+        systemctl restart "${TIMERS[@]}"
         say "started $SERVICE and its timers; check it with: sudo $0 status"
     else
         say "not starting: $REPO/.env is missing. Copy these from your laptop, then run"
@@ -243,8 +248,7 @@ install_all() {
 status() {
     systemctl status "$SERVICE" --no-pager || true
     echo "--- timers"
-    systemctl list-timers moneymaker-backup.timer moneymaker-healthcheck.timer \
-        --no-pager --no-legend || true
+    systemctl list-timers "${TIMERS[@]}" --no-pager --no-legend || true
     echo "--- heartbeat"
     sudo -u "$APP_USER" "$REPO/scripts/healthcheck.sh" || true
     echo "--- snapshots"

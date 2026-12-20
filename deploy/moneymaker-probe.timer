@@ -1,0 +1,11 @@
+# Rendered by scripts/setup_vps.sh into /etc/systemd/system/moneymaker-probe.timer.
+[Unit]
+Description=Run the MoneyMaker order-latency probe every hour
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+Unit=moneymaker-probe.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,26 @@
+# Rendered by scripts/setup_vps.sh into /etc/systemd/system/moneymaker-daily.service.
+# Triggered by moneymaker-daily.timer. Sends the 24-hour paper summary to NTFY_TOPIC.
+[Unit]
+Description=MoneyMaker daily paper summary
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+WorkingDirectory=@REPO@
+Environment="PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="UV_CACHE_DIR=@HOME@/.cache/uv"
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@HOME@/.local/bin/uv run --no-sync moneymaker daily-report --send
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moneymaker-daily
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@REPO@/data @HOME@/.cache/uv
