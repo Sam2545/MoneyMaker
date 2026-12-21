@@ -10,6 +10,8 @@ from moneymaker.models import BookSnapshot, PriceLevel, Side, Venue
 
 ONE = Decimal(1)
 ZERO = Decimal(0)
+UNKNOWN = object()
+"""Marks a best price that must be looked up again from the levels."""
 
 
 class SequenceGap(Exception):
@@ -55,6 +57,10 @@ class OrderBook:
     """The exchange's own nanosecond stamp of the current state, where the venue sends one:
     finer than exchange_ts, it orders states of the same market arriving on several sockets."""
     _top: tuple | None = field(default=None, init=False, compare=False, repr=False)
+    # Best YES bid and ask prices (None for an empty side), kept up to date as levels change.
+    # UNKNOWN until first read, and again after the best level itself is removed.
+    _bid: object = field(default=UNKNOWN, init=False, compare=False, repr=False)
+    _ask: object = field(default=UNKNOWN, init=False, compare=False, repr=False)
 
     def invalidate(self) -> None:
         """Clears the book and marks it unsynced until the next full snapshot."""
@@ -64,6 +70,7 @@ class OrderBook:
         self.synced = False
         self.version += 1
         self._top = None
+        self._bid = self._ask = None
 
     def top(self, n: int) -> tuple[tuple[tuple[Decimal, Decimal], ...],
                                    tuple[tuple[Decimal, Decimal], ...]]:
@@ -108,6 +115,7 @@ class OrderBook:
         self.seq = seq
         self.synced = True
         self._top = None
+        self._bid = self._ask = UNKNOWN
         self._touch(exchange_ts)
 
     def check_seq(self, seq: int | None) -> None:
@@ -133,6 +141,7 @@ class OrderBook:
             levels.pop(price, None)
         else:
             levels[price] = size
+        self._track_best(book_side, price, size > 0)
         if seq is not None:
             self.seq = seq
         self._touch(exchange_ts)
@@ -154,23 +163,59 @@ class OrderBook:
             levels.pop(price, None)
         else:
             levels[price] = new_size
+        self._track_best(book_side, price, new_size > 0)
         if seq is not None:
             self.seq = seq
         self._touch(exchange_ts)
 
+    def _track_best(self, book_side: str, price: Decimal, present: bool) -> None:
+        """Keeps the tracked best price of book_side right after the level at price changed.
+
+        A level added or grown at a better price becomes the best; removing the best level
+        leaves the best UNKNOWN until it is next read. Other changes cannot move it.
+        """
+        if book_side == "bid":
+            best = self._bid
+            if best is UNKNOWN:
+                return
+            if present:
+                if best is None or price > best:
+                    self._bid = price
+            elif price == best:
+                self._bid = UNKNOWN
+        else:
+            best = self._ask
+            if best is UNKNOWN:
+                return
+            if present:
+                if best is None or price < best:
+                    self._ask = price
+            elif price == best:
+                self._ask = UNKNOWN
+
+    def best_bid_price(self) -> Decimal | None:
+        """Returns the highest YES bid price, or None when there are no bids."""
+        p = self._bid
+        if p is UNKNOWN:
+            p = self._bid = max(self.yes_bids) if self.yes_bids else None
+        return p  # type: ignore[return-value]
+
+    def best_ask_price(self) -> Decimal | None:
+        """Returns the lowest YES ask price, or None when there are no asks."""
+        p = self._ask
+        if p is UNKNOWN:
+            p = self._ask = min(self.yes_asks) if self.yes_asks else None
+        return p  # type: ignore[return-value]
+
     def best_bid(self) -> tuple[Decimal, Decimal] | None:
         """Returns the highest YES bid as (price, size), or None when there are no bids."""
-        if not self.yes_bids:
-            return None
-        p = max(self.yes_bids)
-        return p, self.yes_bids[p]
+        p = self.best_bid_price()
+        return None if p is None else (p, self.yes_bids[p])
 
     def best_ask(self) -> tuple[Decimal, Decimal] | None:
         """Returns the lowest YES ask as (price, size), or None when there are no asks."""
-        if not self.yes_asks:
-            return None
-        p = min(self.yes_asks)
-        return p, self.yes_asks[p]
+        p = self.best_ask_price()
+        return None if p is None else (p, self.yes_asks[p])
 
     def is_crossed(self) -> bool:
         """Returns True when the best bid is at or above the best ask."""
@@ -186,19 +231,12 @@ class OrderBook:
     def best_buy_price(self, side: Side) -> Decimal | None:
         """Returns the best price a buyer of side pays, or None when there is nothing to buy.
 
-        Equals buy_levels(side)[0][0] without sorting the side: it reads the cached top
-        levels when they are there, and otherwise scans the side once.
+        Equals buy_levels(side)[0][0] without sorting the side.
         """
-        cached = self._top
-        if cached is not None and cached[0] >= 1:
-            # A cached side shorter than n is the whole side, so an empty one means none.
-            bids, asks = cached[1]
-            if side is Side.YES:
-                return asks[0][0] if asks else None
-            return ONE - bids[0][0] if bids else None
         if side is Side.YES:
-            return min(self.yes_asks) if self.yes_asks else None
-        return ONE - max(self.yes_bids) if self.yes_bids else None
+            return self.best_ask_price()
+        p = self.best_bid_price()
+        return None if p is None else ONE - p
 
     def walk(self, side: Side, size: Decimal, limit: Decimal | None = None) -> Fill:
         """Simulates buying up to size contracts of side, stopping at limit price if given."""
