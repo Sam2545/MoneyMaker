@@ -1100,10 +1100,11 @@ def fit_trades(lines: list[str], blocks: list[list[str]], hours: float) -> list[
     if not blocks:
         return lines
     out = [*lines, "", f"TRADES last {hours:g}h ({len(blocks)}, best first)"]
+    # A blank line before each trade keeps them apart on a phone.
     size = len("\n".join(out).encode())
     shown = 0
     for i, block in enumerate(blocks[:STATUS_MAX_TRADES]):
-        text = "\n".join(block).replace("#", str(i + 1), 1)
+        text = "\n" + "\n".join(block).replace("#", str(i + 1), 1)
         more = len(f"\n+{len(blocks)} more".encode()) if i + 1 < len(blocks) else 0
         if size + 1 + len(text.encode()) + more > STATUS_MAX_BYTES:
             break
@@ -1111,7 +1112,7 @@ def fit_trades(lines: list[str], blocks: list[list[str]], hours: float) -> list[
         size += 1 + len(text.encode())
         shown += 1
     if shown < len(blocks):
-        out.append(f"+{len(blocks) - shown} more")
+        out += ["", f"+{len(blocks) - shown} more"]
     return out
 
 
@@ -1122,15 +1123,22 @@ def cents(x: float) -> str:
 
 
 def trade_blocks(db, since: datetime) -> list[list[str]]:
-    """Returns three lines for each paper trade since since that filled a first leg, best net
-    first: when, class and Kalshi market; the planned prices and the edge after fees the
-    signal promised (which the minimum-edge rule checked); sides at average fill prices and
-    the per-contract edge after fees; contracts traded against those the books offered, and
-    net against expected. Unwinds and unhedged exposure add a note. The number is left as "#".
+    """Returns a short block per paper trade since since that filled a first leg, best net
+    first, each line at most about 40 characters for a phone:
+
+        #. 9:11 AM · SOL 15m, closes 9:15
+           +$2.14 on 10 ct (expected +$2.11)
+           Kalshi YES 9.5¢ + Poly NO 66¢
+           edge 24.5¢ - fees 3.1¢ = 21.4¢/ct
+           planned 21.08¢/ct · 490 ct offered
+
+    The fill line has average prices; the edge line is per contract after fees; "planned" is
+    the edge after fees the signal promised, and "offered" the contracts the books had at a
+    positive edge. Unwinds and unhedged contracts add a warning line. The number is left as "#".
     """
     import json
 
-    from moneymaker.names import market_label
+    from moneymaker.names import short_label
 
     rows = db.execute(
         "SELECT started_at, kalshi_id, planned, expected_net, locked_net, realized_loss, "
@@ -1156,34 +1164,26 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
         ks, ps = (plan.get(k, ["?"])[0].upper() for k in ("kalshi", "pm"))
         gross = 1 - price["kalshi"] - price["polymarket_us"]
         when = datetime.fromisoformat(started).astimezone(PACIFIC)
-        avail = d.get("available", {}).get("contracts")
-        avail_s = "?" if avail is None else f"{round(avail, 1):g}"
         net = locked - loss
-        sign = "+" if net >= 0 else "-"
-        exp_sign = "+" if expected >= 0 else "-"
-        notes = ""
+
+        def money(x: float) -> str:
+            return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
+
+        block = [f"#. {when:%-I:%M %p} · {short_label(kalshi_id)}",
+                 f"   {money(net)} on {paired:g} ct (expected {money(expected)})",
+                 f"   Kalshi {ks} {cents(price['kalshi'])} + Poly {ps} "
+                 f"{cents(price['polymarket_us'])}",
+                 f"   edge {cents(gross)} - fees {cents(fee)} = {cents(gross - fee)}/ct"]
+        avail = d.get("available", {}).get("contracts")
+        offered = "" if avail is None else f" · {round(avail):,} ct offered"
+        if planned:
+            block.append(f"   planned {cents(expected / planned)}/ct{offered}")
         unwound = float(d.get("unwound", {}).get("contracts", 0) or 0)
         if unwound > 0:
-            notes += f" · unwound {unwound:g} ct -${loss:.2f}"
+            block.append(f"   ⚠ unwound {unwound:g} ct, lost ${loss:.2f}")
         if unhedged > 0:
-            notes += f" · UNHEDGED ${unhedged:.2f}"
-        block = [f"#. {when:%-I:%M %p} PT · {market_label(kalshi_id)}"]
-        try:
-            pk, pp = float(plan["kalshi"][1]), float(plan["pm"][1])
-        except (KeyError, IndexError, TypeError, ValueError):
-            pk = pp = None
-        if pk is not None and pp is not None and planned:
-            block.append(f"   planned K-{ks} {cents(pk)} + PM-{ps} {cents(pp)} · "
-                         f"edge {cents(1 - pk - pp)} = {cents(expected / planned)}/ct "
-                         f"after fees")
-        out.append([
-            *block,
-            f"   filled K-{ks} {cents(price['kalshi'])} + PM-{ps} "
-            f"{cents(price['polymarket_us'])} · "
-            f"edge {cents(gross)} - fees {cents(fee)} = {cents(gross - fee)}/ct",
-            f"   {paired:g} ct ({avail_s} avail) · net {sign}${abs(net):.2f} "
-            f"(exp {exp_sign}${abs(expected):.2f}){notes}",
-        ])
+            block.append(f"   ⚠ UNHEDGED ${unhedged:.2f}")
+        out.append(block)
     return out
 
 

@@ -621,9 +621,9 @@ def test_status_lines_include_paper_results(tmp_path):
     assert lines[3] == ("last 2h: 2 traded · net $0.25 (expected $0.30) · 2 refused "
                         "($0.50 expected)")
     assert lines[4:6] == ["", "TRADES last 2h (2, best first)"]
-    assert lines[6].startswith("1. ") and lines[6].endswith(" PT · k")
-    assert lines[9].startswith("2. ") and lines[9].endswith(" PT · k")
-    assert len(lines) == 12
+    starts = [i for i, line in enumerate(lines) if line[:3] in ("1. ", "2. ")]
+    assert [lines[i][:3] for i in starts] == ["1. ", "2. "]
+    assert all(lines[i - 1] == "" and lines[i].endswith(" · k") for i in starts)
     path = tmp_path / "status.txt"
     write_status(path, lines)
     assert path.read_text().splitlines() == lines
@@ -663,13 +663,36 @@ def test_trade_list_shows_fills_edge_after_fees_and_depth():
     assert len(blocks) == 2
     worst = blocks[1]
     assert worst == [
-        "#. 3:30 AM PT · ETH daily above $1,474.99 · closes 1 PM PT",
-        "   planned K-YES 52¢ + PM-NO 41¢ · edge 7¢ = 2¢/ct after fees",
-        "   filled K-YES 52¢ + PM-NO 41¢ · edge 7¢ - fees 4.75¢ = 2.25¢/ct",
-        "   10 ct (31.5 avail) · net +$0.23 (exp +$0.20)",
+        "#. 3:30 AM · ETH daily above $1,474.99",
+        "   +$0.23 on 10 ct (expected +$0.20)",
+        "   Kalshi YES 52¢ + Poly NO 41¢",
+        "   edge 7¢ - fees 4.75¢ = 2.25¢/ct",
+        "   planned 2¢/ct · 31 ct offered",
     ]
-    assert blocks[0][3] == ("   10 ct (? avail) · net +$0.38 (exp +$0.20) · unwound 2 ct -$0.12 "
-                            "· UNHEDGED $1.50")
+    assert blocks[0][-2:] == ["   ⚠ unwound 2 ct, lost $0.12", "   ⚠ UNHEDGED $1.50"]
+    assert all(len(line) <= 40 for block in blocks for line in block)
+
+
+def test_fifteen_minute_trades_fit_forty_characters():
+    """A typical 15-minute trade, with a large book and wide prices, still fits a phone line."""
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.monitor import trade_blocks
+
+    _, _, store = setup()
+    TradeJournal(store.db, "paper_trades")
+    detail = {"first": "polymarket_us", "plan": {"kalshi": ["yes", "0.098"], "pm": ["no", "0.66"]},
+              "leg1": {"contracts": "10", "cost": "6.60", "fees": "0.2"},
+              "leg2": {"contracts": "10", "cost": "0.95", "fees": "0.1"},
+              "unwound": {"contracts": "0"}, "available": {"contracts": 5303.3}}
+    store.db.execute(
+        "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, planned, "
+        "expected_net, locked_net, realized_loss, unhedged, detail) VALUES (?, "
+        "'KXSOL15M-26DEC211215-15', 'p', 'L', 'hedged', '', 10, 2.11, 2.14, 0, 0, ?)",
+        ((T0 - timedelta(minutes=5)).isoformat(timespec="milliseconds"), json.dumps(detail)))
+    [block] = trade_blocks(store.db, T0 - timedelta(hours=2))
+    assert block[0].endswith(" · SOL 15m, closes 9:15")
+    assert block[-1] == "   planned 21.1¢/ct · 5,303 ct offered"
+    assert max(len(line) for line in block) <= 40
 
 
 def test_trade_list_keeps_fifteen_and_the_message_under_ntfy_limit():
@@ -679,7 +702,8 @@ def test_trade_list_keeps_fifteen_and_the_message_under_ntfy_limit():
     blocks = [["#. trade", "   " + "x" * 120, "   " + "y" * 60] for _ in range(20)]
     out = fit_trades(["summary"], blocks, 2)
     assert out[:3] == ["summary", "", "TRADES last 2h (20, best first)"]
-    assert out[3] == "1. trade" and out[-4] == "15. trade" and out[-1] == "+5 more"
+    assert out[3:5] == ["", "1. trade"] and out[-1] == "+5 more" and out[-2] == ""
+    assert "15. trade" in out and "16. trade" not in out
     out = fit_trades(["s" * 3000], blocks, 2)
     assert len("\n".join(out).encode()) <= STATUS_MAX_BYTES
     shown = sum(line.endswith(". trade") for line in out)

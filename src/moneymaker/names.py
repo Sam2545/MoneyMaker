@@ -63,3 +63,24 @@ def market_label(ticker: str, close: datetime | None = None, *, day: bool = Fals
     local = when.astimezone(PACIFIC)
     fmt = "%b %-d %-I:%M %p" if day else "%-I:%M %p"
     return f"{name} · closes {local.strftime(fmt).replace(':00 ', ' ')} PT"
+
+
+SHORT_KINDS = {"15M": "15m", "H": "hourly", "D": "daily", None: ""}
+
+
+def short_label(ticker: str) -> str:
+    """Returns a name short enough for a 40-character phone line: "SOL 15m, closes 9:15" for a
+    15-minute market, "ETH daily above $1,474.99" for a daily strike; else the ticker."""
+    m = TICKER.match(ticker)
+    s = SERIES.match(m["series"]) if m else None
+    if not m or not s:
+        return ticker[:28]
+    name = f"{s['asset']} {SHORT_KINDS[s['kind']]}".strip()
+    strike = re.match(r"^([TB])(\d+(?:\.\d+)?)$", m["rest"] or "")
+    if strike:
+        word = "above" if strike[1] == "T" else "at"
+        return f"{name} {word} ${float(strike[2]):,.2f}".replace(".00", "")
+    close = ticker_close(ticker)
+    if close is None:
+        return name
+    return f"{name}, closes {close.astimezone(PACIFIC):%-I:%M}"
