@@ -1427,7 +1427,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     """
     from moneymaker.execution.executor import Executor
     from moneymaker.execution.horizons import HorizonBudgets
-    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.execution.journal import BackgroundJournal
     from moneymaker.execution.paper import AutoTrader, SimulatedVenue
     from moneymaker.execution.risk import RiskLimits, RiskManager
     from moneymaker.treasury import Treasury, TreasuryConfig
@@ -1449,7 +1449,9 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
                                        max_venue_notional=budgets.total_budget))
     risk = RiskManager(limits, halt_path=Path("data/HALT.shadow" if shadow else "data/HALT.paper"))
-    journal = TradeJournal(store.db, "paper_trades_shadow" if shadow else "paper_trades")
+    # Paper's rows are written on a thread, so its journal never holds the event loop that
+    # the dry-run or live trader shares.
+    journal = BackgroundJournal(store.db, "paper_trades_shadow" if shadow else "paper_trades")
     executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record,
                         first_leg_limit=settings.paper_first_leg_limit)
     lag_limits, silence = feed_limits(settings)
@@ -1462,6 +1464,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
                         behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
+    trader.writer = journal
     if not shadow:
         trader.late_age_s = settings.paper_late_min_signal_age_s
         trader.late_window_s = settings.paper_late_window_s
@@ -1853,6 +1856,9 @@ async def run_monitor(
         for trader in (live, paper, shadow):
             if trader is not None:
                 await trader.drain()
+                writer = getattr(trader, "writer", None)
+                if writer is not None:
+                    await asyncio.to_thread(writer.close)
         monitor.tracker.close_all(datetime.now(UTC))
         for task in (recorder_task, marks_task, engine_task):
             if task is not None:

@@ -40,6 +40,14 @@ class TradeJournal:
 
     def record(self, plan: PairPlan, result: TradeResult) -> None:
         """Writes one trade and its result."""
+        self.write(self.row(plan, result))
+
+    def write(self, row: tuple) -> None:
+        """Inserts one row from row() and commits."""
+        insert(self.db, self.table, row)
+
+    def row(self, plan: PairPlan, result: TradeResult) -> tuple:
+        """Returns the trade's column values, in INSERT order."""
         detail = {"plan": {
             "kalshi": [plan.kalshi.side.value, str(plan.kalshi.price)],
             "pm": [plan.pm.side.value, str(plan.pm.price)],
@@ -48,17 +56,11 @@ class TradeJournal:
         }, **result.summary()}
         if plan.available is not None:
             detail["available"] = plan.available
-        self.db.execute(
-            f"INSERT INTO {self.table} (started_at, kalshi_id, pm_id, label, status, reason, "
-            "planned, expected_net, locked_net, realized_loss, unhedged, detail) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (plan.detected_at.isoformat(timespec="milliseconds"),
-             plan.kalshi.market.venue_market_id, plan.pm.market.venue_market_id, plan.label,
-             result.status, result.reason, float(plan.contracts), float(plan.expected_net),
-             float(result.locked_net), float(result.realized_loss), float(result.unhedged),
-             json.dumps(detail)),
-        )
-        self.db.commit()
+        return (plan.detected_at.isoformat(timespec="milliseconds"),
+                plan.kalshi.market.venue_market_id, plan.pm.market.venue_market_id, plan.label,
+                result.status, result.reason, float(plan.contracts), float(plan.expected_net),
+                float(result.locked_net), float(result.realized_loss), float(result.unhedged),
+                json.dumps(detail))
 
     def loss_since(self, start: datetime) -> Decimal:
         """Returns realized losses plus negative locked nets of trades started at or after start."""
@@ -68,6 +70,79 @@ class TradeJournal:
             "WHERE started_at >= ?", (start.isoformat(timespec="milliseconds"),),
         ).fetchone()
         return Decimal(str(row[0]))
+
+
+def insert(db: sqlite3.Connection, table: str, row: tuple) -> None:
+    """Inserts one journal row and commits."""
+    db.execute(
+        f"INSERT INTO {table} (started_at, kalshi_id, pm_id, label, status, reason, planned, "
+        "expected_net, locked_net, realized_loss, unhedged, detail) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+    db.commit()
+
+
+class BackgroundJournal(TradeJournal):
+    """A trade journal whose inserts and commits run on a writer thread with its own
+    connection, so a slow disk write never holds the event loop. For paper journals only: a
+    row lands a few milliseconds after record() returns, and the last ones are flushed by
+    close(). Live and dry-run journals stay synchronous, since they must be on disk (and read
+    back for cash) before trading goes on. An in-memory database writes in place.
+    """
+
+    def __init__(self, db: sqlite3.Connection, table: str = "paper_trades") -> None:
+        """Creates the table, then starts the writer thread on db's file."""
+        import queue
+        import threading
+
+        super().__init__(db, table)
+        self.path = db.execute("PRAGMA database_list").fetchone()[2]
+        self.queue: queue.Queue[tuple | None] = queue.Queue()
+        self.failed = 0
+        self.thread = None
+        if self.path:
+            self.thread = threading.Thread(target=self._run, name=f"journal-{table}",
+                                           daemon=True)
+            self.thread.start()
+
+    def write(self, row: tuple) -> None:
+        """Queues the row for the writer thread, or writes it in place without one."""
+        if self.thread is None:
+            insert(self.db, self.table, row)
+        else:
+            self.queue.put(row)
+
+    def _run(self) -> None:
+        """Writes queued rows until close() sends None; a failed write is logged and dropped."""
+        import structlog
+
+        log = structlog.get_logger()
+        conn = sqlite3.connect(self.path, timeout=10.0)
+        try:
+            while (row := self.queue.get()) is not None:
+                try:
+                    insert(conn, self.table, row)
+                except sqlite3.Error as exc:
+                    self.failed += 1
+                    log.warning("journal.write_failed", table=self.table, error=repr(exc)[:200])
+                finally:
+                    self.queue.task_done()
+        finally:
+            conn.close()
+
+    def flush(self, timeout: float = 10.0) -> None:
+        """Waits until every queued row is written (for tests and shutdown)."""
+        import time
+
+        end = time.monotonic() + timeout
+        while self.thread is not None and self.queue.unfinished_tasks and time.monotonic() < end:
+            time.sleep(0.005)
+
+    def close(self, timeout: float = 10.0) -> None:
+        """Writes what is queued, then stops the writer thread."""
+        if self.thread is not None:
+            self.queue.put(None)
+            self.thread.join(timeout)
+            self.thread = None
 
 
 def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dict:
