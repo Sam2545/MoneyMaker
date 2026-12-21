@@ -666,7 +666,7 @@ def test_trade_list_shows_fills_edge_after_fees_and_depth():
         "   Kalshi YES 52¢ + Poly NO 41¢",
         "   edge 7¢ - fees 4.75¢ = 2.25¢/ct",
         "   planned 2¢/ct",
-        "   31 pairs were available",
+        "   31 pairs available",
     ]
     assert blocks[0][-2:] == ["   ⚠ unwound 2 ct, lost $0.12", "   ⚠ UNHEDGED $1.50"]
     assert all(len(line) <= 40 for block in blocks for line in block)
@@ -690,7 +690,7 @@ def test_fifteen_minute_trades_fit_forty_characters():
         ((T0 - timedelta(minutes=5)).isoformat(timespec="milliseconds"), json.dumps(detail)))
     [block] = trade_blocks(store.db, T0 - timedelta(hours=2))
     assert block[0].endswith(" · SOL 15m, closes 9:15")
-    assert block[-2:] == ["   planned 21.1¢/ct", "   5,303 pairs were available"]
+    assert block[-2:] == ["   planned 21.1¢/ct", "   5,303 pairs available"]
     assert max(len(line) for line in block) <= 40
 
 

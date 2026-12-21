@@ -1143,7 +1143,7 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
            Kalshi YES 9.5¢ + Poly NO 66¢
            edge 24.5¢ - fees 3.1¢ = 21.4¢/ct
            planned 21.08¢/ct
-           490 pairs were available
+           490 pairs available
 
     The fill line has average prices; the edge line is per contract after fees; "planned" is
     the edge after fees the signal promised, and "available" the pairs both books could match at
@@ -1189,7 +1189,7 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
         if planned:
             block.append(f"   planned {cents(expected / planned)}/ct")
         if avail is not None:
-            block.append(f"   {round(avail):,} pairs were available")
+            block.append(f"   {round(avail):,} pairs available")
         unwound = float(d.get("unwound", {}).get("contracts", 0) or 0)
         if unwound > 0:
             block.append(f"   ⚠ unwound {unwound:g} ct, lost ${loss:.2f}")
