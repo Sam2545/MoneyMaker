@@ -614,10 +614,13 @@ def test_status_lines_include_paper_results(tmp_path):
         "15min")
     add(T0 - timedelta(minutes=10), "refused", "kalshi book 42.0 s old (limit 10 s)", 9.0, 0,
         "15min")
+    add(T0 - timedelta(minutes=15), "no_fill", "", 0.4, 0, "15min")
     lines = status_lines(mon, summary, T0)
-    assert lines[4] == "  3 trades · +$0.50 (exp +$0.60)"
-    assert lines[7:10] == ["  2 trades · +$0.25 (exp +$0.30)", "  2 refused (+$0.50 exp)", ""]
-    assert lines[10] == "TRADES last 2h (2, best first)"
+    # The no-fill is counted on its own line, not as a trade, and not in the trades' expected.
+    assert lines[4:6] == ["  3 trades · +$0.50 (exp +$0.60)", "  1 no fill (+$0.40 exp)"]
+    assert lines[8:12] == ["  2 trades · +$0.25 (exp +$0.30)", "  1 no fill (+$0.40 exp)",
+                           "  2 refused (+$0.50 exp)", ""]
+    assert lines[12] == "TRADES last 2h (2, best first)"
     assert max(len(line) for line in lines) <= 40
     starts = [i for i, line in enumerate(lines) if line[:3] in ("1. ", "2. ")]
     assert [lines[i][:3] for i in starts] == ["1. ", "2. "]

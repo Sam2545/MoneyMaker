@@ -1055,11 +1055,18 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     if view.started_at.astimezone(PACIFIC).date() != at.astimezone(PACIFIC).date():
         since = pt(view.started_at, "%b %-d %-I:%M %p")
 
-    def results(table: str, start: datetime) -> list[str]:
-        """Returns "N trades · net (exp …)" and, when any settled, the settled line."""
+    def results(table: str, start: datetime, settled: bool = True) -> list[str]:
+        """Returns "N trades · net (exp …)" for trades whose first leg filled, a line for
+        attempts where nothing filled, and, when any settled, the settled line."""
         r = summarize_trades(db, table, start)
-        n = r["trades"] - r["by_status"].get("refused", 0)
-        out = [f"  {n} trades · {money(r['net'])} (exp {money(r['expected_net'])})"]
+        missed = r["by_status"].get("no_fill", 0)
+        n = r["trades"] - r["by_status"].get("refused", 0) - missed
+        exp = r["expected_net"] - r["no_fill_expected"]
+        out = [f"  {n} trades · {money(r['net'])} (exp {money(exp)})"]
+        if missed:
+            out.append(f"  {missed} no fill ({money(r['no_fill_expected'])} exp)")
+        if not settled:
+            return out
         if table in ("paper_trades", "trades", "dry_trades"):
             st = settled_totals(db, start, table)
             if st["settled"]:
@@ -1081,15 +1088,15 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
                      f"Kalshi {lat[Venue.KALSHI]:g} ms")
     if view.shadow_age_s:
         sh = summarize_trades(db, "paper_trades_shadow", view.started_at)
-        sh_n = sh["trades"] - sh["by_status"].get("refused", 0)
+        sh_n = (sh["trades"] - sh["by_status"].get("refused", 0)
+                - sh["by_status"].get("no_fill", 0))
         lines.append(f"  shadow {view.shadow_age_s:g} s: {sh_n} trades · {money(sh['net'])}")
     hours = view.status_window.total_seconds() / 3600
     w = summarize_trades(db, "paper_trades", at - view.status_window)
-    w_traded = w["trades"] - w["by_status"].get("refused", 0)
     refused = sum(h["refused"] for h in w["by_horizon"].values())
     refused_exp = sum(h["refused_expected"] for h in w["by_horizon"].values())
     lines += ["", f"LAST {hours:g}H (paper)",
-              f"  {w_traded} trades · {money(w['net'])} (exp {money(w['expected_net'])})",
+              *results("paper_trades", at - view.status_window, settled=False),
               f"  {refused:.0f} refused ({money(refused_exp)} exp)"]
     return fit_trades(lines, trade_blocks(db, at - view.status_window), hours)
 

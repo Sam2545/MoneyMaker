@@ -88,7 +88,7 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
                       f"detail, reason FROM {table} WHERE started_at >= ?",
                       (start.isoformat(timespec="milliseconds"),)).fetchall()
     by_status: dict[str, int] = {}
-    leg1 = leg2 = locked = loss = expected = 0.0
+    leg1 = leg2 = locked = loss = expected = missed_expected = 0.0
     acks: dict[str, list[float]] = {"leg1_ack": [], "leg2_0_ack": []}
     by_horizon: dict[str, dict[str, float]] = {}
     for status, ln, rl, _, exp, detail, reason in rows:
@@ -107,6 +107,8 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
             h["net"] = round(h["net"] + ln - rl, 4)
         if status != "refused":
             expected += exp
+        if status == "no_fill":
+            missed_expected += exp
         leg1 += float(d["leg1"]["contracts"])
         leg2 += float(d["leg2"]["contracts"])
         for k in acks:
@@ -116,6 +118,7 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
         "trades": len(rows), "by_status": by_status,
         "locked_net": round(locked, 4), "realized_loss": round(loss, 4),
         "net": round(locked - loss, 4), "expected_net": round(expected, 4),
+        "no_fill_expected": round(missed_expected, 4),
         "completion": round(leg2 / leg1, 4) if leg1 else None,
         "median_ack_ms": {k: round(statistics.median(v), 1) for k, v in acks.items() if v},
         "by_horizon": dict(sorted(by_horizon.items())),
