@@ -1,0 +1,519 @@
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import pytest
+from test_paper import KM, PM, T0, book, buy, live_edge, pair, sim
+
+from moneymaker.config import Settings
+from moneymaker.execution.executor import Executor, PairPlan, TradeResult
+from moneymaker.execution.journal import TradeJournal, twin_rows
+from moneymaker.execution.live import (
+    BalanceWatch,
+    DryRunVenue,
+    LiveTrader,
+    Reconciler,
+    SlowVenuePause,
+    live_limits,
+    live_problems,
+    trade_positions,
+)
+from moneymaker.execution.risk import RiskLimits, RiskManager
+from moneymaker.execution.settlement import settle_trade, venue_cash
+from moneymaker.fees import FeeModel
+from moneymaker.models import Side, Venue
+from moneymaker.orders import OrderNotSent
+from moneymaker.portfolio import Balance, Order, Position
+from moneymaker.treasury import Sizing, Treasury
+
+K, P = Venue.KALSHI, Venue.POLYMARKET_US
+NOW = datetime(2026, 12, 21, 18, tzinfo=UTC)
+
+
+# --- start-up checks -------------------------------------------------------------------------
+
+def settings(**kw) -> Settings:
+    base = {"ntfy_topic": "t", "kalshi_key_id": "k", "polymarket_us_key_id": "p"}
+    return Settings(_env_file=None, **(base | kw))
+
+
+def test_live_refuses_to_start_without_every_verification():
+    """Live needs trading on, fees and PM short pricing verified, and somewhere to alert."""
+    assert set(live_problems(settings(), "live")) == {
+        "LIVE_TRADING is not true", "FEES_VERIFIED is not true",
+        "PM_SHORT_PRICE_VERIFIED is not true"}
+    ok = settings(live_trading=True, fees_verified=True, pm_short_price_verified=True)
+    assert live_problems(ok, "live") == []
+    no_topic = settings(live_trading=True, fees_verified=True, pm_short_price_verified=True,
+                        ntfy_topic=None)
+    assert any("NTFY_TOPIC" in p for p in live_problems(no_topic, "live"))
+
+
+def test_dry_run_refuses_live_trading_so_it_can_never_send():
+    """A dry-run with LIVE_TRADING=true should not start; without it, it needs nothing else."""
+    assert live_problems(settings(), "dry-run") == []
+    assert live_problems(settings(live_trading=True), "dry-run")
+
+
+def test_live_limits_take_sizes_from_live_settings_and_entry_from_paper():
+    lim = live_limits(settings(paper_min_signal_age_s=0.04, live_max_contracts=D(3),
+                               live_max_daily_loss=D(7)))
+    assert lim.min_signal_age_s == 0.04
+    assert (lim.max_contracts, lim.max_daily_loss) == (D(3), D(7))
+    assert "auto_approved" in lim.allowed_statuses
+
+
+# --- positions --------------------------------------------------------------------------------
+
+def detail(k_side="yes", pm_side="no", n1="10", n2="10", unwound="0"):
+    leg = {"cost": "1", "fees": "0.1", "orders": ""}
+    return {"first": "polymarket_us", "plan": {"kalshi": [k_side, "0.40"], "pm": [pm_side, "0.5"]},
+            "leg1": leg | {"contracts": n1}, "leg2": leg | {"contracts": n2},
+            "unwound": {"contracts": unwound, "cost": "0", "fees": "0", "orders": ""}}
+
+
+def test_trade_positions_sign_yes_positive_and_no_negative():
+    """Both venues report NO as a negative net position; unwound contracts are gone."""
+    assert trade_positions(detail()) == {P: D(-10), K: D(10)}
+    assert trade_positions(detail("no", "yes", "5", "3", "2")) == {P: D(3), K: D(-3)}
+
+
+def test_venue_cash_sums_to_the_settled_net():
+    """Per-venue cash should add up to the trade's settled net."""
+    d = detail() | {"realized_loss": 0}
+    for kr, pr in (("yes", "yes"), ("no", "no")):
+        cash = venue_cash(d, kr, pr)
+        assert sum(cash.values()) == settle_trade(1, d, kr, pr).settled_net
+
+
+@dataclass
+class FakeClient:
+    venue: Venue
+    cash: D = D(100)
+    positions: list = None
+    orders: list = None
+    fail: bool = False
+
+    async def get_balance(self, exchange_index=None):
+        if self.fail:
+            raise RuntimeError("down")
+        return Balance(self.venue, self.cash, None, None)
+
+    async def list_positions(self):
+        return list(self.positions or [])
+
+    async def list_orders(self):
+        return list(self.orders or [])
+
+
+def pos(venue, market, n):
+    return Position(venue, market, D(n), abs(D(n)) / 2, D(0), D(0), None)
+
+
+def reconciler(tmp_path, k=None, p=None, scope=None, clock=lambda: NOW, **kw):
+    sent = []
+    r = Reconciler({K: k or FakeClient(K), P: p or FakeClient(P)},
+                   RiskManager(RiskLimits(), tmp_path / "HALT"),
+                   lambda: scope if scope is not None else {(K, "KX"): NOW + timedelta(minutes=5),
+                                                            (P, "pm"): NOW + timedelta(minutes=5)},
+                   lambda: {2}, notify=lambda *a, **k: sent.append((a, k)), clock=clock, **kw)
+    return r, sent
+
+
+async def test_trades_wait_for_the_first_reconciliation(tmp_path):
+    r, _ = reconciler(tmp_path)
+    assert r.stale_reason(NOW) == "positions not yet reconciled"
+    assert await r.check() == []
+    assert r.stale_reason(NOW) is None
+    assert "reconciled 200 s ago" in r.stale_reason(NOW + timedelta(seconds=200))
+    assert r.readings[K].spendable == D(100)
+
+
+async def test_positions_matching_the_bots_fills_pass(tmp_path):
+    r, sent = reconciler(tmp_path, k=FakeClient(K, positions=[pos(K, "KX", 10)]),
+                         p=FakeClient(P, positions=[pos(P, "pm", -10)]))
+    r.expected = {(K, "KX"): D(10), (P, "pm"): D(-10)}
+    assert await r.check() == [] and await r.check() == []
+    assert not r.risk.halted() and not sent
+
+
+async def test_a_difference_halts_only_when_it_persists(tmp_path):
+    """One check that disagrees (a fill racing the read) waits; the second one halts, writes
+    the HALT file and sends an urgent alert."""
+    k = FakeClient(K, positions=[pos(K, "KX", 7)])
+    r, sent = reconciler(tmp_path, k=k)
+    r.expected = {(K, "KX"): D(10)}
+    assert await r.check()
+    assert not r.risk.halted()
+    assert "checking again" in r.stale_reason(NOW)
+    await r.check()
+    assert "venue holds 7, bot expects 10" in r.risk.halted()
+    assert (tmp_path / "HALT").exists()
+    assert sent and sent[0][1]["urgent"] is True
+
+
+async def test_a_difference_that_clears_does_not_halt(tmp_path):
+    k = FakeClient(K, positions=[pos(K, "KX", 7)])
+    r, _ = reconciler(tmp_path, k=k)
+    r.expected = {(K, "KX"): D(10)}
+    await r.check()
+    k.positions = [pos(K, "KX", 10)]
+    await r.check()
+    await r.check()
+    assert not r.risk.halted() and r.stale_reason(NOW) is None
+
+
+async def test_positions_outside_the_watched_markets_are_ignored(tmp_path):
+    """Manual positions in other markets (sports on PM) must not halt the bot."""
+    p = FakeClient(P, positions=[pos(P, "aec-nba-gs-mil", 13)])
+    r, _ = reconciler(tmp_path, p=p)
+    await r.check()
+    await r.check()
+    assert not r.risk.halted()
+
+
+async def test_an_unexpected_position_in_a_watched_market_halts(tmp_path):
+    r, _ = reconciler(tmp_path, p=FakeClient(P, positions=[pos(P, "pm", 2)]))
+    await r.check()
+    await r.check()
+    assert "venue holds 2, bot expects 0" in r.risk.halted()
+
+
+async def test_closed_markets_are_not_compared_while_settling(tmp_path):
+    """After close plus a grace period, a position may vanish at settlement at any time."""
+    closed = {(K, "KX"): NOW - timedelta(minutes=5)}
+    r, _ = reconciler(tmp_path, k=FakeClient(K), scope=closed)
+    r.expected = {(K, "KX"): D(10)}
+    r.closes = {(K, "KX"): NOW - timedelta(minutes=5)}
+    await r.check()
+    await r.check()
+    assert not r.risk.halted()
+
+
+async def test_expected_positions_are_forgotten_after_settlement(tmp_path):
+    r, _ = reconciler(tmp_path, scope={})
+    r.expected = {(K, "KX"): D(10)}
+    r.closes = {(K, "KX"): NOW - timedelta(hours=3)}
+    await r.check()
+    assert r.expected == {}
+
+
+async def test_a_resting_order_in_a_watched_market_halts(tmp_path):
+    """The bot only sends IOC orders, so anything resting there is not its own."""
+    o = Order(K, "o1", None, "KX", Side.YES, "resting", D("0.4"), D(5), D(0), D(5), D(0), None)
+    r, _ = reconciler(tmp_path, k=FakeClient(K, orders=[o]))
+    await r.check()
+    await r.check()
+    assert "resting order o1" in r.risk.halted()
+
+
+async def test_checks_during_a_trade_and_failed_reads_change_nothing(tmp_path):
+    r, _ = reconciler(tmp_path, busy=lambda: True)
+    assert await r.check() == [] and r.last_ok is None and r.checks == 0
+    r2, _ = reconciler(tmp_path, k=FakeClient(K, fail=True))
+    await r2.check()
+    assert r2.last_ok is None and r2.failures == 1
+
+
+async def test_expected_positions_are_rebuilt_from_the_journal(tmp_path):
+    db = sqlite3.connect(":memory:")
+    TradeJournal(db, "trades")
+    for status, d in (("hedged", detail()), ("refused", detail()), ("unwound",
+                                                                   detail(n2="0", unwound="10"))):
+        db.execute("INSERT INTO trades (started_at, kalshi_id, pm_id, label, status, planned, "
+                   "expected_net, locked_net, realized_loss, unhedged, detail) VALUES "
+                   "(?, 'KX', 'pm', 'K-YES + PM-NO', ?, 10, 1, 1, 0, 0, ?)",
+                   ((NOW - timedelta(minutes=3)).isoformat(), status, json.dumps(d)))
+    r, _ = reconciler(tmp_path)
+    assert r.rebuild(db, "trades", NOW) == 1
+    assert r.expected == {(K, "KX"): D(10), (P, "pm"): D(-10)}
+
+
+# --- slow venues ------------------------------------------------------------------------------
+
+def timed(leg1_ms, leg2_ms, reason=""):
+    r = TradeResult("hedged", reason, first=P)
+    r.timings = {"leg1_send": 0.0, "leg1_ack": leg1_ms, "leg2_0_send": leg1_ms,
+                 "leg2_0_ack": leg1_ms + leg2_ms}
+    return r
+
+
+def test_slow_round_trips_pause_entries():
+    pause = SlowVenuePause(max_ack_ms=1000, window=5, pause_s=300)
+    for i in range(4):
+        pause.note(None, timed(1500, 20), NOW + timedelta(seconds=i))
+    assert pause.reason(NOW) is None
+    pause.note(None, timed(1500, 20), NOW + timedelta(seconds=5))
+    assert "Polymarket order round trips p90 1,500 ms" in pause.reason(NOW + timedelta(seconds=6))
+    assert pause.reason(NOW + timedelta(seconds=400)) is None
+
+
+def test_fast_round_trips_and_old_slow_ones_do_not_pause():
+    pause = SlowVenuePause(window=3)
+    for i in range(3):
+        pause.note(None, timed(80, 20), NOW + timedelta(seconds=i))
+    assert pause.reason(NOW) is None
+
+
+def test_a_latency_rejection_pauses_entries():
+    pause = SlowVenuePause()
+    pause.note(None, timed(80, 20, "leg1: polymarket_us: 400 order rejected: high latency"), NOW)
+    assert "Polymarket rejected an order for latency" in pause.reason(NOW)
+
+
+# --- balances ---------------------------------------------------------------------------------
+
+def settled_db(trades: list[tuple[datetime, dict, str, str]]) -> sqlite3.Connection:
+    db = sqlite3.connect(":memory:")
+    from moneymaker.execution.settlement import SETTLE_SCHEMA
+
+    TradeJournal(db, "trades")
+    db.executescript(SETTLE_SCHEMA.format(table="trade_settlements"))
+    for i, (at, d, kr, pr) in enumerate(trades, 1):
+        db.execute("INSERT INTO trades (id, started_at, kalshi_id, pm_id, label, status, "
+                   "planned, expected_net, locked_net, realized_loss, unhedged, detail) VALUES "
+                   "(?, ?, 'KX', 'pm', 'l', 'hedged', 1, 1, 1, 0, 0, ?)",
+                   (i, at.isoformat(), json.dumps(d)))
+        db.execute("INSERT INTO trade_settlements VALUES (?, ?, ?, 0, 0, ?)",
+                   (i, kr, pr, at.isoformat()))
+    return db
+
+
+def kalshi_loser(at):
+    """A trade whose Kalshi YES (cost $1.10) loses and PM NO (cost $1.10) pays $10."""
+    return (at, detail(), "no", "no")
+
+
+def funded(k, p):
+    t = Treasury()
+    for v, cash in ((K, k), (P, p)):
+        t.snapshot(v, spendable=D(cash), positions_value=D(0), exposure=D(0), started_at=NOW)
+    return t
+
+
+def test_draining_venue_warns_once_with_days_left():
+    """Kalshi losing $1.10 a trade, 10 trades over 2 days ($5.50/day) with $30 free after the
+    buffer and $10 needed per trade should warn: about 3.6 days left."""
+    trades = [kalshi_loser(NOW - timedelta(days=2) + timedelta(hours=4 * i)) for i in range(10)]
+    sent = []
+    w = BalanceWatch(settled_db(trades), "trades", funded("33.34", "300"), D(10),
+                     notify=lambda *a, **k: sent.append(a), alert_days=5)
+    _free, rate, days = w.outlook(NOW)[K]
+    assert rate < 0 and 3 < days < 4.5
+    assert w.outlook(NOW)[P][2] is None  # PM gains cash
+    w.check(NOW)
+    w.check(NOW + timedelta(hours=1))
+    assert len(sent) == 1 and "Kalshi cash low" in sent[0][0]
+    w.check(NOW + timedelta(hours=13))
+    assert len(sent) == 2
+
+
+def test_no_settled_trades_means_no_drain_and_no_warning():
+    sent = []
+    w = BalanceWatch(settled_db([]), "trades", funded(5, 5), D(10),
+                     notify=lambda *a, **k: sent.append(a))
+    w.check(NOW)
+    assert not sent and w.outlook(NOW)[K][1] is None
+    assert w.lines(NOW)[0].startswith("  cash: Kalshi $4.50 free")
+
+
+def test_cash_cutting_a_trade_alerts_urgently_once_an_hour():
+    sent = []
+    w = BalanceWatch(settled_db([]), "trades", funded(5, 50), D(10),
+                     notify=lambda *a, **k: sent.append((a, k)))
+    cut = Sizing(D(2), "cash_kalshi", {}, {})
+    w.sized(None, cut, D(40), D(5), NOW)
+    w.sized(None, cut, D(40), D(5), NOW + timedelta(minutes=5))
+    assert len(sent) == 1 and sent[0][1]["urgent"] and "cut to 2 of 5" in sent[0][0][1]
+    w.sized(None, Sizing(D(0), "cash_kalshi", {}, {}), D(40), D(5),
+            NOW + timedelta(minutes=61))
+    assert "refused" in sent[1][0][1]
+
+
+def test_depth_or_a_full_size_trade_does_not_alert():
+    sent = []
+    w = BalanceWatch(settled_db([]), "trades", funded(5, 50), D(10),
+                     notify=lambda *a, **k: sent.append(a))
+    w.sized(None, Sizing(D(2), "depth", {}, {}), D(2), D(5), NOW)
+    w.sized(None, Sizing(D(5), "cash_kalshi", {}, {}), D(40), D(5), NOW)
+    assert not sent
+
+
+# --- dry-run ----------------------------------------------------------------------------------
+
+class NeverSend:
+    """A real client stand-in whose send path fails the test if touched."""
+
+    def __init__(self, verified=True):
+        self.signer = None
+        self._rest_path = "/trade-api/v2"
+        self.settings = SimpleNamespace(pm_short_price_verified=verified)
+
+    async def place_order(self, req):
+        raise AssertionError("dry-run sent a real order")
+
+
+async def test_dry_run_builds_the_real_order_and_fills_in_the_simulator():
+    books = {"KX": book(K, "KX", "0.39", "0.40")}
+    v = DryRunVenue(NeverSend(), sim(K, books))
+    ack = await v.place_order(buy(K, "KX", Side.YES, 3, "0.41"))
+    assert ack.filled == D(3)
+    [order] = v.orders
+    assert order["body"]["ticker"] == "KX" and order["contracts"] == "3"
+
+
+async def test_dry_run_refuses_what_the_real_client_would():
+    books = {"pm": book(P, "pm", "0.48", "0.50")}
+    v = DryRunVenue(NeverSend(verified=False), sim(P, books))
+    with pytest.raises(OrderNotSent):
+        await v.place_order(buy(P, "pm", Side.NO, 1, "0.53"))
+
+
+# --- the trader -------------------------------------------------------------------------------
+
+def live_trader(books, tmp_path, mode="live", **kw):
+    venues = {K: sim(K, books), P: sim(P, books)}
+    lim = RiskLimits(allowed_statuses=frozenset({"auto_approved"}), min_signal_age_s=0.0,
+                     max_contracts=D(5), max_pair_notional=D(50), max_unhedged_notional=D(50))
+    db = sqlite3.connect(":memory:")
+    journal = TradeJournal(db, "trades" if mode == "live" else "dry_trades")
+    risk = RiskManager(lim, tmp_path / "HALT")
+    ex = Executor(dict(venues), FeeModel(), Treasury(), risk)
+    sent = []
+    t = LiveTrader(ex, lim, lambda: FeeModel(), {} if mode == "live" else venues,
+                   books=lambda v, m: books.get(m), max_in_flight=1, mode=mode,
+                   notify=lambda *a, **k: sent.append(a), record=journal.record, **kw)
+    t.reconciler, _ = reconciler(tmp_path, clock=lambda: datetime.now(UTC))
+    t.reconciler.readings = {}
+    t.reconciler.last_ok = datetime.now(UTC)
+    for v in (K, P):
+        t.reconciler.readings[v] = SimpleNamespace(spendable=D(100), positions_value=D(0),
+                                                   started_at=datetime.now(UTC))
+    ex.journal = t.journal
+    t.behind = t.gate(lambda: None)
+    return t, db, sent
+
+
+async def test_a_live_trade_is_journaled_tracked_and_announced(tmp_path):
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, sent = live_trader(books, tmp_path)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    [(status,)] = db.execute("SELECT status FROM trades").fetchall()
+    assert status == "hedged"
+    assert t.reconciler.expected == {(K, "KX"): D(5), (P, "pm"): D(-5)}
+    assert sent and sent[0][0].startswith("MoneyMaker live: hedged +$")
+
+
+async def test_dry_run_trades_announce_nothing_and_expect_no_positions(tmp_path):
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, sent = live_trader(books, tmp_path, mode="dry-run")
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    assert db.execute("SELECT count(*) FROM dry_trades").fetchone()[0] == 1
+    assert t.reconciler.expected == {} and not sent
+
+
+async def test_sizing_uses_the_real_balances(tmp_path):
+    """$1.80 free on Kalshi (after the 10% buffer of $2) fits 4 legs at about $0.42, fewer
+    than the 5 the limits allow."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, _ = live_trader(books, tmp_path)
+    t.reconciler.readings[K] = SimpleNamespace(spendable=D("2.00"), positions_value=D(0),
+                                               started_at=datetime.now(UTC))
+    seen = []
+    t.on_sizing = lambda p, s, d: seen.append(s)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    assert seen[0].binding == "cash_kalshi" and seen[0].contracts == 4
+    [(planned,)] = db.execute("SELECT planned FROM trades").fetchall()
+    assert planned == float(seen[0].contracts)
+
+
+async def test_trades_wait_while_positions_are_unreconciled(tmp_path):
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, _ = live_trader(books, tmp_path)
+    t.reconciler.last_ok = None
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    [(status, reason)] = db.execute("SELECT status, reason FROM trades").fetchall()
+    assert status == "refused" and "not yet reconciled" in reason
+
+
+async def test_the_trade_cap_halts_after_n_trades(tmp_path):
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, _ = live_trader(books, tmp_path, trade_cap=1)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    assert "trade cap reached: 1 live trades" in t.executor.risk.halted()
+
+
+async def test_one_trade_at_a_time(tmp_path):
+    """While a trade is in flight a new edge is skipped and its episode is not used up."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, _ = live_trader(books, tmp_path)
+    t.tasks.add(object())
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    assert not t.traded
+
+
+def test_twins_pair_each_trade_with_the_paper_trade_of_the_same_moment():
+    db = sqlite3.connect(":memory:")
+    live, paper = TradeJournal(db, "trades"), TradeJournal(db, "paper_trades")
+    from moneymaker.execution.executor import LegPlan
+
+    plan = PairPlan(LegPlan(KM, Side.YES, D("0.40")), LegPlan(PM, Side.NO, D("0.50")),
+                    "K-YES + PM-NO", D(1), D("0.05"), "auto_approved", 0.1, NOW)
+    r = TradeResult("hedged", first=P)
+    r.leg1.add(D(1), D("0.50"), D("0.02"), "a")
+    r.leg2.add(D(1), D("0.40"), D("0.02"), "b")
+    r.locked_net = D("0.06")
+    live.record(plan, r)
+    paper.record(plan, r)
+    later = PairPlan(plan.kalshi, plan.pm, plan.label, D(1), D("0.05"), "auto_approved", 0.1,
+                     NOW + timedelta(seconds=1))
+    live.record(later, r)
+    rows = twin_rows(db, "trades", NOW - timedelta(hours=1))
+    assert rows[0]["paper"]["status"] == "hedged" and rows[1]["paper"] is None
+
+
+def test_monitor_gives_edges_to_the_live_trader_first_and_shows_it_in_status(monkeypatch,
+                                                                            tmp_path):
+    """Dry-run attaches after paper and shadow but trades each edge before them, journals to
+    dry_trades through venues that never send, and adds its line to the status."""
+    from test_monitor import Clock
+
+    from moneymaker.execution.paper import AutoTrader
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.monitor import (
+        Monitor,
+        PhoneUpdates,
+        attach_live_trader,
+        attach_paper_trader,
+        status_lines,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    monkeypatch.setattr(AutoTrader, "on_edge", lambda self, *a: seen.append(self))
+    store = MatchStore(":memory:")
+    mon = Monitor(store, clock=Clock())
+    s = settings(auto_trading="dry-run", paper_min_signal_age_s=0.04,
+                 paper_shadow_min_signal_age_s=0.15, paper_late_min_signal_age_s=0.15)
+    main = attach_paper_trader(mon, store, s)
+    shadow = attach_paper_trader(mon, store, s, shadow=True)
+    updates = PhoneUpdates(None, tmp_path / "status.txt", 3600)
+    live = attach_live_trader(mon, store, s, FakeClient(K), FakeClient(P), updates)
+    mon.on_edge("pair", "edge", "start", "now")
+    assert seen == [live, main, shadow]
+    assert live.record.__self__.table == "dry_trades"
+    assert all(isinstance(v, DryRunVenue) for v in live.executor.venues.values())
+    assert live.max_in_flight == 1 and live.late_age_s == 0.15
+    assert live.executor.risk.halt_path.name == "HALT.dry"
+    summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
+               "filtered_total_net": 0.0}
+    lines = status_lines(mon, summary, datetime.now(UTC))
+    assert lines[2].startswith("DRY-RUN since restart: 0 traded")

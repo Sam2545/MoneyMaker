@@ -1,0 +1,610 @@
+"""Live and dry-run trading on top of the paper trader's decisions (docs/LIVE.md).
+
+The live trader is an AutoTrader with the paper trader's entry rules, sending through the
+executor to the real venues (live) or to venues that build and sign each real order, log it and
+fill it in the simulator instead (dry-run). Around it:
+
+- Reconciler: every LIVE_RECONCILE_S it reads both venues' balances, positions and resting
+  orders. Positions in the watched markets must equal what the bot's own fills say; a
+  difference seen on two checks in a row, or any resting order there (the bot only sends IOC),
+  halts trading. Trades are refused until the first good check and whenever the last one is
+  older than LIVE_RECONCILE_STALE_S. Its balance reads are what the treasury sizes against.
+- SlowVenuePause: refuses entries for a while after a venue's order round trips turn slow or
+  it rejects an order for latency.
+- BalanceWatch: phone alerts when a venue's cash limits trade size, and when its cash at the
+  recent drain rate runs out within LIVE_BALANCE_ALERT_DAYS.
+
+The bot never moves money between accounts; the alerts tell the owner when to.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections import deque
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import structlog
+
+from moneymaker.execution.executor import PairPlan, TradeResult
+from moneymaker.execution.paper import AutoTrader, SimulatedVenue
+from moneymaker.execution.risk import RiskLimits, RiskManager
+from moneymaker.models import Side, Venue
+from moneymaker.orderbook import OrderBook
+from moneymaker.orders import OrderAck, OrderNotSent, OrderRequest
+from moneymaker.portfolio import Fill, Order
+from moneymaker.treasury import Sizing, Treasury
+
+log = structlog.get_logger(__name__)
+
+ZERO = Decimal(0)
+TOLERANCE = Decimal("0.0001")
+# Positions are compared until this long after a market closes; after that settlement may
+# clear them at any moment. Expected positions are forgotten this long after close.
+CLOSE_GRACE = timedelta(seconds=60)
+FORGET_AFTER = timedelta(hours=2)
+# A journal row this recent may still hold a position when the monitor restarts.
+REBUILD_WINDOW = timedelta(hours=6)
+MISMATCH_STRIKES = 2
+SLOW_LOOKBACK = timedelta(minutes=5)
+WARN_EVERY = timedelta(hours=12)
+BLOCKED_EVERY = timedelta(hours=1)
+MIN_DRAIN_SPAN_DAYS = 1.0
+LATENCY_REJECTION = ("latency", "stopgap", "too long to process")
+VENUE_NAME = {Venue.KALSHI: "Kalshi", Venue.POLYMARKET_US: "Polymarket"}
+
+Notify = Callable[..., None]
+
+
+def live_problems(settings, mode: str) -> list[str]:
+    """Returns why the monitor may not start in mode ("dry-run" or "live"), empty when it may.
+
+    Live needs LIVE_TRADING, FEES_VERIFIED, PM_SHORT_PRICE_VERIFIED and an ntfy topic for the
+    alerts; dry-run needs only the ntfy topic and keys, and refuses LIVE_TRADING=true so a
+    dry-run can never place an order by mistake.
+    """
+    out = []
+    if settings.ntfy_topic is None:
+        out.append("NTFY_TOPIC is not set: live alerts would go nowhere")
+    if settings.kalshi_key_id is None or settings.polymarket_us_key_id is None:
+        out.append("both venues' API keys are needed to read balances and positions")
+    if mode == "live":
+        if not settings.live_trading:
+            out.append("LIVE_TRADING is not true")
+        if not settings.fees_verified:
+            out.append("FEES_VERIFIED is not true")
+        if not settings.pm_short_price_verified:
+            out.append("PM_SHORT_PRICE_VERIFIED is not true")
+    elif mode == "dry-run" and settings.live_trading:
+        out.append("dry-run refuses LIVE_TRADING=true; remove it from the environment")
+    return out
+
+
+def live_limits(settings) -> RiskLimits:
+    """Returns the live trader's limits: LIVE_* sizes and losses, paper entry and book rules."""
+    return RiskLimits(
+        allowed_statuses=frozenset({"approved_equivalent", "auto_approved"}),
+        min_signal_age_s=settings.paper_min_signal_age_s,
+        max_book_age_s=settings.paper_max_book_age_s or None,
+        max_contracts=settings.live_max_contracts,
+        max_pair_notional=settings.live_max_pair_notional,
+        max_venue_notional=settings.live_max_venue_notional,
+        max_unhedged_notional=settings.live_max_unhedged_notional,
+        max_daily_loss=settings.live_max_daily_loss,
+    )
+
+
+def signed(side: Side | str, contracts: Decimal) -> Decimal:
+    """Returns contracts as a net position: YES positive, NO negative, as both venues report."""
+    return contracts if Side(side) is Side.YES else -contracts
+
+
+def trade_positions(detail: dict) -> dict[Venue, Decimal]:
+    """Returns the net position change a journaled trade left on each venue."""
+    first = Venue(detail.get("first") or Venue.POLYMARKET_US.value)
+    second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
+    sides = {Venue.KALSHI: detail["plan"]["kalshi"][0],
+             Venue.POLYMARKET_US: detail["plan"]["pm"][0]}
+    held1 = Decimal(detail["leg1"]["contracts"]) - Decimal(detail["unwound"]["contracts"])
+    return {first: signed(sides[first], held1),
+            second: signed(sides[second], Decimal(detail["leg2"]["contracts"]))}
+
+
+# --- dry-run venue -----------------------------------------------------------------------------
+
+@dataclass
+class DryRunVenue:
+    """A real venue client that never sends an order.
+
+    place_order builds the venue's real request body and signature, logs the order and fills
+    it in the simulator against the live book. Reads used while resolving an order go to the
+    simulator too, so the executor sees one consistent venue.
+    """
+
+    client: Any
+    sim: SimulatedVenue
+    orders: list[dict] = field(default_factory=list)
+
+    @property
+    def venue(self) -> Venue:
+        """Returns the venue."""
+        return self.sim.venue
+
+    def build(self, req: OrderRequest) -> dict:
+        """Returns the body the real client would send, after signing it as the client would.
+
+        Raises OrderNotSent where the real client would refuse before sending.
+        """
+        if req.venue is Venue.KALSHI:
+            from moneymaker.venues.kalshi.client import order_body
+
+            body = order_body(req)
+            if self.client.signer is not None:
+                self.client.signer.headers("POST",
+                                           self.client._rest_path + "/portfolio/events/orders")
+            return body
+        from moneymaker.venues.polymarket_us.client import order_body
+
+        if req.side is Side.NO and not self.client.settings.pm_short_price_verified:
+            raise OrderNotSent("polymarket_us: NO-side orders need PM_SHORT_PRICE_VERIFIED=true")
+        body = order_body(req)
+        if self.client.signer is not None:
+            self.client.signer.headers("POST", "/v1/orders")
+        return body
+
+    async def place_order(self, req: OrderRequest) -> OrderAck:
+        """Logs the order the real client would send, then fills it in the simulator."""
+        body = self.build(req)
+        entry = {"venue": req.venue.value, "market": req.market_id, "side": req.side.value,
+                 "action": req.action.value, "contracts": str(req.contracts),
+                 "price": str(req.price), "body": body}
+        self.orders.append(entry)
+        log.info("live.dry_order", **entry)
+        return await self.sim.place_order(req)
+
+    async def get_orderbook(self, venue_market_id: str) -> OrderBook:
+        """Returns the live book."""
+        return await self.sim.get_orderbook(venue_market_id)
+
+    async def list_orders(self, **filters: Any) -> list[Order]:
+        """Returns the simulator's (always empty) open orders."""
+        return await self.sim.list_orders(**filters)
+
+    async def list_fills(self, *, since: datetime | None = None) -> list[Fill]:
+        """Returns the simulator's fills."""
+        return await self.sim.list_fills(since=since)
+
+
+# --- reconciliation ----------------------------------------------------------------------------
+
+@dataclass
+class Reading:
+    """One venue's balance read: spendable cash, the value of positions in the watched
+    markets, and when the read began."""
+
+    spendable: Decimal
+    positions_value: Decimal
+    started_at: datetime
+
+
+@dataclass
+class Reconciler:
+    """Compares venue positions and resting orders with the bot's own fills, and keeps the
+    latest balance reads.
+
+    scope returns the watched markets with their close times. expected holds the net position
+    the bot's fills should have left in each market; markets not in it should hold nothing.
+    """
+
+    clients: dict[Venue, Any]
+    risk: RiskManager
+    scope: Callable[[], dict[tuple[Venue, str], datetime | None]]
+    kalshi_shards: Callable[[], set[int]]
+    busy: Callable[[], bool] = lambda: False
+    notify: Notify = lambda *a, **k: None
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    stale_s: float = 120.0
+    label: str = ""
+    expected: dict[tuple[Venue, str], Decimal] = field(default_factory=dict)
+    added_at: dict[tuple[Venue, str], datetime] = field(default_factory=dict)
+    closes: dict[tuple[Venue, str], datetime | None] = field(default_factory=dict)
+    strikes: dict[str, int] = field(default_factory=dict)
+    readings: dict[Venue, Reading] = field(default_factory=dict)
+    last_ok: datetime | None = None
+    checks: int = 0
+    failures: int = 0
+
+    def add(self, detail: dict, plan: PairPlan, at: datetime) -> None:
+        """Adds a trade's fills to the expected positions."""
+        ids = {Venue.KALSHI: plan.kalshi.market, Venue.POLYMARKET_US: plan.pm.market}
+        for venue, change in trade_positions(detail).items():
+            if change == 0:
+                continue
+            key = (venue, ids[venue].venue_market_id)
+            self.expected[key] = self.expected.get(key, ZERO) + change
+            self.added_at[key] = at
+            self.closes[key] = ids[venue].close_time
+
+    def rebuild(self, db: sqlite3.Connection, table: str, now: datetime) -> int:
+        """Loads expected positions from journaled trades of the last REBUILD_WINDOW, so a
+        restart remembers what it holds. Returns how many trades held a position."""
+        from moneymaker.execution.journal import SCHEMA
+
+        db.executescript(SCHEMA.format(table=table))
+        rows = db.execute(f"SELECT started_at, kalshi_id, pm_id, detail FROM {table} "
+                          "WHERE started_at >= ? AND status != 'refused'",
+                          ((now - REBUILD_WINDOW).isoformat(timespec="milliseconds"),)).fetchall()
+        n = 0
+        for started, kid, pid, detail in rows:
+            ids = {Venue.KALSHI: kid, Venue.POLYMARKET_US: pid}
+            changes = trade_positions(json.loads(detail))
+            for venue, change in changes.items():
+                if change == 0:
+                    continue
+                key = (venue, ids[venue])
+                self.expected[key] = self.expected.get(key, ZERO) + change
+                self.added_at[key] = datetime.fromisoformat(started)
+            n += any(changes.values())
+        return n
+
+    def stale_reason(self, now: datetime) -> str | None:
+        """Returns why trades must wait for reconciliation, or None."""
+        if self.last_ok is None:
+            return "positions not yet reconciled"
+        age = (now - self.last_ok).total_seconds()
+        if age > self.stale_s:
+            return f"positions last reconciled {age:,.0f} s ago (limit {self.stale_s:g} s)"
+        if self.strikes:
+            return "position check found a difference; checking again"
+        return None
+
+    async def read(self) -> tuple[dict, dict, dict] | None:
+        """Reads balances, positions and resting orders from both venues, or None on error."""
+        started = self.clock()
+        try:
+            kalshi, pm = self.clients[Venue.KALSHI], self.clients[Venue.POLYMARKET_US]
+            shards = sorted(self.kalshi_shards()) or [None]
+            k_cash = None
+            for i, shard in enumerate(shards):
+                if i:
+                    await asyncio.sleep(1.1)  # Kalshi's balance bucket refills at 1 per second
+                bal = await kalshi.get_balance(exchange_index=shard)
+                # Sizing uses the least-funded shard any watched market trades on.
+                k_cash = bal.spendable if k_cash is None else min(k_cash, bal.spendable)
+            pm_bal = await pm.get_balance()
+            positions = {Venue.KALSHI: await kalshi.list_positions(),
+                         Venue.POLYMARKET_US: await pm.list_positions()}
+            orders = {Venue.KALSHI: await kalshi.list_orders(),
+                      Venue.POLYMARKET_US: await pm.list_orders()}
+        except Exception as exc:
+            self.failures += 1
+            log.warning("live.reconcile_read_failed", error=repr(exc)[:300])
+            return None
+        cash = {Venue.KALSHI: k_cash or ZERO, Venue.POLYMARKET_US: pm_bal.spendable}
+        return {"cash": cash, "started": started}, positions, orders
+
+    async def check(self) -> list[str]:
+        """Runs one reconciliation; returns the differences found (empty when all agree).
+
+        A check that overlaps a trade in flight is thrown away: its reads may straddle a fill.
+        """
+        if self.busy():
+            return []
+        got = await self.read()
+        if got is None or self.busy():
+            return []
+        meta, positions, orders = got
+        now = self.clock()
+        scope = self.scope()
+        for key, close in scope.items():
+            if key in self.expected and close is not None:
+                self.closes[key] = close
+        actual = {(p.venue, p.market_id): p.contracts for ps in positions.values() for p in ps}
+        problems: dict[str, str] = {}
+        compared: set[tuple[Venue, str]] = set()
+        for key in set(scope) | set(self.expected):
+            close = scope.get(key, self.closes.get(key))
+            if close is not None and now > close + CLOSE_GRACE:
+                continue
+            if close is None and key not in scope:
+                continue  # an expected market no longer watched and with no known close
+            compared.add(key)
+            want, have = self.expected.get(key, ZERO), actual.get(key, ZERO)
+            if abs(want - have) > TOLERANCE:
+                venue, market = key
+                problems[f"pos:{venue.value}:{market}"] = (
+                    f"{VENUE_NAME[venue]} {market}: venue holds {have:g}, bot expects {want:g}")
+        for venue, os_ in orders.items():
+            for o in os_:
+                if (venue, o.market_id) in scope:
+                    problems[f"ord:{venue.value}:{o.order_id}"] = (
+                        f"{VENUE_NAME[venue]} {o.market_id}: resting order {o.order_id} "
+                        f"({o.remaining:g} left); the bot only sends IOC orders")
+        self._forget(now)
+        self.strikes = {k: self.strikes.get(k, 0) + 1 for k in problems}
+        self.checks += 1
+        self.readings = {
+            v: Reading(meta["cash"][v], self._positions_value(v, positions[v], scope),
+                       meta["started"])
+            for v in (Venue.KALSHI, Venue.POLYMARKET_US)}
+        self.last_ok = now
+        confirmed = [problems[k] for k, n in self.strikes.items() if n >= MISMATCH_STRIKES]
+        if confirmed:
+            reason = "position check: " + "; ".join(confirmed)[:400]
+            log.error("live.reconcile_mismatch", problems=confirmed)
+            if not self.risk.halted():
+                self.risk.halt(reason)
+                self.notify(f"MoneyMaker{self.label}: positions do not match",
+                            "Trading halted. " + "\n".join(confirmed)
+                            + "\nCheck both accounts, then remove the HALT file to resume.",
+                            urgent=True, tags="rotating_light")
+        elif problems:
+            log.warning("live.reconcile_difference", problems=list(problems.values()))
+        else:
+            log.debug("live.reconciled", compared=len(compared))
+        return list(problems.values())
+
+    def _positions_value(self, venue: Venue, positions: Iterable, scope) -> Decimal:
+        """Returns the cost of positions in watched or expected markets on venue."""
+        return sum((p.exposure for p in positions
+                    if (venue, p.market_id) in scope or (venue, p.market_id) in self.expected),
+                   ZERO)
+
+    def _forget(self, now: datetime) -> None:
+        """Drops expected positions in markets closed long enough to have settled."""
+        for key in list(self.expected):
+            close = self.closes.get(key)
+            since = close if close is not None else self.added_at.get(key, now)
+            if now > since + FORGET_AFTER:
+                for d in (self.expected, self.added_at, self.closes):
+                    d.pop(key, None)
+
+
+# --- slow venue pause --------------------------------------------------------------------------
+
+@dataclass
+class SlowVenuePause:
+    """Pauses entries after a venue's order round trips turn slow or it rejects for latency."""
+
+    max_ack_ms: float = 1000.0
+    window: int = 5
+    pause_s: float = 300.0
+    acks: dict[Venue, deque] = field(default_factory=dict)
+    until: datetime | None = None
+    why: str = ""
+
+    def note(self, plan: PairPlan, result: TradeResult, now: datetime) -> None:
+        """Records the round trips of a trade's orders and any latency rejection."""
+        t = result.timings
+        first = result.first or Venue.POLYMARKET_US
+        second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
+        for stage, venue in (("leg1", first), ("leg2_0", second), ("leg2_1", second),
+                             ("leg2_2", second), ("unwind", first)):
+            if f"{stage}_send" in t and f"{stage}_ack" in t:
+                self._add(venue, t[f"{stage}_ack"] - t[f"{stage}_send"], now)
+        reason = (result.reason or "").lower()
+        if any(word in reason for word in LATENCY_REJECTION):
+            venue = first if reason.startswith("leg1") else second
+            self._pause(f"{VENUE_NAME[venue]} rejected an order for latency", now)
+
+    def _add(self, venue: Venue, ms: float, now: datetime) -> None:
+        q = self.acks.setdefault(venue, deque(maxlen=self.window))
+        q.append((now, ms))
+        recent = sorted(m for at, m in q if now - at <= SLOW_LOOKBACK)
+        if len(recent) >= self.window:
+            p90 = recent[min(len(recent) - 1, int(len(recent) * 0.9))]
+            if p90 > self.max_ack_ms:
+                self._pause(f"{VENUE_NAME[venue]} order round trips p90 {p90:,.0f} ms "
+                            f"(limit {self.max_ack_ms:g} ms)", now)
+
+    def _pause(self, why: str, now: datetime) -> None:
+        self.until, self.why = now + timedelta(seconds=self.pause_s), why
+        log.warning("live.slow_venue_pause", reason=why, pause_s=self.pause_s)
+
+    def reason(self, now: datetime) -> str | None:
+        """Returns why entries are paused, or None."""
+        if self.until is not None and now < self.until:
+            return f"paused: {self.why}"
+        return None
+
+
+# --- balances ----------------------------------------------------------------------------------
+
+@dataclass
+class BalanceWatch:
+    """Alerts when a venue's cash limits trades now, or will within alert_days at its recent
+    drain rate. The rate comes from the bot's own settled trades, so deposits and withdrawals
+    do not move it."""
+
+    db: sqlite3.Connection
+    table: str
+    treasury: Treasury
+    needed: Decimal
+    notify: Notify = lambda *a, **k: None
+    alert_days: float = 5.0
+    drain_days: float = 3.0
+    label: str = ""
+    warned_at: dict[Venue, datetime] = field(default_factory=dict)
+    blocked_at: dict[Venue, datetime] = field(default_factory=dict)
+
+    def drains(self, now: datetime) -> dict[Venue, Decimal]:
+        """Returns each venue's average cash change per day over settled trades in the last
+        drain_days (negative: draining), over at least MIN_DRAIN_SPAN_DAYS; empty with none."""
+        from moneymaker.execution.settlement import venue_flows
+
+        flows, first, n = venue_flows(self.db, self.table, now - timedelta(days=self.drain_days))
+        if not n or first is None:
+            return {}
+        span = max((now - first).total_seconds() / 86400, MIN_DRAIN_SPAN_DAYS)
+        return {v: f / Decimal(str(span)) for v, f in flows.items()}
+
+    def outlook(self, now: datetime) -> dict[Venue, tuple[Decimal, Decimal | None, float | None]]:
+        """Returns per venue (free cash, cash change per day, days until a full-size trade no
+        longer fits); days is None when the venue is not draining."""
+        rates = self.drains(now)
+        out = {}
+        for v in (Venue.KALSHI, Venue.POLYMARKET_US):
+            free = self.treasury.free(v)
+            rate = rates.get(v)
+            days = None
+            if rate is not None and rate < 0:
+                days = max(float((free - self.needed) / -rate), 0.0)
+            out[v] = (free, rate, days)
+        return out
+
+    def check(self, now: datetime) -> None:
+        """Sends a warning for each venue whose cash runs out within alert_days, at most once
+        every WARN_EVERY per venue."""
+        view = self.outlook(now)
+        for v, (free, rate, days) in view.items():
+            if days is None or days >= self.alert_days:
+                continue
+            last = self.warned_at.get(v)
+            if last is not None and now - last < WARN_EVERY:
+                continue
+            self.warned_at[v] = now
+            other = Venue.POLYMARKET_US if v is Venue.KALSHI else Venue.KALSHI
+            top_up = max(-rate * Decimal(str(self.alert_days)) * 2 + self.needed - free, ZERO)
+            self.notify(
+                f"MoneyMaker{self.label}: {VENUE_NAME[v]} cash low in ~{days:.1f} days",
+                f"{VENUE_NAME[v]} has ${free:,.2f} free and is losing ~${-rate:,.2f}/day to "
+                f"settled trades, so it can fund full-size trades for about {days:.1f} more "
+                f"days. Top up about ${top_up:,.0f}. {VENUE_NAME[other]} has "
+                f"${view[other][0]:,.2f} free to withdraw. The bot never moves money itself.",
+                tags="moneybag")
+            log.warning("live.balance_low", venue=v.value, free=float(free), drain=float(rate),
+                        days=round(days, 2))
+
+    def sized(self, pair, sizing: Sizing, depth: Decimal, max_contracts: Decimal,
+              now: datetime) -> None:
+        """Sends an urgent alert, at most once every BLOCKED_EVERY per venue, when a venue's
+        cash cut a trade below what the book and limits allowed."""
+        if not sizing.binding.startswith("cash_"):
+            return
+        wanted = min(depth, max_contracts).to_integral_value(rounding="ROUND_FLOOR")
+        if sizing.contracts >= wanted:
+            return
+        venue = Venue(sizing.binding.removeprefix("cash_"))
+        last = self.blocked_at.get(venue)
+        if last is not None and now - last < BLOCKED_EVERY:
+            return
+        self.blocked_at[venue] = now
+        what = ("refused" if sizing.contracts < 1
+                else f"cut to {sizing.contracts:g} of {wanted:g} contracts")
+        self.notify(f"MoneyMaker{self.label}: {VENUE_NAME[venue]} cash is limiting trades",
+                    f"A trade was {what} because {VENUE_NAME[venue]} has only "
+                    f"${self.treasury.free(venue):,.2f} free (after the 10% buffer). "
+                    f"Top up {VENUE_NAME[venue]} to keep trading at full size.",
+                    urgent=True, tags="warning")
+        log.warning("live.cash_bound", venue=venue.value, contracts=float(sizing.contracts),
+                    wanted=float(wanted), pair=getattr(pair, "key", None))
+
+    def lines(self, now: datetime) -> list[str]:
+        """Returns the status line on each venue's cash."""
+        parts = []
+        for v, (free, rate, days) in self.outlook(now).items():
+            drift = "" if rate is None else f" ({'+' if rate >= 0 else '-'}${abs(rate):,.2f}/day"
+            if rate is not None:
+                drift += f", ~{days:.0f} days)" if days is not None else ")"
+            parts.append(f"{VENUE_NAME[v]} ${free:,.2f} free{drift}")
+        return ["  cash: " + " · ".join(parts)]
+
+
+# --- the trader --------------------------------------------------------------------------------
+
+@dataclass
+class LiveTrader(AutoTrader):
+    """The paper trader's decisions, sized against real balances, one trade at a time."""
+
+    mode: str = "dry-run"
+    reconciler: Reconciler | None = None
+    pause: SlowVenuePause = field(default_factory=SlowVenuePause)
+    watch: BalanceWatch | None = None
+    trade_cap: int = 0
+    sent: int = 0
+    notify: Notify = lambda *a, **k: None
+    record: Callable[[PairPlan, TradeResult], None] | None = None
+
+    @property
+    def label(self) -> str:
+        """Returns the alert title tag: empty when live, " dry-run" otherwise."""
+        return "" if self.mode == "live" else " dry-run"
+
+    def refresh_treasury(self, now: datetime) -> None:
+        """Loads the reconciler's latest real balance reads into the treasury; in dry-run the
+        simulator also frees positions in closed markets."""
+        for s in self.sim.values():
+            s.release_closed(now)
+        if self.reconciler is None:
+            return
+        for venue, r in self.reconciler.readings.items():
+            self.executor.treasury.snapshot(venue, spendable=r.spendable,
+                                            positions_value=r.positions_value,
+                                            exposure=r.positions_value, started_at=r.started_at)
+
+    def journal(self, plan: PairPlan, result: TradeResult) -> None:
+        """Journals a trade, then tracks its positions, round trips, the trade cap and alerts."""
+        if self.record is not None:
+            self.record(plan, result)
+        if result.status == "refused":
+            return
+        now = datetime.now(UTC)
+        self.sent += 1
+        self.pause.note(plan, result, now)
+        if self.mode == "live" and self.reconciler is not None:
+            self.reconciler.add(result.summary() | {"plan": {
+                "kalshi": [plan.kalshi.side.value], "pm": [plan.pm.side.value]}}, plan, now)
+        if self.mode == "live":
+            self.notify(*trade_message(plan, result), urgent=result.status not in
+                        ("hedged", "no_fill"), tags="money_with_wings")
+        if self.trade_cap and self.sent >= self.trade_cap:
+            self.executor.risk.halt(f"trade cap reached: {self.sent} {self.mode} trades since "
+                                    "start; review them, then remove the HALT file")
+
+    def gate(self, base: Callable[[], str | None]) -> Callable[[], str | None]:
+        """Returns the feed gate plus reconciliation and the slow-venue pause."""
+        def behind() -> str | None:
+            now = datetime.now(UTC)
+            return (base() or (self.reconciler.stale_reason(now) if self.reconciler else None)
+                    or self.pause.reason(now))
+        return behind
+
+    def sizing_hook(self, pair, sizing: Sizing, depth: Decimal) -> None:
+        """Passes each sizing to the balance watch."""
+        if self.watch is not None:
+            self.watch.sized(pair, sizing, depth, self.limits.max_contracts, datetime.now(UTC))
+
+    async def run(self, every_s: float) -> None:
+        """Reconciles and checks balances every every_s seconds until cancelled."""
+        while True:
+            if self.reconciler is not None:
+                try:
+                    await self.reconciler.check()
+                except Exception as exc:
+                    log.warning("live.reconcile_failed", error=repr(exc)[:300])
+            if self.watch is not None and self.reconciler and self.reconciler.readings:
+                try:
+                    self.refresh_treasury(datetime.now(UTC))
+                    self.watch.check(datetime.now(UTC))
+                except Exception as exc:
+                    log.warning("live.balance_check_failed", error=repr(exc)[:300])
+            await asyncio.sleep(every_s)
+
+
+def trade_message(plan: PairPlan, result: TradeResult) -> tuple[str, str]:
+    """Returns the phone alert for one live trade."""
+    net = result.locked_net - result.realized_loss
+    title = {"hedged": f"MoneyMaker live: hedged {'+' if net >= 0 else '-'}${abs(net):.2f}",
+             "no_fill": "MoneyMaker live: first leg did not fill"}.get(
+        result.status, f"MoneyMaker live: {result.status}")
+    body = (f"{plan.label} · {plan.kalshi.market.venue_market_id}\n"
+            f"planned {plan.contracts:g} ct, expected ${plan.expected_net:.2f}\n"
+            f"filled PM {result.leg1.contracts:g} / Kalshi {result.leg2.contracts:g}"
+            f" / unwound {result.unwound.contracts:g}")
+    if result.reason:
+        body += f"\n{result.reason[:200]}"
+    return title, body

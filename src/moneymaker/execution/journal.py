@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS {table} (
 );
 CREATE INDEX IF NOT EXISTS {table}_started ON {table} (started_at);
 """
-TABLES = ("trades", "paper_trades", "paper_trades_shadow")
+TABLES = ("trades", "dry_trades", "paper_trades", "paper_trades_shadow")
 
 
 class TradeJournal:
@@ -120,3 +120,39 @@ def summarize_trades(db: sqlite3.Connection, table: str, start: datetime) -> dic
         "median_ack_ms": {k: round(statistics.median(v), 1) for k, v in acks.items() if v},
         "by_horizon": dict(sorted(by_horizon.items())),
     }
+
+
+def twin_rows(db: sqlite3.Connection, table: str, start: datetime) -> list[dict]:
+    """Returns each trade of a live or dry-run journal started at or after start beside its
+    paper twin: the paper trade on the same pair decided at the same moment, or None.
+
+    Both traders get each edge in the same monitor call, so a twin has the same pair and the
+    same started_at.
+    """
+    if table not in ("trades", "dry_trades"):
+        raise ValueError(f"{table} has no paper twins")
+    for t in (table, "paper_trades"):
+        db.executescript(SCHEMA.format(table=t))
+    rows = db.execute(
+        f"SELECT t.started_at, t.kalshi_id, t.label, t.status, t.planned, t.expected_net, "
+        f"t.locked_net - t.realized_loss, t.detail, p.status, p.planned, "
+        f"p.locked_net - p.realized_loss, p.detail FROM {table} t "
+        f"LEFT JOIN paper_trades p ON p.kalshi_id = t.kalshi_id AND p.pm_id = t.pm_id "
+        f"AND p.started_at = t.started_at WHERE t.started_at >= ? ORDER BY t.started_at",
+        (start.isoformat(timespec="milliseconds"),)).fetchall()
+    out = []
+    for (at, kid, label, st, planned, exp, net, detail, p_st, p_planned, p_net,
+         p_detail) in rows:
+        d = json.loads(detail)
+        pd = json.loads(p_detail) if p_detail else None
+        out.append({
+            "started_at": at, "kalshi_id": kid, "label": label, "status": st,
+            "planned": planned, "expected": exp, "net": net,
+            "filled": (Decimal(d["leg1"]["contracts"]), Decimal(d["leg2"]["contracts"])),
+            "fees": Decimal(d["leg1"]["fees"]) + Decimal(d["leg2"]["fees"]),
+            "paper": None if pd is None else {
+                "status": p_st, "planned": p_planned, "net": p_net,
+                "filled": (Decimal(pd["leg1"]["contracts"]), Decimal(pd["leg2"]["contracts"])),
+                "fees": Decimal(pd["leg1"]["fees"]) + Decimal(pd["leg2"]["fees"])},
+        })
+    return out

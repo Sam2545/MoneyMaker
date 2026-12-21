@@ -246,6 +246,20 @@ pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each 5-mi
 `monitor.refresh_timing` with every step in milliseconds and `blocking_ms`, the steps that hold
 the event loop (`fetch_ms` is mostly network waiting and does not).
 
+## Live trading (stages, docs/LIVE.md)
+
+`AUTO_TRADING=dry-run` runs a live trader beside the paper trader. It makes the paper trader's
+decisions against the real balances and positions, and builds and signs each real order but only
+logs it. `AUTO_TRADING=live` sends real orders, one trade at a time, under the `LIVE_*` limits.
+Both check the venues' positions against the bot's fills every 30 s and halt on a difference. They
+alert the phone on every halt, when a venue's cash limits trades, and when its cash will run out
+within 5 days.
+
+```bash
+uv run moneymaker trades --dry --hours 6 --twins    # dry-run trades beside their paper twins
+uv run moneymaker trades --hours 24 --twins         # live trades beside their paper twins
+```
+
 ## Survival recording (research only)
 
 ```bash

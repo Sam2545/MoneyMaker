@@ -22,6 +22,25 @@ import structlog
 
 from moneymaker.models import Venue
 
+# The trade journal's schema, so a settlement query works before the first trade is written.
+JOURNAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS {table} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    kalshi_id TEXT NOT NULL,
+    pm_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    planned REAL NOT NULL,
+    expected_net REAL NOT NULL,
+    locked_net REAL NOT NULL,
+    realized_loss REAL NOT NULL,
+    unhedged REAL NOT NULL,
+    detail TEXT NOT NULL
+);
+"""
+
 log = structlog.get_logger(__name__)
 
 ZERO = Decimal(0)
@@ -29,8 +48,8 @@ HELD_STATUSES = ("hedged", "partial_unwound", "unhedged", "unwound")
 GIVE_UP = timedelta(days=14)
 KALSHI_BATCH = 20
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS paper_settlements (
+SETTLE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS {table} (
     trade_id INTEGER PRIMARY KEY,
     kalshi_result TEXT,
     pm_result TEXT,
@@ -39,6 +58,17 @@ CREATE TABLE IF NOT EXISTS paper_settlements (
     checked_at TEXT NOT NULL
 );
 """
+# Each trade journal that holds real or simulated positions settles into its own table.
+SETTLE_TABLES = {"paper_trades": "paper_settlements", "trades": "trade_settlements",
+                 "dry_trades": "dry_trade_settlements"}
+SCHEMA = SETTLE_SCHEMA.format(table="paper_settlements")
+
+
+def settle_table(trades: str) -> str:
+    """Returns the settlement table of a trade journal, creating nothing."""
+    if trades not in SETTLE_TABLES:
+        raise ValueError(f"trade table {trades} is not settled")
+    return SETTLE_TABLES[trades]
 
 
 @dataclass(frozen=True)
@@ -119,18 +149,21 @@ async def fetch_results(kalshi, pm, kalshi_ids: set[str], pm_ids: set[str],
     return k_out, p_out
 
 
-def due_trades(db: sqlite3.Connection, now: datetime, limit: int) -> list[tuple]:
-    """Returns unsettled paper trades whose markets have both closed, oldest first.
+def due_trades(db: sqlite3.Connection, now: datetime, limit: int,
+               trades: str = "paper_trades") -> list[tuple]:
+    """Returns unsettled trades of the trades journal whose markets have both closed, oldest
+    first.
 
     Trades whose markets closed more than GIVE_UP ago are skipped, so a market that never
     reports a result cannot keep newer trades waiting.
     """
-    db.executescript(SCHEMA)
+    settled = settle_table(trades)
+    db.executescript(SETTLE_SCHEMA.format(table=settled))
     marks = ",".join("?" * len(HELD_STATUSES))
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     return db.execute(
-        f"SELECT t.id, t.kalshi_id, t.pm_id, t.realized_loss, t.detail FROM paper_trades t "
-        f"LEFT JOIN paper_settlements s ON s.trade_id = t.id "
+        f"SELECT t.id, t.kalshi_id, t.pm_id, t.realized_loss, t.detail FROM {trades} t "
+        f"LEFT JOIN {settled} s ON s.trade_id = t.id "
         f"LEFT JOIN markets k ON k.venue = 'kalshi' AND k.market_id = t.kalshi_id "
         f"LEFT JOIN markets p ON p.venue = 'polymarket_us' AND p.market_id = t.pm_id "
         f"WHERE s.trade_id IS NULL AND t.status IN ({marks}) "
@@ -146,12 +179,14 @@ def due_trades(db: sqlite3.Connection, now: datetime, limit: int) -> list[tuple]
 
 
 async def settle_paper(db: sqlite3.Connection, kalshi, pm, now: datetime,
-                       limit: int = 60) -> list[Settled]:
-    """Settles up to limit closed paper trades against real results and stores each outcome.
+                       limit: int = 60, trades: str = "paper_trades") -> list[Settled]:
+    """Settles up to limit closed trades of the trades journal (paper by default) against real
+    results and stores each outcome in its settlement table.
 
     Trades whose results are not out yet stay unsettled and are tried again next time.
     """
-    rows = due_trades(db, now, limit)
+    settled = settle_table(trades)
+    rows = due_trades(db, now, limit, trades)
     if not rows:
         return []
     k_res, p_res = await fetch_results(kalshi, pm, {r[1] for r in rows}, {r[2] for r in rows})
@@ -162,27 +197,32 @@ async def settle_paper(db: sqlite3.Connection, kalshi, pm, now: datetime,
         s = settle_trade(trade_id, d, k_res.get(kid), p_res.get(pid))
         if s is None:
             continue
-        db.execute("INSERT OR REPLACE INTO paper_settlements VALUES (?, ?, ?, ?, ?, ?)",
+        db.execute(f"INSERT OR REPLACE INTO {settled} VALUES (?, ?, ?, ?, ?, ?)",
                    (s.trade_id, s.kalshi_result, s.pm_result, float(s.payout),
                     float(s.settled_net), now.isoformat(timespec="milliseconds")))
         done.append(s)
         if s.payout == 0 and d["status"] == "hedged":
-            log.warning("paper.hedge_broke", trade=trade_id, kalshi=kid, pm=pid,
+            log.warning("paper.hedge_broke", table=trades, trade=trade_id, kalshi=kid, pm=pid,
                         kalshi_result=s.kalshi_result, pm_result=s.pm_result)
     db.commit()
     return done
 
 
-def settled_totals(db: sqlite3.Connection, start: datetime | None = None) -> dict:
+def settled_totals(db: sqlite3.Connection, start: datetime | None = None,
+                   trades: str = "paper_trades") -> dict:
     """Returns settled count, settled net, the locked net those trades reported, and how many
-    hedges paid nothing, for trades started at or after start."""
-    db.executescript(SCHEMA)
+    hedges paid nothing, for trades of the trades journal started at or after start."""
+    settled = settle_table(trades)
+    db.executescript(SETTLE_SCHEMA.format(table=settled))
+    from moneymaker.execution.journal import SCHEMA as JOURNAL_SCHEMA
+
+    db.executescript(JOURNAL_SCHEMA.format(table=trades))
     since = start.isoformat(timespec="milliseconds") if start else ""
     n, net, locked, broke = db.execute(
         "SELECT count(*), COALESCE(sum(s.settled_net), 0), "
         "COALESCE(sum(t.locked_net - t.realized_loss), 0), "
         "COALESCE(sum(t.status = 'hedged' AND s.payout = 0), 0) "
-        "FROM paper_settlements s JOIN paper_trades t ON t.id = s.trade_id "
+        f"FROM {settled} s JOIN {trades} t ON t.id = s.trade_id "
         "WHERE t.started_at >= ?", (since,)).fetchone()
     return {"settled": n, "settled_net": round(net, 4), "reported_net": round(locked, 4),
             "broken_hedges": broke}
@@ -198,3 +238,48 @@ def is_stale_refusal(reason: str | None) -> bool:
     behind, whose edge was likely never real."""
     return bool(reason and (STALE_BOOK_REASON.search(reason)
                             or FEED_BEHIND_REASON.search(reason)))
+
+
+def venue_cash(detail: dict, kalshi_result: str | None, pm_result: str | None
+               ) -> dict[Venue, Decimal]:
+    """Returns how one settled trade moved cash on each venue: payouts on the contracts held
+    there to settlement, minus what its legs cost with fees, plus what an unwind sold back.
+
+    The two values sum to the trade's settled net. Leg 1 and any unwind are on detail["first"].
+    """
+    l1, l2, uw = detail["leg1"], detail["leg2"], detail["unwound"]
+    first = Venue(detail.get("first") or Venue.POLYMARKET_US.value)
+    second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
+    sides = {Venue.KALSHI: detail["plan"]["kalshi"][0],
+             Venue.POLYMARKET_US: detail["plan"]["pm"][0]}
+    results = {Venue.KALSHI: kalshi_result, Venue.POLYMARKET_US: pm_result}
+    held = {first: Decimal(l1["contracts"]) - Decimal(uw["contracts"]),
+            second: Decimal(l2["contracts"])}
+    cash = {first: -(Decimal(l1["cost"]) + Decimal(l1["fees"]))
+            + Decimal(uw["cost"]) - Decimal(uw["fees"]),
+            second: -(Decimal(l2["cost"]) + Decimal(l2["fees"]))}
+    for venue in (first, second):
+        if held[venue] > 0 and results[venue] == sides[venue]:
+            cash[venue] += held[venue]
+    return cash
+
+
+def venue_flows(db: sqlite3.Connection, trades: str, since: datetime
+                ) -> tuple[dict[Venue, Decimal], datetime | None, int]:
+    """Returns the cash each venue gained (negative: lost) over the settled trades of the
+    trades journal started at or after since, the first such trade's start, and their count."""
+    settled = settle_table(trades)
+    from moneymaker.execution.journal import SCHEMA as JOURNAL_SCHEMA
+
+    db.executescript(SETTLE_SCHEMA.format(table=settled))
+    db.executescript(JOURNAL_SCHEMA.format(table=trades))
+    rows = db.execute(
+        f"SELECT t.started_at, t.detail, s.kalshi_result, s.pm_result FROM {settled} s "
+        f"JOIN {trades} t ON t.id = s.trade_id WHERE t.started_at >= ? ORDER BY t.started_at",
+        (since.isoformat(timespec="milliseconds"),)).fetchall()
+    flows = {Venue.KALSHI: ZERO, Venue.POLYMARKET_US: ZERO}
+    for _, detail, kr, pr in rows:
+        for venue, amount in venue_cash(json.loads(detail), kr, pr).items():
+            flows[venue] += amount
+    first = datetime.fromisoformat(rows[0][0]) if rows else None
+    return flows, first, len(rows)

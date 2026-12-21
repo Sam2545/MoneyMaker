@@ -291,6 +291,9 @@ class Monitor:
         self.status_window = timedelta(hours=2)
         self.entry_age_s: float | None = None
         self.entry_rule: str | None = None
+        # "live" or "dry-run" while a live trader runs, and its cash status lines.
+        self.live_mode: str | None = None
+        self.live_lines: list[str] = []
         self.episodes_valid_since: datetime | None = None
 
     def _store_episode(self, episode: Episode) -> None:
@@ -793,7 +796,8 @@ class Streams:
                 await task
 
 
-HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"), Path("data/HALT.shadow"))
+HALT_FILES = (Path("data/HALT"), Path("data/HALT.paper"), Path("data/HALT.shadow"),
+              Path("data/HALT.dry"))
 VENUE_NAMES = {"kalshi": "Kalshi", "pm": "Polymarket US"}
 FEED_ALERT_AFTER_S = 30.0
 FEED_ALERT_GAP_S = 600.0
@@ -848,7 +852,8 @@ class PhoneUpdates:
             if path.exists() and path not in self.alerted:
                 self.alerted.add(path)
                 reason = path.read_text().strip() or "no reason given"
-                kind = {".paper": "Paper trading", ".shadow": "Shadow paper trading"}.get(
+                kind = {".paper": "Paper trading", ".shadow": "Shadow paper trading",
+                        ".dry": "Dry-run trading"}.get(
                     path.suffix, "Trading")
                 self._send(f"MoneyMaker: {kind} halted", reason, tags="rotating_light",
                            urgent=True)
@@ -892,6 +897,11 @@ class PhoneUpdates:
                        f"{name} book updates resumed after about "
                        f"{(now - since).total_seconds():,.0f} s without updates.",
                        tags="white_check_mark")
+
+    def send(self, title: str, body: str, *, urgent: bool = False, tags: str = "") -> None:
+        """Sends one alert now, without blocking the event loop; does nothing when disabled."""
+        if self.notifier is not None:
+            self._send(title, body, urgent=urgent, tags=tags)
 
     def _send(self, title: str, body: str, **kw) -> None:
         """Sends without blocking the event loop."""
@@ -996,6 +1006,8 @@ class StatusView:
     paper_latency_sampled: bool = False
     shadow_age_s: float | None = None
     entry_rule: str | None = None
+    live_mode: str | None = None
+    live_lines: tuple[str, ...] = ()
 
     @classmethod
     def of(cls, monitor: Monitor) -> StatusView:
@@ -1003,7 +1015,8 @@ class StatusView:
         return cls(len(monitor.pairs), monitor.synced_books(), len(monitor.books),
                    monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
                    monitor.paper_latency_probed, monitor.status_window,
-                   monitor.paper_latency_sampled, monitor.shadow_age_s, monitor.entry_rule)
+                   monitor.paper_latency_sampled, monitor.shadow_age_s, monitor.entry_rule,
+                   monitor.live_mode, tuple(monitor.live_lines))
 
 
 def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
@@ -1045,6 +1058,16 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms"
              if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
     rule = f" (entry {view.entry_rule})" if view.entry_rule else ""
+    if view.live_mode in ("live", "dry-run"):
+        table = "trades" if view.live_mode == "live" else "dry_trades"
+        lv = summarize_trades(db, table, view.started_at)
+        lv_traded = lv["trades"] - lv["by_status"].get("refused", 0)
+        lst = settled_totals(db, view.started_at, table)
+        name = "LIVE" if view.live_mode == "live" else "DRY-RUN"
+        lines.append(f"{name} since restart: {lv_traded} traded · net ${lv['net']:,.2f} "
+                     f"(expected ${lv['expected_net']:,.2f}) · settled "
+                     f"${lst['settled_net']:,.2f} on {lst['settled']}")
+        lines.extend(view.live_lines)
     lines.append(f"since restart {pt(view.started_at)} PT{rule}: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
                  f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
@@ -1225,6 +1248,121 @@ def apply_probed_latency(monitor: Monitor, trader, db, now: datetime,
     monitor.paper_latency_probed = min((at for _, at in probed.values()), default=None)
 
 
+def feed_limits(settings: Settings) -> tuple[dict[str, float], dict[str, float]]:
+    """Returns the feed lag and silence limits, in ms per venue, that refuse trades."""
+    lag = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_feed_lag_ms),
+                                ("pm", settings.paper_max_pm_feed_lag_ms)) if ms}
+    silence = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_silence_ms),
+                                    ("pm", settings.paper_max_pm_silence_ms)) if ms}
+    return lag, silence
+
+
+def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, kalshi, pm,
+                       updates: PhoneUpdates):
+    """Connects a live (or dry-run) trader to the monitor's edges, ahead of the paper traders.
+
+    It enters on the paper trader's rule and feed gate, under the LIVE_* limits, one trade at a
+    time, sizing against the real balances its reconciler reads. Live trades go to the trades
+    table and halt with data/HALT; dry-run trades go to dry_trades and halt with
+    data/HALT.dry. See execution/live.py and docs/LIVE.md.
+    """
+    from moneymaker.execution.executor import Executor
+    from moneymaker.execution.horizons import HorizonBudgets
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.execution.live import (
+        BalanceWatch,
+        DryRunVenue,
+        LiveTrader,
+        Reconciler,
+        SlowVenuePause,
+        live_limits,
+    )
+    from moneymaker.execution.paper import SimulatedVenue
+    from moneymaker.execution.risk import HALT_PATH, RiskManager
+    from moneymaker.opportunities import local_day_bounds
+    from moneymaker.treasury import Treasury, TreasuryConfig
+
+    mode = settings.auto_trading
+    live = mode == "live"
+    limits = live_limits(settings)
+    table = "trades" if live else "dry_trades"
+    journal = TradeJournal(store.db, table)
+    risk = RiskManager(limits, halt_path=HALT_PATH if live else Path("data/HALT.dry"))
+    now = datetime.now(UTC)
+    risk.record_loss(journal.loss_since(local_day_bounds(now)[0]), now)
+    real = {Venue.KALSHI: kalshi, Venue.POLYMARKET_US: pm}
+    sim: dict = {}
+    if live:
+        venues = dict(real)
+    else:
+        sim = {v: SimulatedVenue(v, monitor.book_for, monitor.market_for,
+                                 lambda: monitor.fee_model, latency_s=ms / 1000,
+                                 cash=settings.paper_cash)
+               for v, ms in ((Venue.KALSHI, settings.paper_kalshi_latency_ms),
+                             (Venue.POLYMARKET_US, settings.paper_pm_latency_ms))}
+        venues = {v: DryRunVenue(real[v], sim[v]) for v in real}
+    treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
+                                       max_venue_notional=limits.max_venue_notional))
+    executor = Executor(venues, monitor.fee_model, treasury, risk,
+                        first_leg_limit=settings.paper_first_leg_limit)
+    label = "" if live else " dry-run"
+
+    def scope() -> dict:
+        out = {}
+        for p in monitor.pairs.values():
+            out[(Venue.KALSHI, p.kalshi.venue_market_id)] = p.kalshi.close_time
+            out[(Venue.POLYMARKET_US, p.pm.venue_market_id)] = p.pm.close_time
+        return out
+
+    def shards() -> set[int]:
+        return {p.kalshi.exchange_index for p in monitor.pairs.values()
+                if p.kalshi.exchange_index is not None}
+
+    trader = LiveTrader(executor, limits, lambda: monitor.fee_model, sim,
+                        budgets=HorizonBudgets(), books=monitor.book_for, max_in_flight=1,
+                        max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None,
+                        late_age_s=settings.paper_late_min_signal_age_s,
+                        late_window_s=settings.paper_late_window_s,
+                        mode=mode, trade_cap=settings.live_trade_cap, notify=updates.send,
+                        record=journal.record,
+                        pause=SlowVenuePause(settings.live_max_ack_ms, settings.live_slow_window,
+                                             settings.live_slow_pause_s))
+    trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),
+                                   notify=updates.send, stale_s=settings.live_reconcile_stale_s,
+                                   label=label)
+    if live:
+        held = trader.reconciler.rebuild(store.db, table, now)
+        log.info("monitor.live_positions_rebuilt", trades=held,
+                 markets=len(trader.reconciler.expected))
+    trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
+                                notify=updates.send, alert_days=settings.live_balance_alert_days,
+                                drain_days=settings.live_drain_days, label=label)
+    executor.journal = trader.journal
+    trader.on_sizing = trader.sizing_hook
+    lag_limits, silence = feed_limits(settings)
+    trader.behind = trader.gate(lambda: monitor.behind(lag_limits, silence))
+    rest = monitor.on_edge
+
+    def first_live(pair, edge, started_at, now) -> None:
+        """Gives the edge to the live trader first, then the paper traders."""
+        try:
+            trader.on_edge(pair, edge, started_at, now)
+        except Exception as exc:
+            log.warning("monitor.live_on_edge_failed", pair=pair.key, error=repr(exc)[:200])
+        if rest is not None:
+            rest(pair, edge, started_at, now)
+
+    monitor.on_edge = first_live
+    monitor.live_mode = mode
+    log.warning("monitor.live_trading", mode=mode, table=table,
+                max_contracts=str(limits.max_contracts),
+                max_pair_notional=str(limits.max_pair_notional),
+                max_unhedged_notional=str(limits.max_unhedged_notional),
+                max_daily_loss=str(limits.max_daily_loss), trade_cap=settings.live_trade_cap,
+                entry_age_s=limits.min_signal_age_s, late_age_s=trader.late_age_s)
+    return trader
+
+
 def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings, *,
                         shadow: bool = False):
     """Connects a paper AutoTrader to the monitor's live edges and books.
@@ -1263,10 +1401,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     journal = TradeJournal(store.db, "paper_trades_shadow" if shadow else "paper_trades")
     executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record,
                         first_leg_limit=settings.paper_first_leg_limit)
-    lag_limits = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_feed_lag_ms),
-                                       ("pm", settings.paper_max_pm_feed_lag_ms)) if ms}
-    silence = {v: ms for v, ms in (("kalshi", settings.paper_max_kalshi_silence_ms),
-                                    ("pm", settings.paper_max_pm_silence_ms)) if ms}
+    lag_limits, silence = feed_limits(settings)
     if monitor.feed_cooldown is None and settings.paper_feed_cooldown_factor > 0:
         # Main and shadow traders share one cooldown: the same feeds, limits and breaches.
         monitor.feed_cooldown = FeedCooldown(
@@ -1432,6 +1567,13 @@ async def run_monitor(
     Stops after duration_s seconds when given, otherwise runs until cancelled or SIGTERM.
     """
     settings = settings or get_settings()
+    if settings.auto_trading in ("dry-run", "live"):
+        from moneymaker.execution.live import live_problems
+
+        problems = live_problems(settings, settings.auto_trading)
+        if problems:
+            raise RuntimeError(f"AUTO_TRADING={settings.auto_trading} cannot start: "
+                               + "; ".join(problems))
     store = MatchStore(settings.match_db_path)
     kalshi, pm = KalshiClient(settings), PolymarketUSClient(settings)
     if kalshi.signer is None:
@@ -1457,10 +1599,13 @@ async def run_monitor(
     if settings.survival_engine != "off":
         recorder = attach_survival_recorder(monitor, settings, session_uid)
         engine = attach_survival_engine(monitor, settings, session_uid)
-    paper = attach_paper_trader(monitor, store, settings) if settings.auto_trading == "paper" \
-        else None
+    updates = PhoneUpdates.from_settings(settings, monitor.status_path)
+    paper = (attach_paper_trader(monitor, store, settings)
+             if settings.auto_trading in ("paper", "dry-run", "live") else None)
     shadow = (attach_paper_trader(monitor, store, settings, shadow=True)
               if paper is not None and settings.paper_shadow_min_signal_age_s > 0 else None)
+    live = (attach_live_trader(monitor, store, settings, kalshi, pm, updates)
+            if settings.auto_trading in ("dry-run", "live") else None)
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
@@ -1489,12 +1634,13 @@ async def run_monitor(
                                    settings.paper_late_min_signal_age_s,
                                    settings.paper_late_window_s)
     monitor.episodes_valid_since = settings.episodes_valid_since
-    updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()
     last_tick = datetime.now(UTC)
     refreshing: asyncio.Task | None = None
     kalshi.start_keepalive()
     pm.start_keepalive()
+    live_task = (asyncio.create_task(live.run(settings.live_reconcile_s))
+                 if live is not None else None)
 
     freezer = HeapFreezer()
     rollover = Rollover()
@@ -1535,6 +1681,23 @@ async def run_monitor(
                              net=float(sum(s.settled_net for s in done)))
             except Exception as exc:
                 log.warning("monitor.paper_settle_failed", error=repr(exc)[:300])
+        if live is not None:
+            try:
+                from moneymaker.execution.settlement import settle_paper
+
+                table = "trades" if live.mode == "live" else "dry_trades"
+                done = await settle_paper(store.db, kalshi, pm, datetime.now(UTC), trades=table)
+                if done:
+                    log.info("monitor.live_settled", table=table, trades=len(done),
+                             net=float(sum(s.settled_net for s in done)))
+                if paper is not None:
+                    for v, s in live.sim.items():
+                        s.latency_s = paper.sim[v].latency_s
+                        s.latency_samples_s = paper.sim[v].latency_samples_s
+                if live.watch is not None:
+                    monitor.live_lines = live.watch.lines(datetime.now(UTC))
+            except Exception as exc:
+                log.warning("monitor.live_refresh_failed", error=repr(exc)[:300])
         try:
             await monitor.write_summary_off_loop(datetime.now(UTC))
         except OSError as exc:
@@ -1632,7 +1795,11 @@ async def run_monitor(
             await probe_task
         await updates.close()
         await streams.stop_all()
-        for trader in (paper, shadow):
+        if live_task is not None:
+            live_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await live_task
+        for trader in (live, paper, shadow):
             if trader is not None:
                 await trader.drain()
         monitor.tracker.close_all(datetime.now(UTC))
