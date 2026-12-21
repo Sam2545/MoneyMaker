@@ -235,7 +235,8 @@ class SimulatedVenue:
 class AutoTrader:
     """Turns live monitor edges into executor trades, once per opportunity episode.
 
-    A pair trades when its episode has lasted min_signal_age_s, no trade is in flight on
+    A pair trades when its episode has lasted its entry age (min_signal_age_s, or late_age_s
+    in the last late_window_s seconds before the pair settles), no trade is in flight on
     either of its markets, and that episode has not traded yet; simulated fills do not consume
     the real book, so trading an episode again would count the same liquidity twice.
     """
@@ -251,6 +252,19 @@ class AutoTrader:
     budgets: HorizonBudgets = field(default_factory=HorizonBudgets)
     behind: Callable[[], str | None] = lambda: None
     max_start_delay_s: float | None = 0.1
+    late_age_s: float = 0.0
+    late_window_s: float = 300.0
+
+    def entry_age(self, pair, now: datetime) -> float:
+        """Returns the age pair's episode must reach to trade now: late_age_s in the last
+        late_window_s seconds before it settles or when its close is unknown, when set;
+        min_signal_age_s otherwise."""
+        if self.late_age_s <= 0:
+            return self.limits.min_signal_age_s
+        settle = settles_at(pair.kalshi, pair.pm)
+        if settle is None or (settle - now).total_seconds() < self.late_window_s:
+            return self.late_age_s
+        return self.limits.min_signal_age_s
 
     def on_edge(self, pair, edge: Edge, started_at: datetime, now: datetime) -> None:
         """Starts a trade for a live edge whose episode is old enough and not yet traded."""
@@ -262,7 +276,7 @@ class AutoTrader:
         if pair.status not in self.limits.allowed_statuses:
             return
         age = (now - started_at).total_seconds()
-        if age < self.limits.min_signal_age_s:
+        if age < self.entry_age(pair, now):
             return
         self.traded.add(episode)
         self.busy |= markets

@@ -1278,6 +1278,12 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
                         behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
+    if not shadow:
+        trader.late_age_s = settings.paper_late_min_signal_age_s
+        trader.late_window_s = settings.paper_late_window_s
+        if trader.late_age_s > 0:
+            log.info("monitor.paper_schedule", early_age_s=limits.min_signal_age_s,
+                     late_age_s=trader.late_age_s, late_window_s=trader.late_window_s)
     if shadow:
         main = monitor.on_edge
 
@@ -1440,6 +1446,9 @@ async def run_monitor(
         "paper_pm_latency_ms": settings.paper_pm_latency_ms,
         "paper_kalshi_latency_ms": settings.paper_kalshi_latency_ms,
         "paper_min_signal_age_s": settings.paper_min_signal_age_s,
+        "paper_late_min_signal_age_s": settings.paper_late_min_signal_age_s,
+        "paper_late_window_s": settings.paper_late_window_s,
+        "paper_shadow_min_signal_age_s": settings.paper_shadow_min_signal_age_s,
         "survival": {k: v for k, v in settings.model_dump().items() if k.startswith("survival_")},
     })
     log.info("monitor.session", session=session_uid, crashed_before=crashed)

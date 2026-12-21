@@ -19,6 +19,7 @@ from pathlib import Path
 from moneymaker.research import feedgate, search
 from moneymaker.research.check import paper_check
 from moneymaker.research.latency import quantile
+from moneymaker.research.strategies import entry_text
 from moneymaker.research.tape import load_episodes, session_sampling
 from moneymaker.survival import km
 
@@ -273,7 +274,8 @@ def stress_table(run: sqlite3.Row) -> str:
         x = data["extras"].get(label, {})
         be = x.get("breakeven_pm_ms")
         parts.append(
-            f"<h3>{html.escape(label)}: entry at {age:.2f} s</h3><table class='num'><tr>"
+            f"<h3>{html.escape(label)}: entry at {html.escape(entry_text(age))}</h3>"
+            "<table class='num'><tr>"
             "<th>scenario</th><th>$/day</th><th>trades</th><th>one-sided</th>"
             "<th>worst trade</th><th>held by feed gate</th></tr>"
             f"{body}</table><p class='note'>Worst day {x.get('worst_day')} "
