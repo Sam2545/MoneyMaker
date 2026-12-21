@@ -10,6 +10,12 @@ from moneymaker.orderbook import OrderBook
 
 ONE = Decimal(1)
 ZERO = Decimal(0)
+DAY_S = Decimal(86400)
+MIN_DAYS = Decimal(1) / Decimal(24)
+"""The shortest time to settle annualized returns use: one hour."""
+MIN_DAYS_S = 3600.0
+AUTO = object()
+"""Default of price_pair's days_to_settle: work it out from the markets."""
 
 
 @dataclass(frozen=True)
@@ -55,12 +61,19 @@ class Edge:
 
 def days_until(*markets: Market, now: datetime | None = None) -> Decimal | None:
     """Returns days until the latest expiration (or close) among markets, at least 1/24."""
-    now = now or datetime.now(UTC)
-    times = [m.expiration_time or m.close_time for m in markets]
-    if any(t is None for t in times):
-        return None
-    seconds = max((t - now).total_seconds() for t in times)  # type: ignore[operator]
-    return max(Decimal(seconds) / Decimal(86400), Decimal(1) / Decimal(24))
+    latest = None
+    for m in markets:
+        t = m.expiration_time or m.close_time
+        if t is None:
+            return None
+        if latest is None or t > latest:
+            latest = t
+    if latest is None:
+        raise ValueError("days_until needs at least one market")
+    seconds = (latest - (now or datetime.now(UTC))).total_seconds()
+    if seconds < MIN_DAYS_S:  # always so for 15-minute markets: skip the Decimal division
+        return MIN_DAYS
+    return max(Decimal(seconds) / DAY_S, MIN_DAYS)
 
 
 def price_pair(
@@ -72,28 +85,43 @@ def price_pair(
     max_contracts: Decimal | None = None,
     depth_haircut: Decimal = Decimal("0.5"),
     label: str = "",
+    days_to_settle: Decimal | object | None = AUTO,
 ) -> Edge:
     """Sizes a two-leg buy that pays $1 per pair and returns its fee-adjusted edge.
 
     Walks both ladders together and stops before the first marginal contract whose
     pre-rounding edge is below min_edge_per_contract. Each visible level is used up to
     depth_haircut of its size. Fees are then rounded per leg as one order each.
+
+    When either side is empty, or the best prices already fall short of
+    min_edge_per_contract, nothing can be sized: the ladders are not built and the empty
+    Edge is returned straight away. Most evaluations end here.
+
+    days_to_settle is worked out from the markets unless given, as best_edge does once
+    for both directions of a pair.
     """
-    ladder_a = [(p, s * depth_haircut) for p, s in a.book.buy_levels(a.side)]
-    ladder_b = [(p, s * depth_haircut) for p, s in b.book.buy_levels(b.side)]
+    if days_to_settle is AUTO:
+        days_to_settle = days_until(a.market, b.market)
+    pa, pb = a.book.best_buy_price(a.side), b.book.best_buy_price(b.side)
+    if pa is None or pb is None:
+        return _unsized(label, None, days_to_settle)
     rate_a, rate_b = fees.rate(a.market), fees.rate(b.market)
+    top_marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
+    if top_marginal < min_edge_per_contract:
+        return _unsized(label, top_marginal, days_to_settle)
+
+    # Only the levels the walk reaches are read and cut by the haircut; it rarely gets
+    # past the cached top few, so the sides are seldom sorted whole.
+    levels_a = a.book.iter_buy_levels(a.side)
+    levels_b = b.book.iter_buy_levels(b.side)
+    pa, rem_a = next(levels_a)
+    pb, rem_b = next(levels_b)
+    rem_a *= depth_haircut
+    rem_b *= depth_haircut
     fills_a: list[tuple[Decimal, Decimal]] = []
     fills_b: list[tuple[Decimal, Decimal]] = []
     total = ZERO
-    i = j = 0
-    rem_a = ladder_a[0][1] if ladder_a else ZERO
-    rem_b = ladder_b[0][1] if ladder_b else ZERO
-    top_marginal = None
-    if ladder_a and ladder_b:
-        pa, pb = ladder_a[0][0], ladder_b[0][0]
-        top_marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
-    while i < len(ladder_a) and j < len(ladder_b):
-        pa, pb = ladder_a[i][0], ladder_b[j][0]
+    while True:
         marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
         if marginal < min_edge_per_contract:
             break
@@ -108,11 +136,15 @@ def price_pair(
         rem_a -= take
         rem_b -= take
         if rem_a <= 0:
-            i += 1
-            rem_a = ladder_a[i][1] if i < len(ladder_a) else ZERO
+            nxt = next(levels_a, None)
+            if nxt is None:
+                break
+            pa, rem_a = nxt[0], nxt[1] * depth_haircut
         if rem_b <= 0:
-            j += 1
-            rem_b = ladder_b[j][1] if j < len(ladder_b) else ZERO
+            nxt = next(levels_b, None)
+            if nxt is None:
+                break
+            pb, rem_b = nxt[0], nxt[1] * depth_haircut
 
     cost = sum((p * c for p, c in fills_a + fills_b), ZERO)
     fee_total = (fees.order_fee(a.market, fills_a) if fills_a else ZERO) + (
@@ -124,10 +156,25 @@ def price_pair(
         cost=cost,
         fees=fee_total,
         net=total - cost - fee_total,
-        days_to_settle=days_until(a.market, b.market),
+        days_to_settle=days_to_settle,  # type: ignore[arg-type]
         top_marginal=top_marginal,
         fills_a=tuple(fills_a),
         fills_b=tuple(fills_b),
+    )
+
+
+def _unsized(label: str, top_marginal: Decimal | None, days_to_settle) -> Edge:
+    """Returns the Edge price_pair gives when no contract can be sized."""
+    return Edge(
+        label=label,
+        contracts=ZERO,
+        cost=ZERO,
+        fees=ZERO,
+        net=ZERO,
+        days_to_settle=days_to_settle,
+        top_marginal=top_marginal,
+        fills_a=(),
+        fills_b=(),
     )
 
 
@@ -163,8 +210,9 @@ def best_edge(
     **kwargs,
 ) -> Edge:
     """Returns the better of the two directions, by net dollars then top-of-book marginal edge."""
+    days = days_until(kalshi[0], pm[0])
     edges = [
-        price_pair(ka, pa, fees, label=label, **kwargs)
+        price_pair(ka, pa, fees, label=label, days_to_settle=days, **kwargs)
         for label, ka, pa in pair_legs(kalshi, pm, polarity)
     ]
     return max(edges, key=lambda e: (e.net, e.top_marginal if e.top_marginal is not None else -ONE))
