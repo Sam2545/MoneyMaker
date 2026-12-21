@@ -22,6 +22,7 @@ import structlog
 
 from moneymaker.config import Settings, get_settings
 from moneymaker.edge import Edge
+from moneymaker.execution.entry_rules import rule_text
 from moneymaker.execution.horizons import classify, settles_at
 from moneymaker.fees import FeeModel
 from moneymaker.fees import fee_model as make_fee_model
@@ -289,6 +290,7 @@ class Monitor:
         self.started_at = clock()
         self.status_window = timedelta(hours=2)
         self.entry_age_s: float | None = None
+        self.entry_rule: str | None = None
         self.episodes_valid_since: datetime | None = None
 
     def _store_episode(self, episode: Episode) -> None:
@@ -993,6 +995,7 @@ class StatusView:
     status_window: timedelta
     paper_latency_sampled: bool = False
     shadow_age_s: float | None = None
+    entry_rule: str | None = None
 
     @classmethod
     def of(cls, monitor: Monitor) -> StatusView:
@@ -1000,7 +1003,7 @@ class StatusView:
         return cls(len(monitor.pairs), monitor.synced_books(), len(monitor.books),
                    monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
                    monitor.paper_latency_probed, monitor.status_window,
-                   monitor.paper_latency_sampled, monitor.shadow_age_s)
+                   monitor.paper_latency_sampled, monitor.shadow_age_s, monitor.entry_rule)
 
 
 def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
@@ -1013,6 +1016,7 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     stale-book refusals left out. Longer views are in the 8am daily report. Paper results are
     read from db, which defaults to a monitor's own store and is required with a StatusView.
     """
+    from moneymaker.execution.entry_rules import pt
     from moneymaker.execution.journal import summarize_trades
     from moneymaker.execution.settlement import settled_totals
 
@@ -1029,7 +1033,7 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     else:
         lasting = f"{summary['filtered_episodes']} lasting >= {summary['min_seconds']:g} s"
     lines = [
-        f"{iso(at)} pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
+        f"{pt(at)} PT · pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
         f"today: {summary['episodes']} episodes, {lasting}",
     ]
     if not view.paper_active:
@@ -1039,12 +1043,13 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     st = settled_totals(db, view.started_at)
     lat = view.paper_latency_ms
     probed = view.paper_latency_probed
-    source = f"probed {probed:%H:%M} UTC" if probed else "from settings, no recent probe"
+    source = f"probed {pt(probed, '%-I:%M %p')} PT" if probed else "from settings, no recent probe"
     kind = "median, each trade drawn from recent probes" if view.paper_latency_sampled else ""
     source = f"{kind}, {source}" if kind else source
     delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
              f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
-    lines.append(f"since restart {view.started_at:%b %d %H:%M} UTC: {traded} traded · "
+    rule = f" (entry {view.entry_rule})" if view.entry_rule else ""
+    lines.append(f"since restart {pt(view.started_at)} PT{rule}: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
                  f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
     if view.shadow_age_s:
@@ -1487,6 +1492,9 @@ async def run_monitor(
                    if engine is not None else None)
     monitor.status_window = timedelta(hours=settings.notify_every_hours)
     monitor.entry_age_s = settings.paper_min_signal_age_s
+    monitor.entry_rule = rule_text(settings.paper_min_signal_age_s,
+                                   settings.paper_late_min_signal_age_s,
+                                   settings.paper_late_window_s)
     monitor.episodes_valid_since = settings.episodes_valid_since
     updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()

@@ -45,7 +45,7 @@ def test_refusal_reasons_fall_into_named_kinds():
 
 def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
     """The title should carry what trades made in the window settled at, leaving out older
-    trades settled in it; the body should hold the locked figures, the all-time line, the
+    trades settled in it; the body should hold the locked figures, the entry-rule section, the
     classes, refusals with stale-book ones left out of the total, and a suggestion."""
     h = END - timedelta(hours=3)
     trades = [(h, "KXBTCD-A", "hedged", "", 0.6, 0.4, 0, "15min"),
@@ -59,12 +59,13 @@ def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
                    7.0, 0, 0, "15min"))
     db = db_with(trades, [(1, 0.4, 10, h), (2, -3.0, 0, h),
                           (3, -4.0, 0, END - timedelta(hours=1))])
-    title, body = build(db, END, log_dir=tmp_path, blocked_series=("KXXRP15M",))
+    title, body = build(db, END, log_dir=tmp_path)
     assert title.endswith("settled -$2.60")
     lines = body.splitlines()
     assert lines[2] == "SETTLED -$2.60 on 2 trades · 1 broken hedges"
     assert lines[3] == "Locked +$0.70 on 2 trades · expected $0.90 → 78% captured"
-    assert lines[4] == "All-time settled -$6.60 since Dec 11 (without blocked series -$2.60)"
+    assert lines[0] == "Dec 13 8:00AM → Dec 14 8:00AM PT"
+    assert lines[4:7] == ["", "BY ENTRY RULE", " no settings recorded yet"]
     assert " 15min: 1 traded · net +$0.40 · settled +$0.40 on 1" in body
     assert " hourly: 1 traded · net +$0.30 · settled -$3.00 on 1" in body
     assert "REFUSED 14 · $12.00 expected" in body
@@ -123,3 +124,49 @@ def test_report_reads_a_file_database_read_only(tmp_path):
         db.execute("CREATE TABLE x (a)")
     title, _ = build(db, END, log_dir=tmp_path)
     assert title.endswith("nothing settled")
+
+
+def test_results_are_split_by_the_entry_rule_each_trader_ran(tmp_path):
+    """Each trader's results should be listed per entry rule from the sessions' settings, for
+    the window and all time; a shadow age no session stored is inferred from its trades, and
+    no-fills are neither settled nor pending."""
+    def at(hours):
+        return (END - timedelta(hours=hours)).isoformat(timespec="milliseconds")
+
+    old = END - timedelta(hours=30)
+    new = END - timedelta(hours=2)
+    db = db_with([(old, "KXBTC15M-A", "hedged", "", 1.0, 1.0, 0, "15min"),
+                  (new, "KXBTC15M-B", "hedged", "", 0.5, 0.4, 0, "15min"),
+                  (new, "KXBTC15M-C", "no_fill", "", 0.3, 0, 0, "15min")],
+                 [(1, 1.0, 10, old), (2, 0.4, 10, new)])
+    db.executescript(JOURNAL_SCHEMA.format(table="paper_trades_shadow"))
+    db.execute("INSERT INTO paper_trades_shadow (started_at, kalshi_id, pm_id, label, status, "
+               "reason, planned, expected_net, locked_net, realized_loss, unhedged, detail) "
+               "VALUES (?, 'k', 'p', 'L', 'hedged', '', 10, 0.6, 0.6, 0, 0, ?)",
+               (at(30), json.dumps({"plan": {"horizon": "15min", "signal_age_s": 0.2513}})))
+    db.execute("CREATE TABLE collector_sessions (started_at TEXT, config TEXT)")
+    db.execute("INSERT INTO collector_sessions VALUES (?, ?)", (at(48), json.dumps(
+        {"auto_trading": "paper", "paper_min_signal_age_s": 0.15})))
+    db.execute("INSERT INTO collector_sessions VALUES (?, ?)", (at(4), json.dumps(
+        {"auto_trading": "paper", "paper_min_signal_age_s": 0.04,
+         "paper_late_min_signal_age_s": 0.15, "paper_late_window_s": 300,
+         "paper_shadow_min_signal_age_s": 0.15})))
+    _, body = build(db, END, log_dir=tmp_path)
+    lines = body.splitlines()
+    assert lines[1] == "Entry now: main 0.04 s, 0.15 s in last 5 min · shadow 0.15 s"
+    assert "SETTLED +$0.40 on 1 trades · 0 broken hedges" in lines
+    i = lines.index("BY ENTRY RULE")
+    assert lines[i + 1:i + 9] == [
+        "main 0.04 s, 0.15 s in last 5 min · Dec 14 4:00 AM → now PT",
+        " 24h: 2 traded · settled +$0.40 on 1",
+        " all: 2 traded · settled +$0.40 on 1 · +$2.40/day locked",
+        "main 0.15 s · Dec 12 8:00 AM → Dec 14 4:00 AM PT",
+        " 24h: 0 traded · settled +$0.00 on 0",
+        " all: 1 traded · settled +$1.00 on 1 · +$0.55/day locked",
+        "shadow 0.15 s · Dec 14 4:00 AM → now PT",
+        " 24h: 0 traded · locked +$0.00 (not settled)",
+    ]
+    assert lines[i + 10:i + 13] == [
+        "shadow 0.25 s (inferred) · Dec 12 8:00 AM → Dec 14 4:00 AM PT",
+        " 24h: 0 traded · locked +$0.00 (not settled)",
+        " all: 1 traded · locked +$0.60 (not settled) · +$0.33/day locked"]

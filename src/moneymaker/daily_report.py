@@ -17,14 +17,24 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from moneymaker.execution.entry_rules import (
+    PACIFIC,
+    Period,
+    current_rule,
+    periods_until,
+    results,
+)
 from moneymaker.execution.settlement import (
     FEED_BEHIND_REASON,
+    HELD_STATUSES,
     HORIZON_ORDER,
     STALE_BOOK_REASON,
     is_stale_refusal,
 )
 
 WINDOW = timedelta(hours=24)
+# Settings periods listed per trader, newest first; older ones are left out of the phone text.
+MAX_PERIODS = 3
 PROBES_EXPECTED = 24
 LOG_DIR = Path("data/logs")
 VENUE_LABELS = {"kalshi": "Kalshi", "pm": "PM", "polymarket_us": "PM"}
@@ -153,11 +163,13 @@ def open_read_only(path: Path | str) -> sqlite3.Connection:
     return db
 
 
-def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
-          blocked_series: tuple[str, ...] = ()) -> tuple[str, str]:
+def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR
+          ) -> tuple[str, str]:
     """Returns the notification title and body for the 24 hours before end (aware UTC).
 
-    It only reads: tables that do not exist yet count as empty.
+    Times are in Pacific time. Results are also split by the entry rule each trader ran under,
+    for the window and all time, since a total over different rules says little. It only
+    reads: tables that do not exist yet count as empty.
     """
     start = end - WINDOW
     lo, hi = ts(start), ts(end)
@@ -183,29 +195,24 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
     capture = net / expected if expected > 0 else None
     unwinds = [r for r in done if r[5] > 0]
 
-    title = (f"MoneyMaker daily · {end.astimezone():%b %d}: settled {money(s_net)}"
-             if settled else f"MoneyMaker daily · {end.astimezone():%b %d}: nothing settled")
-    out = [f"{start.astimezone():%b %d %-I:%M%p} → {end.astimezone():%b %d %-I:%M%p %Z}", ""]
+    local_end = end.astimezone(PACIFIC)
+    title = (f"MoneyMaker daily · {local_end:%b %d}: settled {money(s_net)}"
+             if settled else f"MoneyMaker daily · {local_end:%b %d}: nothing settled")
+    out = [f"{start.astimezone(PACIFIC):%b %d %-I:%M%p} → {local_end:%b %d %-I:%M%p} PT"]
+    now_rules = [f"{name} {rule}" for name in ("main", "shadow")
+                 if (rule := current_rule(db, name, hi))]
+    if now_rules:
+        out.append("Entry now: " + " · ".join(now_rules))
+    out.append("")
 
-    pending = sum(1 for r in trades if r[1] != "refused") - len(settled)
+    held = sum(1 for r in trades if r[1] in HELD_STATUSES)
+    pending = held - len(settled)
     wait = f" · {pending} pending" if pending > 0 else ""
     out.append(f"SETTLED {money(s_net)} on {len(settled)} trades{wait} · "
                f"{len(broken)} broken hedges")
     cap = f" → {capture:.0%} captured" if capture is not None else ""
     out.append(f"Locked {money(net)} on {len(done)} trades · expected ${expected:,.2f}{cap}")
-    first = query(db, "SELECT MIN(started_at) FROM paper_trades")
-    if first and first[0][0]:
-        all_net = query(db, "SELECT COALESCE(SUM(settled_net), 0) FROM paper_settlements")
-        line = (f"All-time settled {money(all_net[0][0] if all_net else 0.0)} since "
-                f"{datetime.fromisoformat(first[0][0]):%b %d}")
-        if blocked_series:
-            pattern = " AND ".join("t.kalshi_id NOT LIKE ?" for _ in blocked_series)
-            row = query(db, "SELECT COALESCE(SUM(s.settled_net), 0) FROM paper_settlements s "
-                        f"JOIN paper_trades t ON t.id = s.trade_id WHERE {pattern}",
-                        tuple(f"{s}-%" for s in blocked_series))
-            if row:
-                line += f" (without blocked series {money(row[0][0])})"
-        out.append(line)
+    out += settings_lines(db, lo, hi, end)
 
     out += ["", "BY CLASS"]
     classes: dict[str, dict] = {}
@@ -243,9 +250,10 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
     long_drops = [d for d in health.drops if d.seconds(end) >= 60]
     if long_drops:
         for d in long_drops[:3]:
-            until = f"{d.end.astimezone():%H:%M}" if d.end else "unresolved"
+            until = f"{d.end.astimezone(PACIFIC):%-I:%M%p}" if d.end else "unresolved"
             out.append(f"⚠️ {VENUE_LABELS.get(d.venue, d.venue)} feed down "
-                       f"{d.start.astimezone():%H:%M}-{until} ({d.seconds(end) / 60:.0f} min)")
+                       f"{d.start.astimezone(PACIFIC):%-I:%M%p}-{until} PT "
+                       f"({d.seconds(end) / 60:.0f} min)")
     short = len(health.drops) - len(long_drops)
     out.append(f"Feed gaps under 1 min: {short} · Kalshi socket errors: {health.ws_errors}")
     probe_parts = []
@@ -267,6 +275,41 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR,
     if tips:
         out += ["", *tips]
     return title, "\n".join(out)
+
+
+def settings_lines(db: sqlite3.Connection, lo: str, hi: str, end: datetime) -> list[str]:
+    """Returns each trader's results per entry rule, newest rule first: over the window
+    [lo, hi) when the rule ran in it, and all time with a daily rate. The main trader's trades
+    are settled against real results; the shadow's are not, so its figure is the locked net."""
+    out = ["", "BY ENTRY RULE"]
+    for trader in ("main", "shadow"):
+        for p in reversed(periods_until(db, trader, hi)[-MAX_PERIODS:]):
+            out.append(f"{trader} {p.rule} · {p.span()}")
+            if p.start < hi and (p.end is None or p.end > lo):
+                out.append(" 24h: " + result_text(db, p, max(p.start, lo),
+                                                  min(p.end or hi, hi)))
+            days = ((datetime.fromisoformat(p.end) if p.end else end)
+                    - datetime.fromisoformat(p.start)).total_seconds() / 86400
+            out.append(" all: " + result_text(db, p, p.start, p.end, days))
+    if len(out) == 2:
+        out.append(" no settings recorded yet")
+    return out
+
+
+def result_text(db: sqlite3.Connection, p: Period, start: str, end: str | None,
+                days: float | None = None) -> str:
+    """Returns one trader's results over [start, end) on one line."""
+    r = results(db, p.trader, start, end)
+    if p.trader == "main":
+        wait = f" ({r.pending} pending)" if r.pending else ""
+        text = f"{r.traded} traded · settled {money(r.settled_net)} on {r.settled}{wait}"
+    else:
+        text = f"{r.traded} traded · locked {money(r.locked)} (not settled)"
+    if r.one_sided:
+        text += f" · {r.one_sided} unwound"
+    if days is not None and days >= 0.05:
+        text += f" · {money(r.locked / days)}/day locked"
+    return text
 
 
 def suggestions(kinds: dict[str, list], capture: float | None, traded: int, broken: list,

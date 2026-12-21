@@ -819,7 +819,6 @@ async def cmd_daily_report(send: bool) -> None:
     It runs as its own process from the launchd daily job, apart from the monitor, and opens
     the database read-only.
     """
-    import tomllib
     from datetime import UTC, datetime
 
     from moneymaker.config import get_settings
@@ -827,12 +826,9 @@ async def cmd_daily_report(send: bool) -> None:
     from moneymaker.notify import Notifier
 
     s = get_settings()
-    thresholds = Path(__file__).parent / "matching" / "thresholds.toml"
-    blocked = tuple(tomllib.loads(thresholds.read_text()).get("auto", {})
-                    .get("blocked_kalshi_series", ()))
     db = open_read_only(s.match_db_path)
     try:
-        title, body = build(db, datetime.now(UTC), blocked_series=blocked)
+        title, body = build(db, datetime.now(UTC))
     finally:
         db.close()
     print(title)
