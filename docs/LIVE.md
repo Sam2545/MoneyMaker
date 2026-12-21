@@ -18,6 +18,7 @@ Nothing here moves money between accounts. The bot tells you when to.
 | 2026-12-21 | Fees: real fills since Dec 3 match PM theta 0.0695 (API orders) and Kalshi 0.07 at $0.0001 rounding. Set `PM_FEE_THETA=0.0695`, `FEES_VERIFIED=true` at deploy (section 5). |
 | 2026-12-21 19:25 | Stage 0 dry-run deployed on the server: `AUTO_TRADING=dry-run`, `LIVE_MAX_CONTRACTS=10`, `LIVE_MAX_PAIR_NOTIONAL=20`, `LIVE_MAX_UNHEDGED_NOTIONAL=10` (paper's sizes; the $5 default unhedged cap would refuse most 10-contract first legs), `PM_FEE_THETA=0.0695`, `FEES_VERIFIED=true`. Virtual cash starts from the real balances (Kalshi $9.90, PM $16.18). Old `.env`: `/home/moneymaker/env.bak-20261221-dryrun`. |
 | 2026-12-21 | Trades run in parallel, up to 3 at once. Over Dec 15-21, paper trades that began within 1.5 s of another attempt made $34.35 of paper's $73.42 (41 of 117 fills): BTC, ETH and SOL often gap on the same tick, and one trade at a time would miss most of them. Unhedged exposure is now summed across trades in flight, and dry-run keeps in-flight trades' cash reservations. |
+| 2026-12-21 | Dry-run's virtual cash carries across restarts from `DRY_RUN_SINCE` (server: 19:51:34 UTC, when $150 Kalshi / $75 PM was set), so deploys no longer drop its trades or their settlement payouts. |
 | - | Legs stay sequential, PM first (memory: legs-stay-sequential). |
 | - | Live entries follow the paper settings: `PAPER_MIN_SIGNAL_AGE_S` (0.04 s since Dec 21) with `PAPER_LATE_MIN_SIGNAL_AGE_S` (0.15 s) in the last `PAPER_LATE_WINDOW_S` (300 s). |
 

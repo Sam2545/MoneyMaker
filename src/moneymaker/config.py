@@ -78,6 +78,9 @@ class Settings(BaseSettings):
     # runs out on one side as it would live. Set them to try a funding plan before depositing.
     dry_run_kalshi_cash: Decimal | None = None
     dry_run_pm_cash: Decimal | None = None
+    # When the virtual cash starts (UTC, e.g. 2026-12-21T19:51:34Z): dry-run trades since then,
+    # and their settlements, count across restarts. Unset, it starts at each monitor start.
+    dry_run_since: datetime | None = None
     paper_pm_latency_ms: float = 200.0
     paper_kalshi_latency_ms: float = 100.0
     # sampled: each simulated order waits a random placement time from the last few hours of

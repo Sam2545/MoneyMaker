@@ -434,13 +434,18 @@ class BalanceWatch:
     label: str = ""
     warned_at: dict[Venue, datetime] = field(default_factory=dict)
     blocked_at: dict[Venue, datetime] = field(default_factory=dict)
+    # Trades before this are left out of the drain rate (dry-run's virtual cash start).
+    since: datetime | None = None
 
     def drains(self, now: datetime) -> dict[Venue, Decimal]:
         """Returns each venue's average cash change per day over settled trades in the last
         drain_days (negative: draining), over at least MIN_DRAIN_SPAN_DAYS; empty with none."""
         from moneymaker.execution.settlement import venue_flows
 
-        flows, first, n = venue_flows(self.db, self.table, now - timedelta(days=self.drain_days))
+        start = now - timedelta(days=self.drain_days)
+        if self.since is not None:
+            start = max(start, self.since)
+        flows, first, n = venue_flows(self.db, self.table, start)
         if not n or first is None:
             return {}
         span = max((now - first).total_seconds() / 86400, MIN_DRAIN_SPAN_DAYS)

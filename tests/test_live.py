@@ -739,3 +739,42 @@ def test_dry_run_keeps_reservations_of_trades_still_in_flight(tmp_path):
     del t.inflight[1]
     t.refresh_treasury(now + timedelta(seconds=1))
     assert treasury.reserved(P) == 0
+
+
+def test_dry_run_cash_counts_from_dry_run_since_across_restarts(monkeypatch, tmp_path):
+    """With DRY_RUN_SINCE set, a monitor started later still counts the dry-run trades
+    journaled since then, and the status names that start."""
+    from test_monitor import Clock
+
+    from moneymaker.matching.store import MatchStore
+    from moneymaker.monitor import Monitor, PhoneUpdates, attach_live_trader, status_lines
+
+    monkeypatch.chdir(tmp_path)
+    store = MatchStore(":memory:")
+    since = datetime(2026, 12, 21, 19, 51, 34, tzinfo=UTC)
+    journal = TradeJournal(store.db, "dry_trades")
+    detail = {"first": "polymarket_us", "plan": {"kalshi": ["yes"], "pm": ["no"]},
+              "leg1": {"contracts": "10", "cost": "4.60", "fees": "0.17"},
+              "leg2": {"contracts": "10", "cost": "4.30", "fees": "0.10"},
+              "unwound": {"contracts": "0", "cost": "0", "fees": "0"}}
+    for at in (since - timedelta(minutes=5), since + timedelta(hours=2)):
+        store.db.execute(
+            "INSERT INTO dry_trades (started_at, kalshi_id, pm_id, label, status, reason, "
+            "planned, expected_net, locked_net, realized_loss, unhedged, detail) VALUES "
+            "(?, 'KX', 'pm', 'L', 'hedged', '', 10, 0.8, 0.83, 0, 0, ?)",
+            (at.isoformat(timespec="milliseconds"), json.dumps(detail)))
+    assert journal.table == "dry_trades"
+    mon = Monitor(store, clock=Clock())
+    s = settings(auto_trading="dry-run", dry_run_kalshi_cash=D(150), dry_run_pm_cash=D(75),
+                 dry_run_since=since)
+    live = attach_live_trader(mon, store, s, FakeClient(K), FakeClient(P),
+                              PhoneUpdates(None, tmp_path / "status.txt", 3600))
+    assert live.cash_since == since and live.watch.since == since
+    live.recount()
+    # Only the trade after since: PM paid $4.77, Kalshi $4.40.
+    assert live.moved == {K: D("-4.40"), P: D("-4.77")}
+    mon.paper_active = True
+    lines = status_lines(mon, {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
+                               "filtered_total_net": 0.0}, since + timedelta(hours=3))
+    assert "DRY-RUN (since 11:51 AM)" in lines
+    assert "  1 trades · +$0.83 (exp +$0.80)" in lines

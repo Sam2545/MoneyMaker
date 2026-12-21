@@ -294,6 +294,7 @@ class Monitor:
         # "live" or "dry-run" while a live trader runs, and its cash status lines.
         self.live_mode: str | None = None
         self.live_lines: list[str] = []
+        self.live_since: datetime | None = None
         self.episodes_valid_since: datetime | None = None
 
     def _store_episode(self, episode: Episode) -> None:
@@ -1024,6 +1025,7 @@ class StatusView:
     entry_rule: str | None = None
     live_mode: str | None = None
     live_lines: tuple[str, ...] = ()
+    live_since: datetime | None = None
 
     @classmethod
     def of(cls, monitor: Monitor) -> StatusView:
@@ -1032,7 +1034,7 @@ class StatusView:
                    monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
                    monitor.paper_latency_probed, monitor.status_window,
                    monitor.paper_latency_sampled, monitor.shadow_age_s, monitor.entry_rule,
-                   monitor.live_mode, tuple(monitor.live_lines))
+                   monitor.live_mode, tuple(monitor.live_lines), monitor.live_since)
 
 
 def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
@@ -1092,7 +1094,11 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     if view.live_mode in ("live", "dry-run"):
         table = "trades" if view.live_mode == "live" else "dry_trades"
         name = "LIVE" if view.live_mode == "live" else "DRY-RUN"
-        lines += ["", f"{name} (since {since})", *results(table, view.started_at),
+        start = view.live_since or view.started_at
+        when = pt(start, "%-I:%M %p")
+        if start.astimezone(PACIFIC).date() != at.astimezone(PACIFIC).date():
+            when = pt(start, "%b %-d %-I:%M %p")
+        lines += ["", f"{name} (since {when})", *results(table, start),
                   *view.live_lines]
     lines += ["", f"PAPER (since {since})"]
     if view.entry_rule:
@@ -1374,7 +1380,11 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
 
     trader.read_cash = read_cash
     if not live:
-        trader.cash_db, trader.cash_table, trader.cash_since = store.db, table, now
+        since = settings.dry_run_since or now
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=UTC)
+        trader.cash_db, trader.cash_table, trader.cash_since = store.db, table, since
+        monitor.live_since = since
         trader.start_cash = {Venue.KALSHI: settings.dry_run_kalshi_cash,
                              Venue.POLYMARKET_US: settings.dry_run_pm_cash}
     trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),
@@ -1388,7 +1398,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
                                 notify=updates.send_trade,
                                 alert_days=settings.live_balance_alert_days,
-                                drain_days=settings.live_drain_days, label=label)
+                                drain_days=settings.live_drain_days, label=label,
+                                since=trader.cash_since)
     executor.journal = trader.journal
     trader.on_sizing = trader.sizing_hook
     lag_limits, silence = feed_limits(settings)
