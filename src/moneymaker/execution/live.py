@@ -641,6 +641,20 @@ def spend_by_venue(result: TradeResult) -> dict[Venue, Decimal]:
             second: result.leg2.cost + result.leg2.fees}
 
 
+def market_name(plan: PairPlan) -> str:
+    """Returns a short name for a trade's market, such as "BTC up/down · closes 9:15 AM PT",
+    from the Kalshi series (KXBTC15M is BTC) and the close time in Pacific."""
+    import re
+
+    from moneymaker.execution.entry_rules import pt
+
+    market = plan.kalshi.market
+    m = re.match(r"KX([A-Z]+?)(?:15M|D|H)?-", market.venue_market_id)
+    name = f"{m.group(1)} up/down" if m else (market.title or market.venue_market_id)[:40]
+    close = market.close_time or plan.pm.market.close_time
+    return f"{name} · closes {pt(close, '%-I:%M %p')} PT" if close else name
+
+
 def trade_message(plan: PairPlan, result: TradeResult,
                   cash: dict[Venue, Decimal] | None = None, cash_note: str = "",
                   label: str = "") -> tuple[str, str]:
@@ -649,8 +663,8 @@ def trade_message(plan: PairPlan, result: TradeResult,
     net = result.locked_net - result.realized_loss
     money = f"{'+' if net >= 0 else '-'}${abs(net):.2f}"
     name = f"MoneyMaker{label or ' live'}"
-    title = (f"{name}: hedged {money}" if result.status == "hedged"
-             else f"{name}: {result.status.replace('_', ' ')} {money}")
+    n = result.leg2.contracts if result.status == "hedged" else result.leg1.contracts
+    title = f"{name}: {n:g} contracts {result.status.replace('_', ' ')} {money}"
     first = result.first or Venue.POLYMARKET_US
     legs = {first: result.leg1,
             Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US: result.leg2}
@@ -660,12 +674,12 @@ def trade_message(plan: PairPlan, result: TradeResult,
         side = plan.leg(venue).side.value.upper()
         if f.contracts == 0:
             return f"{VENUE_NAME[venue]} {side} none"
-        return f"{VENUE_NAME[venue]} {side} {f.contracts:g} @ {f.cost / f.contracts:.3f}"
+        return f"{VENUE_NAME[venue]} {side} {f.contracts:g} ct @ {f.cost / f.contracts:.3f}"
 
     fees = result.leg1.fees + result.leg2.fees + result.unwound.fees
-    lines = [f"{plan.label} · {plan.kalshi.market.venue_market_id}",
+    lines = [market_name(plan),
              f"{leg(Venue.POLYMARKET_US)} · {leg(Venue.KALSHI)}",
-             f"planned {plan.contracts:g}, expected ${plan.expected_net:.2f} · fees ${fees:.2f}"
+             f"planned {plan.contracts:g} ct, expected ${plan.expected_net:.2f} · fees ${fees:.2f}"
              f" · net {money}"]
     if result.unwound.contracts:
         lines.append(f"unwound {result.unwound.contracts:g} on {VENUE_NAME[first]}")

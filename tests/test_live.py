@@ -411,8 +411,8 @@ async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(t
     assert status == "hedged"
     assert t.reconciler.expected == {(K, "KX"): D(5), (P, "pm"): D(-5)}
     [(title, body)] = sent
-    assert title == "MoneyMaker live: hedged +$0.32"
-    assert "Polymarket NO 5 @ 0.500 · Kalshi YES 5 @ 0.400" in body
+    assert title == "MoneyMaker live: 5 contracts hedged +$0.32"
+    assert "Polymarket NO 5 ct @ 0.500 · Kalshi YES 5 ct @ 0.400" in body
     assert body.endswith("cash left: Kalshi $97.91 · Polymarket $47.41")
 
 
@@ -471,7 +471,7 @@ async def test_dry_run_trades_alert_with_real_balances_and_expect_no_positions(t
     assert db.execute("SELECT count(*) FROM dry_trades").fetchone()[0] == 1
     assert t.reconciler.expected == {}
     [(title, body)] = sent
-    assert title == "MoneyMaker dry-run: hedged +$0.32"
+    assert title == "MoneyMaker dry-run: 5 contracts hedged +$0.32"
     assert body.endswith("Polymarket $100.00 (real balances; dry-run spent nothing)")
 
 
@@ -575,3 +575,18 @@ def test_monitor_gives_edges_to_the_live_trader_first_and_shows_it_in_status(mon
                "filtered_total_net": 0.0}
     lines = status_lines(mon, summary, datetime.now(UTC))
     assert lines[2].startswith("DRY-RUN since restart: 0 traded")
+
+
+@pytest.mark.parametrize("ticker, name", [
+    ("KXBTC15M-26DEC211215-15", "BTC up/down · closes 9:15 AM PT"),
+    ("KXSOL15M-26DEC211215-15", "SOL up/down · closes 9:15 AM PT"),
+])
+def test_alerts_name_markets_by_asset_and_pacific_close(ticker, name):
+    from moneymaker.execution.executor import LegPlan
+    from moneymaker.execution.live import market_name
+
+    km = KM.model_copy(update={"venue_market_id": ticker,
+                               "close_time": datetime(2026, 12, 21, 17, 15, tzinfo=UTC)})
+    plan = PairPlan(LegPlan(km, Side.YES, D("0.4")), LegPlan(PM, Side.NO, D("0.5")), "l", D(1),
+                    D(0), "s", 0.1, NOW)
+    assert market_name(plan) == name
