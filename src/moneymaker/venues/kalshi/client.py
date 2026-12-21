@@ -299,7 +299,8 @@ class KalshiClient:
         s = self.settings
         self.keepalive = KeepAlive("kalshi", self._keepalive_read, s.keepalive_s)
         self._http = httpx.AsyncClient(base_url=s.kalshi_rest_url, timeout=s.http_timeout_s,
-                                       limits=ORDER_LIMITS, event_hooks=self.keepalive.hooks())
+                                       limits=ORDER_LIMITS, event_hooks=self.keepalive.hooks(),
+                                       http2=s.http2)
         self._rest_path = urlparse(s.kalshi_rest_url).path
         self._limiter = TokenBucket(rate=15, capacity=30)
         self.signer = (

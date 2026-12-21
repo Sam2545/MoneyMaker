@@ -190,3 +190,20 @@ async def test_clients_without_keys_do_not_start_it():
     await pm.aclose()
     assert not pm.keepalive.running
     await kalshi.aclose()
+
+
+def test_order_clients_talk_http2_unless_turned_off():
+    """Both venues' REST clients should offer HTTP/2, so orders sent together share one
+    connection, and HTTP2=false should fall back to HTTP/1.1."""
+    from moneymaker.config import Settings
+    from moneymaker.venues.kalshi.client import KalshiClient
+    from moneymaker.venues.polymarket_us.client import PolymarketUSClient
+
+    def http2(client):
+        return client._transport._pool._http2
+
+    for on in (True, False):
+        s = Settings(_env_file=None, http2=on)
+        k, p = KalshiClient(s), PolymarketUSClient(s)
+        assert http2(k._http) is on
+        assert http2(p._api) is on and http2(p._http) is on

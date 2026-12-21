@@ -432,9 +432,11 @@ class PolymarketUSClient:
         timeout = self.settings.http_timeout_s
         self.keepalive = KeepAlive("polymarket_us", self._keepalive_read,
                                    self.settings.keepalive_s)
-        self._http = httpx.AsyncClient(base_url=GATEWAY_URL, timeout=timeout, limits=ORDER_LIMITS)
+        http2 = self.settings.http2
+        self._http = httpx.AsyncClient(base_url=GATEWAY_URL, timeout=timeout, limits=ORDER_LIMITS,
+                                       http2=http2)
         self._api = httpx.AsyncClient(base_url=API_URL, timeout=timeout, limits=ORDER_LIMITS,
-                                      event_hooks=self.keepalive.hooks())
+                                      event_hooks=self.keepalive.hooks(), http2=http2)
         self._limiter = TokenBucket(rate=rate_per_s, capacity=rate_per_s)
         s = self.settings
         self.signer = None

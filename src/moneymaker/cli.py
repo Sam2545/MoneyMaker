@@ -887,6 +887,7 @@ async def cmd_latency_probe(orders: int) -> None:
     from moneymaker.latency_probe import (
         IDLE_S,
         CancelFailed,
+        burst_orders,
         candidate_ids,
         candidate_pairs,
         idle_order,
@@ -894,6 +895,7 @@ async def cmd_latency_probe(orders: int) -> None:
         pick_market,
         probe_venue,
         save,
+        save_burst,
         save_idle,
     )
     from moneymaker.latency_probe import log as probe_log
@@ -929,12 +931,24 @@ async def cmd_latency_probe(orders: int) -> None:
                 print(f"error: {venue.value}: {exc}")
                 continue
             row_id = save(store.db, summary, datetime.now(UTC))
-            idle_jobs[venue] = (row_id, market_id, side, time.monotonic())
             print(f"{venue.value} {market_id} {side.value}: {len(summary.rtts_ms)} orders, median "
                   f"{summary.median_ms:.1f} ms, mean {summary.mean_ms:.1f} ms, max "
                   f"{max(summary.rtts_ms):.1f} ms -> paper {summary.paper_ms} ms"
                   + (f"; cancel median {statistics.median(summary.cancels_ms):.1f} ms, max "
                      f"{max(summary.cancels_ms):.1f} ms" if summary.cancels_ms else ""))
+            try:
+                burst = await burst_orders(client, venue, market_id, side)
+            except CancelFailed:
+                raise
+            except Exception as exc:
+                failed.append(f"{venue.value} same-moment orders: {exc}")
+                print(f"error: {venue.value} same-moment orders: {exc}")
+            else:
+                save_burst(store.db, row_id, burst)
+                print(f"{venue.value} {len(burst.rtts_ms)} orders at once: "
+                      + ", ".join(f"{x:.1f}" for x in sorted(burst.rtts_ms))
+                      + f" ms, {burst.new_connections} new connection(s) (not in median)")
+            idle_jobs[venue] = (row_id, market_id, side, time.monotonic())
         if idle_jobs:
             print(f"waiting {IDLE_S:.0f} s idle (keep-alive on) for one more order per venue")
         results = await asyncio.gather(
