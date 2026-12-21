@@ -620,12 +620,10 @@ def test_status_lines_include_paper_results(tmp_path):
                                "(expected $0.60)")
     assert lines[3] == ("last 2h: 2 traded · net $0.25 (expected $0.30) · 2 refused "
                         "($0.50 expected)")
-    assert lines[4] == "  15min: 1 traded, net $0.15 · 2 refused ($0.50 expected)"
-    assert lines[5] == "  hourly: 1 traded, net $0.10 · 0 refused ($0.00 expected)"
-    assert lines[6:8] == ["", "TRADES last 2h (2, best first)"]
-    assert lines[8].startswith("1. ") and lines[8].endswith(" · 15min · k")
-    assert lines[11].startswith("2. ") and lines[11].endswith(" · hourly · k")
-    assert len(lines) == 14
+    assert lines[4:6] == ["", "TRADES last 2h (2, best first)"]
+    assert lines[6].startswith("1. ") and lines[6].endswith(" PT · k")
+    assert lines[9].startswith("2. ") and lines[9].endswith(" PT · k")
+    assert len(lines) == 12
     path = tmp_path / "status.txt"
     write_status(path, lines)
     assert path.read_text().splitlines() == lines
@@ -665,7 +663,7 @@ def test_trade_list_shows_fills_edge_after_fees_and_depth():
     assert len(blocks) == 2
     worst = blocks[1]
     assert worst == [
-        "#. 03:30 PT · hourly · KXETHD-26DEC1316-T1474.99",
+        "#. 3:30 AM PT · KXETHD-26DEC1316-T1474.99",
         "   planned K-YES 52¢ + PM-NO 41¢ · edge 7¢ = 2¢/ct after fees",
         "   filled K-YES 52¢ + PM-NO 41¢ · edge 7¢ - fees 4.75¢ = 2.25¢/ct",
         "   10 ct (31.5 avail) · net +$0.23 (exp +$0.20)",
@@ -731,7 +729,6 @@ def test_shadow_paper_trader_gets_the_same_edges_with_its_own_age_and_journal(mo
 
 def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
     from moneymaker.config import Settings
-    from moneymaker.execution.entry_rules import pt
     from moneymaker.latency_probe import ProbeSummary, save
     from moneymaker.monitor import apply_probed_latency, attach_paper_trader, status_lines
 
@@ -746,14 +743,13 @@ def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
     assert status_lines(mon, summary, now)[2].endswith(
-        f" · delay PM 200 / Kalshi 125 ms (probed {pt(now, '%-I:%M %p')} PT)")
+        " · delay PM 200 / Kalshi 125 ms")
 
 
 def test_paper_orders_draw_delays_from_recent_probes_unless_median_mode():
     """With enough probe times each simulated venue should draw from them and the status line
-    should say so; median mode keeps one fixed delay."""
+    should show their median; median mode keeps one fixed delay."""
     from moneymaker.config import Settings
-    from moneymaker.execution.entry_rules import pt
     from moneymaker.latency_probe import ProbeSummary, save
     from moneymaker.monitor import apply_probed_latency, attach_paper_trader, status_lines
 
@@ -771,8 +767,7 @@ def test_paper_orders_draw_delays_from_recent_probes_unless_median_mode():
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
     assert status_lines(mon, summary, now)[2].endswith(
-        " · delay PM 45 / Kalshi 15 ms (median, each trade drawn from recent probes, "
-        f"probed {pt(now, '%-I:%M %p')} PT)")
+        " · delay PM 45 / Kalshi 15 ms")
 
 
 def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path):

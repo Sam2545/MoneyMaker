@@ -45,8 +45,8 @@ def test_refusal_reasons_fall_into_named_kinds():
 
 def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
     """The title should carry what trades made in the window settled at, leaving out older
-    trades settled in it; the body should hold the locked figures, the entry-rule section, the
-    classes, refusals with stale-book ones left out of the total, and a suggestion."""
+    trades settled in it; the body should hold the locked figures, the entry-rule section,
+    refusals with stale-book ones left out of the total, and a suggestion."""
     h = END - timedelta(hours=3)
     trades = [(h, "KXBTCD-A", "hedged", "", 0.6, 0.4, 0, "15min"),
               (h, "KXBTCD-B", "hedged", "", 0.3, 0.3, 0, "hourly"),
@@ -66,8 +66,7 @@ def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
     assert lines[3] == "Locked +$0.70 on 2 trades · expected $0.90 → 78% captured"
     assert lines[0] == "Dec 13 8:00AM → Dec 14 8:00AM PT"
     assert lines[4:7] == ["", "BY ENTRY RULE", " no settings recorded yet"]
-    assert " 15min: 1 traded · net +$0.40 · settled +$0.40 on 1" in body
-    assert " hourly: 1 traded · net +$0.30 · settled -$3.00 on 1" in body
+    assert "BY CLASS" not in body and " 15min:" not in body
     assert "REFUSED 14 · $12.00 expected" in body
     assert " stale book: 1 · $50.00 (not counted)" in body
     assert " feed behind: 1 · $7.00 (not counted)" in body

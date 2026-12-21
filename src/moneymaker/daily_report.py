@@ -8,7 +8,6 @@ few suggestions when a rule or a fault stands out.
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import statistics
@@ -27,7 +26,6 @@ from moneymaker.execution.entry_rules import (
 from moneymaker.execution.settlement import (
     FEED_BEHIND_REASON,
     HELD_STATUSES,
-    HORIZON_ORDER,
     STALE_BOOK_REASON,
     is_stale_refusal,
 )
@@ -181,9 +179,6 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR
                     "WHERE t.started_at >= ? AND t.started_at < ?", (lo, hi))
     health = read_health(log_dir, start, end)
 
-    def horizon(detail: str) -> str:
-        return json.loads(detail).get("plan", {}).get("horizon") or "unclassed"
-
     # Trades made in the window that have settled since.
     s_net = sum(r[3] for r in settled)
     broken = [r for r in settled if r[1] == "hedged" and r[4] == 0]
@@ -213,23 +208,6 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR
     cap = f" → {capture:.0%} captured" if capture is not None else ""
     out.append(f"Locked {money(net)} on {len(done)} trades · expected ${expected:,.2f}{cap}")
     out += settings_lines(db, lo, hi, end)
-
-    out += ["", "BY CLASS"]
-    classes: dict[str, dict] = {}
-    for r in done:
-        c = classes.setdefault(horizon(r[7]), {"traded": 0, "net": 0.0, "settled": 0.0, "n": 0})
-        c["traded"] += 1
-        c["net"] += r[4] - r[5]
-    for r in settled:
-        c = classes.setdefault(horizon(r[2]), {"traded": 0, "net": 0.0, "settled": 0.0, "n": 0})
-        c["settled"] += r[3]
-        c["n"] += 1
-    order = {h: i for i, h in enumerate(HORIZON_ORDER)}
-    for name, c in sorted(classes.items(), key=lambda kv: order.get(kv[0], 99)):
-        out.append(f" {name}: {c['traded']} traded · net {money(c['net'])} · "
-                   f"settled {money(c['settled'])} on {c['n']}")
-    if not classes:
-        out.append(" no trades")
 
     kinds: dict[str, list] = {}
     for r in refused:

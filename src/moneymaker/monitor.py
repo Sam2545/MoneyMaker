@@ -1042,12 +1042,8 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     traded = s["trades"] - s["by_status"].get("refused", 0)
     st = settled_totals(db, view.started_at)
     lat = view.paper_latency_ms
-    probed = view.paper_latency_probed
-    source = f"probed {pt(probed, '%-I:%M %p')} PT" if probed else "from settings, no recent probe"
-    kind = "median, each trade drawn from recent probes" if view.paper_latency_sampled else ""
-    source = f"{kind}, {source}" if kind else source
-    delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
-             f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
+    delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms"
+             if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
     rule = f" (entry {view.entry_rule})" if view.entry_rule else ""
     lines.append(f"since restart {pt(view.started_at)} PT{rule}: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
@@ -1065,9 +1061,6 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     lines.append(f"last {hours:g}h: {w_traded} traded · net ${w['net']:,.2f} (expected "
                  f"${w['expected_net']:,.2f}) · {refused:.0f} refused "
                  f"(${refused_exp:,.2f} expected)")
-    for name, h in w["by_horizon"].items():
-        lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
-                     f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
     return fit_trades(lines, trade_blocks(db, at - view.status_window), hours)
 
 
@@ -1149,7 +1142,7 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
             notes += f" · unwound {unwound:g} ct -${loss:.2f}"
         if unhedged > 0:
             notes += f" · UNHEDGED ${unhedged:.2f}"
-        block = [f"#. {when:%H:%M} PT · {plan.get('horizon', '?')} · {kalshi_id}"]
+        block = [f"#. {when:%-I:%M %p} PT · {kalshi_id}"]
         try:
             pk, pp = float(plan["kalshi"][1]), float(plan["pm"][1])
         except (KeyError, IndexError, TypeError, ValueError):
