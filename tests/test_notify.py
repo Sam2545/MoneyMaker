@@ -109,3 +109,20 @@ def test_updates_are_off_without_a_topic(tmp_path):
     u = PhoneUpdates.from_settings(Settings(_env_file=None), tmp_path / "s.txt")
     assert u.notifier is None
     u.tick(T0, first_refresh_done=True)
+
+
+async def test_trade_alerts_go_to_their_own_topic_when_set(tmp_path):
+    """The trader's alerts use the trades topic when there is one, the main topic otherwise;
+    the status stays on the main topic."""
+    main, trades = FakeNotifier(), FakeNotifier()
+    u = PhoneUpdates(main, tmp_path / "none.txt", 7200, halt_files=(), trades_notifier=trades)
+    u.send_trade("MoneyMaker dry-run: 10 ct hedged +$2.14", "body")
+    u.send("MoneyMaker update", "status")
+    await asyncio.sleep(0)
+    assert [t for t, _, _ in trades.sent] == ["MoneyMaker dry-run: 10 ct hedged +$2.14"]
+    assert [t for t, _, _ in main.sent] == ["MoneyMaker update"]
+    alone = PhoneUpdates(main, tmp_path / "none.txt", 7200, halt_files=())
+    alone.send_trade("trade", "body", urgent=True)
+    await asyncio.sleep(0)
+    assert main.sent[-1] == ("trade", "body", {"urgent": True, "tags": ""})
+    await u.close()

@@ -819,9 +819,11 @@ class PhoneUpdates:
     """
 
     def __init__(self, notifier, status_path: Path, every_s: float,
-                 halt_files: tuple[Path, ...] = HALT_FILES) -> None:
-        """Stores the notifier (None disables updates), status file, interval and halt files."""
+                 halt_files: tuple[Path, ...] = HALT_FILES, trades_notifier=None) -> None:
+        """Stores the notifier (None disables updates), status file, interval and halt files,
+        and the notifier for the trader's own alerts (None: the main one)."""
         self.notifier, self.status_path, self.every_s = notifier, status_path, every_s
+        self.trades_notifier = trades_notifier
         self.halt_files = halt_files
         self.next_at: datetime | None = None
         self.max_lag_ms = 0.0
@@ -832,13 +834,18 @@ class PhoneUpdates:
 
     @classmethod
     def from_settings(cls, settings: Settings, status_path: Path) -> PhoneUpdates:
-        """Returns updates for NTFY_TOPIC, or a disabled instance when it is not set."""
-        notifier = None
+        """Returns updates for NTFY_TOPIC, with the trader's alerts on NTFY_TRADES_TOPIC when it
+        is set, or a disabled instance when NTFY_TOPIC is not set."""
+        notifier = trades = None
         if settings.ntfy_topic is not None:
             from moneymaker.notify import Notifier
 
             notifier = Notifier(settings.ntfy_server, settings.ntfy_topic.get_secret_value())
-        return cls(notifier, status_path, settings.notify_every_hours * 3600)
+            if settings.ntfy_trades_topic is not None:
+                trades = Notifier(settings.ntfy_server,
+                                  settings.ntfy_trades_topic.get_secret_value())
+        return cls(notifier, status_path, settings.notify_every_hours * 3600,
+                   trades_notifier=trades)
 
     def note_lag(self, lag_ms: float) -> None:
         """Keeps the worst event-loop delay since the last update."""
@@ -903,9 +910,16 @@ class PhoneUpdates:
         if self.notifier is not None:
             self._send(title, body, urgent=urgent, tags=tags)
 
-    def _send(self, title: str, body: str, **kw) -> None:
+    def send_trade(self, title: str, body: str, *, urgent: bool = False, tags: str = "") -> None:
+        """Sends one of the trader's alerts to the trades topic, or the main one without it."""
+        if self.trades_notifier is not None:
+            self._send(title, body, notifier=self.trades_notifier, urgent=urgent, tags=tags)
+        else:
+            self.send(title, body, urgent=urgent, tags=tags)
+
+    def _send(self, title: str, body: str, notifier=None, **kw) -> None:
         """Sends without blocking the event loop."""
-        task = asyncio.create_task(self.notifier.send(title, body, **kw))
+        task = asyncio.create_task((notifier or self.notifier).send(title, body, **kw))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
@@ -916,6 +930,8 @@ class PhoneUpdates:
         if self.tasks:
             await asyncio.wait(list(self.tasks), timeout=5)
         await self.notifier.aclose()
+        if self.trades_notifier is not None:
+            await self.trades_notifier.aclose()
 
 
 class GcProbe:
@@ -1344,7 +1360,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None,
                         late_age_s=settings.paper_late_min_signal_age_s,
                         late_window_s=settings.paper_late_window_s,
-                        mode=mode, trade_cap=settings.live_trade_cap, notify=updates.send,
+                        mode=mode, trade_cap=settings.live_trade_cap,
+                        notify=updates.send_trade,
                         record=journal.record,
                         pause=SlowVenuePause(settings.live_max_ack_ms, settings.live_slow_window,
                                              settings.live_slow_pause_s))
@@ -1360,14 +1377,16 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         trader.start_cash = {Venue.KALSHI: settings.dry_run_kalshi_cash,
                              Venue.POLYMARKET_US: settings.dry_run_pm_cash}
     trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),
-                                   notify=updates.send, stale_s=settings.live_reconcile_stale_s,
+                                   notify=updates.send_trade,
+                                   stale_s=settings.live_reconcile_stale_s,
                                    label=label)
     if live:
         held = trader.reconciler.rebuild(store.db, table, now)
         log.info("monitor.live_positions_rebuilt", trades=held,
                  markets=len(trader.reconciler.expected))
     trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
-                                notify=updates.send, alert_days=settings.live_balance_alert_days,
+                                notify=updates.send_trade,
+                                alert_days=settings.live_balance_alert_days,
                                 drain_days=settings.live_drain_days, label=label)
     executor.journal = trader.journal
     trader.on_sizing = trader.sizing_hook

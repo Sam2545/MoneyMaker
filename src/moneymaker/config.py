@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     paper_feed_cooldown_min_ms: float = 300.0
     paper_feed_cooldown_max_ms: float = 2000.0
     ntfy_topic: SecretStr | None = None
+    # Topic for the dry-run or live trader's own alerts (each trade, low cash, position
+    # mismatches); unset sends them to NTFY_TOPIC with the status.
+    ntfy_trades_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
     notify_every_hours: float = 2.0
     survival_engine: Literal["off", "on", "alternate"] = "off"

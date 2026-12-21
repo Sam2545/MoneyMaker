@@ -94,6 +94,10 @@ out why, fix it, delete the file and restart the monitor.
 
 ## 5. Alerts
 
+The trader's own alerts (trade, cash and position check) go to `NTFY_TRADES_TOPIC` when it is set, so
+they can be followed or muted apart from the status; otherwise they share `NTFY_TOPIC`. The status and
+halt alerts always use `NTFY_TOPIC`.
+
 | Alert | When | Urgent |
 |---|---|---|
 | Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the virtual cash. The read runs beside trading and never delays the next trade. A first leg that did not fill sends nothing | when it did not end hedged |
