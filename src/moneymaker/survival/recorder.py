@@ -18,7 +18,8 @@ dropped states.
 
 Between episodes the tape is silent, so every mark_s the recorder also writes one narrow
 pair_marks row per watched 15-minute pair: both books' best bid and ask with sizes and the same
-message counts. Marks are taken only while recording is active.
+message counts. Marks are taken only while recording is active, and committed every
+mark_flush_s (or with the next ticks) rather than every flush_s.
 """
 
 from __future__ import annotations
@@ -72,6 +73,7 @@ class RecorderConfig:
     queue_max: int = 50_000
     flush_s: float = 1.0
     mark_s: float = 0.25
+    mark_flush_s: float = 10.0
 
     @property
     def post_s(self) -> float:
@@ -90,7 +92,8 @@ class RecorderConfig:
                 "recovery_s": self.recovery_s, "keep_min_s": self.keep_min_s,
                 "short_sample": self.short_sample, "tick_ms": self.tick_ms,
                 "queue_max": self.queue_max, "mark_s": self.mark_s,
-                "flush_s": self.flush_s, "post_s": self.post_s, "record_s": self.record_s}
+                "flush_s": self.flush_s, "mark_flush_s": self.mark_flush_s,
+                "post_s": self.post_s, "record_s": self.record_s}
 
 
 @dataclass(eq=False)
@@ -519,15 +522,24 @@ class SurvivalRecorder:
             await asyncio.sleep(self.config.mark_s)
             self.mark(clock(), pairs(), books())
 
-    async def flush(self) -> None:
-        """Hands everything queued to the writer thread and waits for it to commit."""
-        if not self.queue and not self.other and not self.marks:
+    async def flush(self, marks: bool = True) -> None:
+        """Hands everything queued to the writer thread and waits for it to commit.
+
+        With marks False, queued marks wait unless ticks or other rows are being written
+        anyway, so between episodes the database commits once per mark_flush_s rather than
+        once per flush_s.
+        """
+        take_marks = marks or bool(self.queue or self.other)
+        if not self.queue and not self.other and not (take_marks and self.marks):
             return
-        ticks, other, marks = self.queue, self.other, self.marks
-        self.queue, self.other, self.marks = [], [], []
+        ticks, other = self.queue, self.other
+        self.queue, self.other = [], []
+        marks_out: list[tuple] = []
+        if take_marks:
+            marks_out, self.marks = self.marks, []
         self.in_flight = len(ticks)
         try:
-            self.write_s += await asyncio.to_thread(self.writer.write, ticks, other, marks)
+            self.write_s += await asyncio.to_thread(self.writer.write, ticks, other, marks_out)
             self.written += len(ticks)
         except Exception as exc:
             log.warning("survival.write_failed", ticks=len(ticks), error=repr(exc)[:300])
@@ -536,10 +548,13 @@ class SurvivalRecorder:
             self.in_flight = 0
 
     async def run(self) -> None:
-        """Flushes every flush_s until cancelled."""
+        """Flushes every flush_s until cancelled, writing marks every mark_flush_s."""
+        every = max(1, round(self.config.mark_flush_s / self.config.flush_s))
+        n = 0
         while True:
             await asyncio.sleep(self.config.flush_s)
-            await self.flush()
+            n += 1
+            await self.flush(marks=n % every == 0)
 
     async def stop(self, now: datetime) -> None:
         """Finishes every open recording as incomplete, flushes, and closes the writer."""
