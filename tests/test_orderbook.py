@@ -1,3 +1,4 @@
+import random
 from decimal import Decimal as D
 
 import pytest
@@ -93,3 +94,44 @@ def test_cached_top_levels_match_a_full_rank_after_any_change():
         expect = (tuple(heapq.nlargest(n, book.yes_bids.items())),
                   tuple(heapq.nsmallest(n, book.yes_asks.items())))
         assert book.top(n) == expect, step
+
+
+def test_tracked_best_prices_match_a_full_scan_through_random_changes():
+    """When levels are set, changed, removed, replaced and cleared in any order, the tracked
+    best bid and ask should always equal the highest bid and lowest ask in the levels."""
+    rng = random.Random(1220)
+    prices = [D(i) / 100 for i in range(1, 100)]
+    for _ in range(300):
+        book = OrderBook(Venue.KALSHI, "x")
+        for _ in range(200):
+            op = rng.random()
+            side = rng.choice(["bid", "ask"])
+            price = rng.choice(prices[:12] if rng.random() < 0.5 else prices)
+            if op < 0.35:
+                book.set_level(side, price, D(rng.choice([0, 0, 1, 7, 30])))
+            elif op < 0.7:
+                book.apply_delta(side, price, D(rng.choice([-50, -5, -1, 1, 5, 20])))
+            elif op < 0.8:
+                levels = book.yes_bids if side == "bid" else book.yes_asks
+                if levels:  # remove exactly the best level, the case that loses the best
+                    best = max(levels) if side == "bid" else min(levels)
+                    book.set_level(side, best, D(0))
+            elif op < 0.9:
+                bids, asks = (rng.sample(prices, rng.randint(0, 8)) for _ in range(2))
+                book.replace([(p, D(rng.randint(0, 9))) for p in bids],
+                             [(p, D(rng.randint(0, 9))) for p in asks])
+            elif op < 0.95:
+                book.top(rng.choice([1, 5]))
+            else:
+                book.invalidate()
+            if rng.random() < 0.6:  # read sometimes, so changes land on known and unknown bests
+                want_bid = max(book.yes_bids) if book.yes_bids else None
+                want_ask = min(book.yes_asks) if book.yes_asks else None
+                assert book.best_bid() == (None if want_bid is None
+                                           else (want_bid, book.yes_bids[want_bid]))
+                assert book.best_ask() == (None if want_ask is None
+                                           else (want_ask, book.yes_asks[want_ask]))
+                levels = book.buy_levels(Side.NO)
+                assert book.best_buy_price(Side.NO) == (levels[0][0] if levels else None)
+                levels = book.buy_levels(Side.YES)
+                assert book.best_buy_price(Side.YES) == (levels[0][0] if levels else None)
