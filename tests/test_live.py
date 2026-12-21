@@ -629,8 +629,8 @@ def test_monitor_gives_edges_to_the_live_trader_first_and_shows_it_in_status(mon
 
 
 @pytest.mark.parametrize("ticker, name", [
-    ("KXBTC15M-26DEC211215-15", "BTC up/down · closes 9:15 AM PT"),
-    ("KXSOL15M-26DEC211215-15", "SOL up/down · closes 9:15 AM PT"),
+    ("KXBTC15M-26DEC211215-15", "BTC 15-min up/down · closes 9:15 AM PT"),
+    ("KXSOL15M-26DEC211215-15", "SOL 15-min up/down · closes 9:15 AM PT"),
 ])
 def test_alerts_name_markets_by_asset_and_pacific_close(ticker, name):
     from moneymaker.execution.executor import LegPlan
@@ -641,3 +641,15 @@ def test_alerts_name_markets_by_asset_and_pacific_close(ticker, name):
     plan = PairPlan(LegPlan(km, Side.YES, D("0.4")), LegPlan(PM, Side.NO, D("0.5")), "l", D(1),
                     D(0), "s", 0.1, NOW)
     assert market_name(plan) == name
+
+
+@pytest.mark.parametrize("ticker, day, name", [
+    ("KXBTC15M-26DEC211215-15", False, "BTC 15-min up/down · closes 9:15 AM PT"),
+    ("KXETH15M-26DEC211230-30", True, "ETH 15-min up/down · closes Dec 21 9:30 AM PT"),
+    ("KXBTCD-26DEC1317-T47999.99", False, "BTC daily above $47,999.99 · closes 2 PM PT"),
+    ("something-else", False, "something-else"),
+])
+def test_kalshi_tickers_read_as_plain_names(ticker, day, name):
+    from moneymaker.names import market_label
+
+    assert market_label(ticker, day=day) == name

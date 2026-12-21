@@ -663,7 +663,7 @@ def test_trade_list_shows_fills_edge_after_fees_and_depth():
     assert len(blocks) == 2
     worst = blocks[1]
     assert worst == [
-        "#. 3:30 AM PT · KXETHD-26DEC1316-T1474.99",
+        "#. 3:30 AM PT · ETH daily above $1,474.99 · closes 1 PM PT",
         "   planned K-YES 52¢ + PM-NO 41¢ · edge 7¢ = 2¢/ct after fees",
         "   filled K-YES 52¢ + PM-NO 41¢ · edge 7¢ - fees 4.75¢ = 2.25¢/ct",
         "   10 ct (31.5 avail) · net +$0.23 (exp +$0.20)",

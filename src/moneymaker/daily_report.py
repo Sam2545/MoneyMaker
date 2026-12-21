@@ -29,6 +29,7 @@ from moneymaker.execution.settlement import (
     STALE_BOOK_REASON,
     is_stale_refusal,
 )
+from moneymaker.names import market_label, series_label
 
 WINDOW = timedelta(hours=24)
 # Settings periods listed per trader, newest first; older ones are left out of the phone text.
@@ -221,7 +222,7 @@ def build(db: sqlite3.Connection, end: datetime, *, log_dir: Path = LOG_DIR
         top = ""
         if i == 0 and len(rows) >= 5:
             market, n = Counter(r[0] for r in rows).most_common(1)[0]
-            top = f" ← {market} ({n}x)"
+            top = f" ← {market_label(market, day=True)} ({n}x)"
         out.append(f" {name}: {len(rows)} · ${total:,.2f}{note}{top}")
 
     out += ["", "HEALTH"]
@@ -295,7 +296,7 @@ def suggestions(kinds: dict[str, list], capture: float | None, traded: int, brok
     """Returns up to three lines pointing at a limit that bound often or a fault to check."""
     tips = []
     if broken:
-        series = sorted({r[0].split("-", 1)[0] for r in broken})
+        series = sorted({series_label(r[0].split("-", 1)[0]) for r in broken})
         tips.append(f"⚠️ {len(broken)} hedges paid nothing ({', '.join(series)}) → check the "
                     f"pair rules for those series")
     if traded == 0 and not refused:
@@ -307,7 +308,7 @@ def suggestions(kinds: dict[str, list], capture: float | None, traded: int, brok
         if len(rows) < 10 or total < 2:
             continue
         market, n = Counter(r[0] for r in rows).most_common(1)[0]
-        where = f", mostly {market}" if n * 2 >= len(rows) else ""
+        where = f", mostly {market_label(market, day=True)}" if n * 2 >= len(rows) else ""
         during = sum(1 for r in rows if any(
             d.start <= datetime.fromisoformat(r[8]) <= (d.end or end) for d in drops))
         doubt = f" (but {during} were during a feed drop)" if during else ""

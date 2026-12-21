@@ -71,7 +71,7 @@ def test_report_leads_with_settled_profit_and_breaks_down_refusals(tmp_path):
     assert " stale book: 1 · $50.00 (not counted)" in body
     assert " feed behind: 1 · $7.00 (not counted)" in body
     assert " per-market trade cap: 12 · $12.00" in body
-    assert "⚠️ 1 hedges paid nothing (KXBTCD)" in body
+    assert "⚠️ 1 hedges paid nothing (BTC daily)" in body
     assert "💡 per-market trade cap blocked 12 trades ($12.00, mostly KXETHD-X)" in body
 
 

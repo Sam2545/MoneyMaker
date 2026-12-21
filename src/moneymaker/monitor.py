@@ -1130,6 +1130,8 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
     """
     import json
 
+    from moneymaker.names import market_label
+
     rows = db.execute(
         "SELECT started_at, kalshi_id, planned, expected_net, locked_net, realized_loss, "
         "unhedged, detail FROM paper_trades WHERE started_at >= ? AND status NOT IN ('refused', "
@@ -1165,7 +1167,7 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
             notes += f" · unwound {unwound:g} ct -${loss:.2f}"
         if unhedged > 0:
             notes += f" · UNHEDGED ${unhedged:.2f}"
-        block = [f"#. {when:%-I:%M %p} PT · {kalshi_id}"]
+        block = [f"#. {when:%-I:%M %p} PT · {market_label(kalshi_id)}"]
         try:
             pk, pp = float(plan["kalshi"][1]), float(plan["pm"][1])
         except (KeyError, IndexError, TypeError, ValueError):

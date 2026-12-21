@@ -683,17 +683,12 @@ def spend_by_venue(result: TradeResult) -> dict[Venue, Decimal]:
 
 
 def market_name(plan: PairPlan) -> str:
-    """Returns a short name for a trade's market, such as "BTC up/down · closes 9:15 AM PT",
-    from the Kalshi series (KXBTC15M is BTC) and the close time in Pacific."""
-    import re
-
-    from moneymaker.execution.entry_rules import pt
+    """Returns a short name for a trade's market, such as
+    "BTC 15-min up/down · closes 9:15 AM PT"."""
+    from moneymaker.names import market_label
 
     market = plan.kalshi.market
-    m = re.match(r"KX([A-Z]+?)(?:15M|D|H)?-", market.venue_market_id)
-    name = f"{m.group(1)} up/down" if m else (market.title or market.venue_market_id)[:40]
-    close = market.close_time or plan.pm.market.close_time
-    return f"{name} · closes {pt(close, '%-I:%M %p')} PT" if close else name
+    return market_label(market.venue_market_id, market.close_time or plan.pm.market.close_time)
 
 
 def trade_message(plan: PairPlan, result: TradeResult,
