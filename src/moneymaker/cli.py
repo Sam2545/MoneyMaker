@@ -151,6 +151,26 @@ async def require_kalshi_shard_cash(client, ticker: str, cost) -> None:
             f"no order was sent.")
 
 
+async def kalshi_probe_ids(client, db, last: str | None) -> list[str]:
+    """Returns the Kalshi markets the latency probe may use: those on a shard holding at
+    least $0.01, read from one balance call. Raises RuntimeError when no shard does."""
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from moneymaker.latency_probe import kalshi_candidates
+    from moneymaker.venues.kalshi.client import shard_balances
+
+    cash = shard_balances((await client.get_balance()).raw)
+    shards = {i for i, v in cash.items() if v >= Decimal("0.01")}
+    if not shards:
+        raise RuntimeError("no Kalshi shard holds $0.01 or more; no order was sent")
+    ids = kalshi_candidates(db, datetime.now(UTC), shards, last)
+    if not ids:
+        raise RuntimeError(f"no stored Kalshi market closing in more than a day trades on "
+                           f"shard {', '.join(map(str, sorted(shards)))}, where the cash is")
+    return ids
+
+
 async def cmd_test_order(venue: Venue, market_id: str, side: Side, price: str, mode: str,
                          wait_s: float, repeat: int, assume_yes: bool) -> None:
     """Places 1-contract buys to check a venue and times every request.
@@ -893,7 +913,10 @@ async def cmd_latency_probe(orders: int) -> None:
         chosen: str | None = None
         for venue, client in clients.items():
             try:
-                ids = candidate_ids(venue, pairs, last.get(venue), chosen)
+                if venue is Venue.KALSHI:
+                    ids = await kalshi_probe_ids(client, store.db, last.get(venue))
+                else:
+                    ids = candidate_ids(venue, pairs, last.get(venue), chosen)
                 market_id, side = await pick_market(client, venue, ids)
                 chosen = market_id
                 if venue is Venue.KALSHI:

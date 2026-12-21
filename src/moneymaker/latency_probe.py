@@ -194,6 +194,48 @@ def candidate_pairs(db: sqlite3.Connection, now: datetime) -> list[tuple[str, st
         ((now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),)).fetchall()
 
 
+def kalshi_candidates(db: sqlite3.Connection, now: datetime, shards: set[int],
+                      last: str | None = None, limit: int = 200) -> list[str]:
+    """Returns Kalshi markets the probe can order on: only those trading on one of shards (the
+    shards holding cash, since an order can use only its market's shard), closing more than a
+    day from now. Last run's market comes first when it qualifies.
+
+    The rest take turns by event, so each read tries a different event: events of approved
+    pairs first, then soonest closing. Within an event the middle of its strike ladder comes
+    first, since the strikes at either end tend to have a one-sided book with no ask high
+    enough to probe. Approved long-dated pairs alone are not enough: they can all sit on a
+    shard with no cash while every 15-minute market, and the cash, is on another.
+    """
+    if not shards:
+        return []
+    marks = ",".join("?" * len(shards))
+    cutoff = (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = db.execute(
+        "SELECT k.market_id, json_extract(k.snapshot, '$.event_id'), "
+        "json_extract(k.snapshot, '$.close_time'), EXISTS (SELECT 1 FROM matches m "
+        "WHERE m.kalshi_id = k.market_id "
+        "AND m.status IN ('approved_equivalent', 'auto_approved')) "
+        "FROM markets k WHERE k.venue = 'kalshi' "
+        "AND json_extract(k.snapshot, '$.close_time') > ? "
+        f"AND json_extract(k.snapshot, '$.exchange_index') IN ({marks})",
+        (cutoff, *sorted(shards))).fetchall()
+    events: dict[str, list[tuple[str, str, int]]] = {}
+    for market_id, event_id, close, approved in rows:
+        events.setdefault(event_id or market_id, []).append((market_id, close, approved))
+    ladders = []
+    for members in events.values():
+        members.sort()
+        mid = (len(members) - 1) / 2
+        order = sorted(range(len(members)), key=lambda i: (abs(i - mid), i))
+        rank = (-max(a for _, _, a in members), min(c for _, c, _ in members), members[0][0])
+        ladders.append((rank, [members[i][0] for i in order]))
+    ladders.sort()
+    turns = [m for depth in range(max((len(ms) for _, ms in ladders), default=0))
+             for _, ms in ladders if depth < len(ms) for m in (ms[depth],)]
+    first = [last] if last in turns else []
+    return list(dict.fromkeys([*first, *turns]))[:limit]
+
+
 async def pick_market(client, venue: Venue, ids: list[str], gap_s: float = 1.0,
                       tries: int = 20) -> tuple[str, Side]:
     """Returns the first market in ids, and its side with the dearer best ask, when that ask is

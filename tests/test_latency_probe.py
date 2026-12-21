@@ -239,6 +239,11 @@ def patch_cli(monkeypatch, tmp_path, kalshi, pm):
     monkeypatch.setattr(latency_probe, "pick_market", pick)
     monkeypatch.setattr(latency_probe, "IDLE_S", 0.01)
     monkeypatch.setattr(cli, "require_kalshi_shard_cash", cash)
+
+    async def kalshi_ids(client, db, last):
+        return ["k"]
+
+    monkeypatch.setattr(cli, "kalshi_probe_ids", kalshi_ids)
     monkeypatch.setattr(venue_checks, "settle", no_wait)
     return settings
 
@@ -269,3 +274,81 @@ async def test_cli_probe_idle_cancel_failure_still_alerts_and_keeps_the_other_ve
     rows = db.execute("SELECT venue, idle_ms IS NOT NULL FROM latency_probes ORDER BY id")
     assert rows.fetchall() == [("kalshi", 1), ("polymarket_us", 0)]
     assert kalshi.cancelled == ["o1", "o2", "o3", "o4"]
+
+
+def test_kalshi_candidates_keep_only_markets_on_a_shard_with_cash(tmp_path):
+    """When the approved long-dated pairs sit on a shard with no cash, it should offer
+    markets on the shard that has cash instead: approved events first, then soonest closing,
+    one event per turn starting from the middle of each strike ladder, and last run's market
+    first only when it still qualifies."""
+    import json
+
+    from moneymaker.latency_probe import kalshi_candidates
+    from moneymaker.matching.store import MatchStore
+
+    db = MatchStore(tmp_path / "m.db").db
+
+    def market(mid, shard, days, event=None):
+        close = (T0 + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.execute("INSERT INTO markets VALUES ('kalshi', ?, ?, '')", (mid, json.dumps(
+            {"close_time": close, "exchange_index": shard, "event_id": event})))
+
+    def approve(mid, status="approved_equivalent"):
+        db.execute("INSERT INTO matches (kalshi_id, pm_id, status, inputs_hash, decided_by, "
+                   "updated_at) VALUES (?, ?, ?, '', '', '')", (mid, "pm-" + mid, status))
+
+    market("APPROVED-SHARD0", 0, 30)
+    approve("APPROVED-SHARD0")
+    market("APPROVED-SHARD2", 2, 40)
+    approve("APPROVED-SHARD2", "auto_approved")
+    for strike in "12345":  # a five-strike ladder closing soonest
+        market(f"BTCEV-T{strike}", 2, 2, "BTCEV")
+    market("ETHEV-T1", 2, 3, "ETHEV")
+    market("ETHEV-T2", 2, 3, "ETHEV")
+    market("REJECTED-SHARD2", 2, 9)
+    approve("REJECTED-SHARD2", "rejected")
+    market("FIFTEEN-MINUTE-SHARD2", 2, 0.01, "FIFTEEN")
+    market("NO-SHARD", None, 5)
+
+    want = ["APPROVED-SHARD2",
+            "BTCEV-T3", "ETHEV-T1", "REJECTED-SHARD2",  # each event's middle first
+            "BTCEV-T2", "ETHEV-T2",
+            "BTCEV-T4", "BTCEV-T1", "BTCEV-T5"]
+    assert kalshi_candidates(db, T0, {2}) == want
+    assert kalshi_candidates(db, T0, {2}, last="ETHEV-T2") == [
+        "ETHEV-T2", *[m for m in want if m != "ETHEV-T2"]]
+    assert kalshi_candidates(db, T0, {2}, last="APPROVED-SHARD0") == want
+    assert kalshi_candidates(db, T0, {0, 2})[:2] == ["APPROVED-SHARD0", "APPROVED-SHARD2"]
+    assert kalshi_candidates(db, T0, {2}, limit=3) == want[:3]
+    assert kalshi_candidates(db, T0, set()) == []
+
+
+async def test_kalshi_probe_ids_reads_cash_by_shard_and_refuses_when_there_is_none(tmp_path):
+    """It should offer only markets on shards holding at least $0.01, and stop with a clear
+    error when no shard does, before any order."""
+    import json
+
+    from moneymaker.cli import kalshi_probe_ids
+    from moneymaker.matching.store import MatchStore
+
+    db = MatchStore(tmp_path / "m.db").db
+    close = (datetime.now(UTC) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for mid, shard in (("ON-0", 0), ("ON-2", 2)):
+        db.execute("INSERT INTO markets VALUES ('kalshi', ?, ?, '')",
+                   (mid, json.dumps({"close_time": close, "exchange_index": shard})))
+
+    class Balance:
+        def __init__(self, raw):
+            self.raw = raw
+
+    class Client:
+        def __init__(self, breakdown):
+            self.breakdown = breakdown
+
+        async def get_balance(self):
+            return Balance({"balance_breakdown": [
+                {"exchange_index": i, "balance": v} for i, v in self.breakdown.items()]})
+
+    assert await kalshi_probe_ids(Client({0: "0.0016", 2: "9.9054"}), db, None) == ["ON-2"]
+    with pytest.raises(RuntimeError, match="no Kalshi shard"):
+        await kalshi_probe_ids(Client({0: "0.0016", 2: "0"}), db, None)
