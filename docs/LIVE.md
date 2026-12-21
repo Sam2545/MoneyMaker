@@ -16,6 +16,7 @@ Nothing here moves money between accounts. The bot tells you when to.
 | 2026-12-21 | Keep a short dry-run (a few hours) before stage 1. Paper already shows the decisions; dry-run checks what paper never runs: real order bodies and signing, sizing against real balances, and the position check against the real accounts. |
 | 2026-12-21 | Phone alerts when a venue's cash runs low. Over Dec 15-21 paper, Kalshi lost about $7/day at 10 contracts while PM gained about $19/day (Kalshi usually holds the cheap side, which usually loses), so cash drifts one way, not randomly. |
 | 2026-12-21 | Fees: real fills since Dec 3 match PM theta 0.0695 (API orders) and Kalshi 0.07 at $0.0001 rounding. Set `PM_FEE_THETA=0.0695`, `FEES_VERIFIED=true` at deploy (section 5). |
+| 2026-12-21 19:25 | Stage 0 dry-run deployed on the server: `AUTO_TRADING=dry-run`, `LIVE_MAX_CONTRACTS=10`, `LIVE_MAX_PAIR_NOTIONAL=20`, `LIVE_MAX_UNHEDGED_NOTIONAL=10` (paper's sizes; the $5 default unhedged cap would refuse most 10-contract first legs), `PM_FEE_THETA=0.0695`, `FEES_VERIFIED=true`. Virtual cash starts from the real balances (Kalshi $9.90, PM $16.18). Old `.env`: `/home/moneymaker/env.bak-20261221-dryrun`. |
 | - | Legs stay sequential, PM first (memory: legs-stay-sequential). |
 | - | Live entries follow the paper settings: `PAPER_MIN_SIGNAL_AGE_S` (0.04 s since Dec 21) with `PAPER_LATE_MIN_SIGNAL_AGE_S` (0.15 s) in the last `PAPER_LATE_WINDOW_S` (300 s). |
 
