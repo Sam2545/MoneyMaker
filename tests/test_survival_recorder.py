@@ -508,3 +508,36 @@ def test_marks_are_taken_on_a_timer(tmp_path):
 
     asyncio.run(go())
     assert 3 <= len(marks(store)) <= 6
+
+
+def test_marks_wait_for_their_own_flush_unless_ticks_are_written(tmp_path):
+    """Between episodes marks are held back; a flush that writes ticks takes them along."""
+    mon, clock, store, rec = counted_setup(tmp_path)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    rec.mark(clock(), mon.pairs, mon.books)
+    rec.queue.clear()
+    asyncio.run(rec.flush(marks=False))
+    assert marks(store) == [] and len(rec.marks) == 1
+    asyncio.run(rec.flush(marks=True))
+    assert len(marks(store)) == 1 and rec.marks == []
+    rec.mark(clock(), mon.pairs, mon.books)
+    rec.other.append(("SELECT 1", ()))
+    asyncio.run(rec.flush(marks=False))
+    assert len(marks(store)) == 2
+
+
+def test_the_flush_loop_writes_marks_every_mark_flush_s(tmp_path):
+    mon, clock, store, rec = counted_setup(tmp_path, flush_s=0.01, mark_flush_s=0.05)
+    mon.on_book("kalshi", kalshi_book("0.40"))
+    rec.queue.clear()
+    rec.mark(clock(), mon.pairs, mon.books)
+
+    async def go(seconds):
+        task = asyncio.create_task(rec.run())
+        await asyncio.sleep(seconds)
+        task.cancel()
+
+    asyncio.run(go(0.025))
+    assert marks(store) == []
+    asyncio.run(go(0.1))
+    assert len(marks(store)) == 1

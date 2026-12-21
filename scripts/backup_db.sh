@@ -38,10 +38,13 @@ esac
 command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 is not installed"
 [ -f "$DB" ] || die "no database at $DB"
 
-# Snapshots DB to $1 and fails unless sqlite reports it as intact.
+# Snapshots DB to $1 and fails unless sqlite reports it as intact. VACUUM INTO copies from
+# one read transaction, so the monitor's commits cannot restart it the way they restart
+# .backup; the target must not exist yet.
 snapshot() {
     local out="$1" check
-    sqlite3 "$DB" ".backup '$out'"
+    rm -f -- "$out"
+    sqlite3 "$DB" "VACUUM INTO '$out'"
     check="$(sqlite3 "$out" 'pragma integrity_check;' | head -n 1)"
     [ "$check" = "ok" ] || die "integrity check on the snapshot failed: $check"
 }
@@ -65,7 +68,8 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$DEST/matches-$stamp.db.gz"
 install -d -m 700 "$DEST"
 tmp="$(mktemp "$DEST/.snapshot.XXXXXX")"
-trap 'rm -f -- "$tmp" "$tmp.gz"' EXIT
+trap 'rm -f -- "$tmp" "$tmp.gz" "$tmp-journal"' EXIT
+trap 'exit 143' TERM INT
 
 say "snapshotting $DB"
 snapshot "$tmp"
