@@ -280,3 +280,31 @@ async def test_the_startup_scan_runs_off_the_loop_with_the_same_answer(tmp_path)
         target_series.__globals__["target_series"] = real
     assert found == real(store, fps) and "KXBTCD" in found
     assert seen and seen[0] != main
+
+
+async def test_include_narrows_the_kalshi_series_fetched():
+    """With an include regex, a full run should fetch only the series it matches, so a monitor
+    narrowed to a few markets never downloads and fingerprints the whole scope."""
+    store = store_with()
+    kalshi = FakeKalshi([open_market(BTC_K), open_market(BTC2_K), open_market(ETH_K)])
+    pm = FakePM([open_market(BTC_P), open_market(BTC2_P), open_market(ETH_P)])
+    matcher = TemplateMatcher(store, "crypto", thresholds=T, include="KXETHD|eth")
+    run = await matcher.run(kalshi, pm, force_full=True)  # type: ignore[arg-type]
+    assert set(kalshi.requested) == {"KXETHD"}
+    assert {k for k in run.markets if k[0] == "kalshi"} == {("kalshi", ETH_K)}
+    kalshi.requested.clear()
+    await matcher.run(kalshi, pm)  # type: ignore[arg-type]
+    assert set(kalshi.requested) <= {"KXETHD"}
+
+
+async def test_include_matching_no_series_fetches_every_series():
+    """An include written against market ids alone matches no series ticker or title; then
+    every series should still be fetched and the include applied to the markets."""
+    store = store_with()
+    kalshi = FakeKalshi([open_market(BTC_K), open_market(ETH_K)])
+    pm = FakePM([open_market(BTC_P), open_market(ETH_P)])
+    suffix = ETH_K.split("-", 1)[1]
+    matcher = TemplateMatcher(store, "crypto", thresholds=T, include=f"{suffix}|{ETH_P}")
+    run = await matcher.run(kalshi, pm, force_full=True)  # type: ignore[arg-type]
+    assert {"KXBTCD", "KXETHD", "KXOTHER"} <= set(kalshi.requested)
+    assert set(run.markets) == {("kalshi", ETH_K), ("pm", ETH_P)}
