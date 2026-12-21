@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     live_max_venue_notional: Decimal = Decimal(50)
     live_max_unhedged_notional: Decimal = Decimal(5)
     live_max_daily_loss: Decimal = Decimal(10)
+    # Trades running at once (each on its own markets; each trade's legs stay sequential), and
+    # the first-leg notional all of them together may have unhedged; None means
+    # live_max_unhedged_notional times live_max_in_flight.
+    live_max_in_flight: int = 3
+    live_max_open_unhedged_notional: Decimal | None = None
     # Halt after this many live trades (any that sent an order) since the monitor started;
     # 0 means no cap. A first live session should use a small number and be reviewed.
     live_trade_cap: int = 0

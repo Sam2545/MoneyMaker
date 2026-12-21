@@ -15,8 +15,10 @@ class RiskLimits:
 
     A trade is refused when trading is halted, the pair's status is not allowed, the signal has
     not lasted min_signal_age_s, its notional exceeds max_pair_notional or max_contracts, its
-    first leg alone could exceed max_unhedged_notional, or the day's realized loss or the open
-    unhedged notional has reached its cap.
+    first leg alone could exceed max_unhedged_notional, or the day's realized loss or the
+    unhedged notional left by earlier trades has reached its cap. When max_open_unhedged_notional
+    is set, the first legs of every trade in flight plus this one must also fit under it, so
+    trades running at once cannot together leave more unhedged than that.
     """
 
     max_contracts: Decimal = Decimal(5)
@@ -31,11 +33,13 @@ class RiskLimits:
     hedge_retries: int = 2
     hedge_max_loss_per_contract: Decimal = Decimal("0.03")
     unwind_slippage: Decimal = Decimal("0.05")
+    max_open_unhedged_notional: Decimal | None = None
 
 
 @dataclass
 class RiskManager:
-    """Holds the halt state, today's realized loss and open unhedged notional.
+    """Holds the halt state, today's realized loss and unhedged notional: what finished or
+    unresolved trades left (left) and each trade in flight's first-leg exposure (open, by key).
 
     Halting is sticky: it ends only when the HALT file is removed and resume() is called.
     """
@@ -43,9 +47,15 @@ class RiskManager:
     limits: RiskLimits = field(default_factory=RiskLimits)
     halt_path: Path = HALT_PATH
     daily_loss: Decimal = ZERO
-    unhedged: Decimal = ZERO
+    left: Decimal = ZERO
+    open: dict[str, Decimal] = field(default_factory=dict)
     halted_reason: str | None = None
     day: str | None = None
+
+    @property
+    def unhedged(self) -> Decimal:
+        """Returns all unhedged notional: what trades left plus every trade in flight's."""
+        return self.left + sum(self.open.values(), ZERO)
 
     def roll(self, now: datetime) -> None:
         """Resets the daily loss at the first check of a new local day."""
@@ -97,8 +107,12 @@ class RiskManager:
                     f"${lim.max_unhedged_notional}")
         if self.daily_loss >= lim.max_daily_loss:
             return f"daily loss ${self.daily_loss:.2f} reached ${lim.max_daily_loss}"
-        if self.unhedged >= lim.max_unhedged_notional:
-            return f"unhedged ${self.unhedged:.2f} reached ${lim.max_unhedged_notional}"
+        if self.left >= lim.max_unhedged_notional:
+            return f"unhedged ${self.left:.2f} reached ${lim.max_unhedged_notional}"
+        cap = lim.max_open_unhedged_notional
+        if cap is not None and self.unhedged + first_leg_notional > cap:
+            return (f"first legs in flight ${self.unhedged:.2f} + ${first_leg_notional:.2f} "
+                    f"would exceed ${cap}")
         return None
 
     def record_loss(self, amount: Decimal, now: datetime) -> None:
@@ -109,13 +123,18 @@ class RiskManager:
         if self.daily_loss >= self.limits.max_daily_loss:
             self.halt(f"daily loss ${self.daily_loss:.2f} reached ${self.limits.max_daily_loss}")
 
-    def note_exposure(self, amount: Decimal) -> None:
-        """Records the unhedged notional of a trade in progress without halting."""
-        self.unhedged = max(amount, ZERO)
+    def note_exposure(self, key: str, amount: Decimal) -> None:
+        """Records a trade in flight's unhedged first-leg notional, without halting: first its
+        worst case when the trade is cleared, then what its first leg really cost."""
+        self.open[key] = max(amount, ZERO)
 
-    def set_unhedged(self, amount: Decimal) -> None:
-        """Records open unhedged notional and halts when it exceeds the cap."""
-        self.unhedged = max(amount, ZERO)
-        if self.unhedged > self.limits.max_unhedged_notional:
-            self.halt(f"unhedged ${self.unhedged:.2f} exceeds "
+    def end_exposure(self, key: str) -> None:
+        """Drops a finished trade's in-flight exposure."""
+        self.open.pop(key, None)
+
+    def leave_unhedged(self, amount: Decimal) -> None:
+        """Adds notional a trade left unhedged, and halts when the total exceeds the cap."""
+        self.left += max(amount, ZERO)
+        if self.left > self.limits.max_unhedged_notional:
+            self.halt(f"unhedged ${self.left:.2f} exceeds "
                       f"${self.limits.max_unhedged_notional}")

@@ -1356,7 +1356,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                 if p.kalshi.exchange_index is not None}
 
     trader = LiveTrader(executor, limits, lambda: monitor.fee_model, sim,
-                        budgets=HorizonBudgets(), books=monitor.book_for, max_in_flight=1,
+                        budgets=HorizonBudgets(), books=monitor.book_for,
+                        max_in_flight=max(settings.live_max_in_flight, 1),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None,
                         late_age_s=settings.paper_late_min_signal_age_s,
                         late_window_s=settings.paper_late_window_s,
@@ -1409,6 +1410,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                 max_contracts=str(limits.max_contracts),
                 max_pair_notional=str(limits.max_pair_notional),
                 max_unhedged_notional=str(limits.max_unhedged_notional),
+                max_open_unhedged_notional=str(limits.max_open_unhedged_notional),
+                max_in_flight=trader.max_in_flight,
                 max_daily_loss=str(limits.max_daily_loss), trade_cap=settings.live_trade_cap,
                 entry_age_s=limits.min_signal_age_s, late_age_s=trader.late_age_s)
     return trader

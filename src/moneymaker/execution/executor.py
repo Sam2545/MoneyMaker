@@ -209,7 +209,11 @@ class Executor:
         def mark(name: str) -> None:
             stamp[name] = round((time.monotonic() - t0) * 1000, 1)
 
-        result = await self._execute(plan, mark)
+        key = f"trade-{id(stamp)}"
+        try:
+            result = await self._execute(plan, mark, key)
+        finally:
+            self.risk.end_exposure(key)
         result.timings = stamp
         if self.journal is not None:
             self.journal(plan, result)
@@ -217,7 +221,8 @@ class Executor:
                  f"{plan.pm.market.venue_market_id}", **result.summary())
         return result
 
-    async def _execute(self, plan: PairPlan, mark: Callable[[str], None]) -> TradeResult:
+    async def _execute(self, plan: PairPlan, mark: Callable[[str], None],
+                       key: str = "trade") -> TradeResult:
         """Runs the trade; execute adds timings and journals the result."""
         now = self.clock()
         first_leg = plan.leg(self.first_venue)
@@ -233,6 +238,8 @@ class Executor:
                                   edge_per_contract=edge_pc, now=now)
         if refused:
             return TradeResult("refused", refused)
+        # Held from here, so trades cleared at the same moment see each other's first legs.
+        self.risk.note_exposure(key, plan.contracts * price1)
         mark("checked")
         result = TradeResult("open", first=self.first_venue)
         if price1 != first_leg.price:
@@ -243,7 +250,7 @@ class Executor:
         filled1 = await self._send(req1, result.leg1, mark, "leg1", result)
         if filled1 is None:
             result.status, result.reason = "unresolved", "first leg outcome unknown"
-            self.risk.set_unhedged(plan.contracts * first_leg.price)
+            self.risk.leave_unhedged(plan.contracts * first_leg.price)
             self.risk.halt(f"unresolved first leg on {req1.market_id}")
             return result
         if result.leg1.contracts == 0:
@@ -253,7 +260,7 @@ class Executor:
             result.reason = result.reason or (
                 f"first leg did not fill: {note}" if note else "first leg did not fill")
             return result
-        self.risk.note_exposure(result.leg1.cost + result.leg1.fees)
+        self.risk.note_exposure(key, result.leg1.cost + result.leg1.fees)
 
         remaining = result.leg1.contracts
         budget = ONE - result.leg1.per_contract
@@ -406,8 +413,8 @@ class Executor:
             result.realized_loss = cost_back - (uw.cost - uw.fees)
         loss = result.realized_loss + max(ZERO, -result.locked_net)
         self.risk.record_loss(loss, self.clock())
-        self.risk.set_unhedged(result.unhedged * l1.per_contract
-                               if result.unhedged > 0 else ZERO)
+        if result.unhedged > 0:
+            self.risk.leave_unhedged(result.unhedged * l1.per_contract)
         self.treasury.record_spend({
             first_leg.market.venue: l1.cost + l1.fees,
             (Venue.KALSHI if first_leg.market.venue is Venue.POLYMARKET_US

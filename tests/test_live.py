@@ -630,7 +630,7 @@ def test_monitor_gives_edges_to_the_live_trader_first_and_shows_it_in_status(mon
     assert seen == [live, main, shadow]
     assert live.record.__self__.table == "dry_trades"
     assert all(isinstance(v, DryRunVenue) for v in live.executor.venues.values())
-    assert live.max_in_flight == 1 and live.late_age_s == 0.15
+    assert live.max_in_flight == 3 and live.late_age_s == 0.15
     assert live.executor.risk.halt_path.name == "HALT.dry"
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
@@ -664,3 +664,78 @@ def test_kalshi_tickers_read_as_plain_names(ticker, day, name):
     from moneymaker.names import market_label
 
     assert market_label(ticker, day=day) == name
+
+
+def test_unhedged_exposure_adds_up_across_trades_in_flight(tmp_path):
+    """Each trade in flight holds its first leg's exposure under its own key; the open cap
+    counts them all, and a hedged trade never clears what another trade left unhedged."""
+    lim = RiskLimits(max_unhedged_notional=D(10), max_open_unhedged_notional=D(20))
+    r = RiskManager(lim, tmp_path / "HALT")
+
+    def check(first_leg):
+        return r.check(status="approved_equivalent", signal_age_s=5, contracts=D(1),
+                       notional=D(1), first_leg_notional=D(first_leg), edge_per_contract=D(1),
+                       now=T0)
+
+    assert check(9) is None
+    r.note_exposure("a", D(9))
+    assert check(9) is None
+    r.note_exposure("b", D(9))
+    assert r.unhedged == 18
+    assert check(9) == "first legs in flight $18.00 + $9.00 would exceed $20"
+    assert check(2) is None
+    r.end_exposure("a")
+    assert check(9) is None
+    r.leave_unhedged(D(3))
+    r.end_exposure("b")
+    assert r.unhedged == 3 and r.left == 3 and r.halted() is None
+    r.leave_unhedged(D(8))
+    assert r.halted() == "unhedged $11.00 exceeds $10"
+
+
+def test_live_limits_cap_open_unhedged_at_the_per_trade_cap_times_trades_in_flight():
+    """By default three trades in flight may hold three first legs' worth."""
+    s = Settings(_env_file=None, live_max_unhedged_notional=D(10), live_max_in_flight=3)
+    assert live_limits(s).max_open_unhedged_notional == 30
+    s = Settings(_env_file=None, live_max_open_unhedged_notional=D(12))
+    assert live_limits(s).max_open_unhedged_notional == 12
+
+
+async def test_two_trades_run_at_once_and_each_holds_its_exposure_until_done(tmp_path):
+    """Two executions overlap on one executor; while both are in flight the risk manager
+    holds both first legs, and both are released when they end."""
+    import asyncio
+
+    from test_executor import FakeVenue, ack, executor, plan
+
+    seen = []
+
+    class Slow(FakeVenue):
+        async def place_order(self, req):
+            seen.append(dict(ex.risk.open))
+            await asyncio.sleep(0.01)
+            return await super().place_order(req)
+
+    pm = Slow(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.50", "0.10")])
+    kalshi = Slow(K, [ack(K, "4", "0.45", "0.07"), ack(K, "4", "0.45", "0.07")])
+    ex = executor(kalshi, pm, tmp_path, max_open_unhedged_notional=D(10))
+    a, b = await asyncio.gather(ex.execute(plan()), ex.execute(plan()))
+    assert a.status == b.status == "hedged"
+    assert max(len(s) for s in seen) == 2
+    assert ex.risk.open == {} and ex.risk.unhedged == 0
+
+
+def test_dry_run_keeps_reservations_of_trades_still_in_flight(tmp_path):
+    """Virtual cash counts only journaled trades, so a refresh while another trade is in
+    flight must keep that trade's reservations; with nothing in flight they are dropped."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, _ = dry_trader(books, tmp_path, 20, 20)
+    treasury = t.executor.treasury
+    now = datetime.now(UTC)
+    t.inflight[1] = now - timedelta(seconds=1)
+    treasury.reserve("leg1", P, D(5), now - timedelta(milliseconds=500))
+    t.refresh_treasury(now)
+    assert treasury.reserved(P) == 5
+    del t.inflight[1]
+    t.refresh_treasury(now + timedelta(seconds=1))
+    assert treasury.reserved(P) == 0

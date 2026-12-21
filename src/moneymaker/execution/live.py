@@ -95,6 +95,10 @@ def live_limits(settings) -> RiskLimits:
         max_venue_notional=settings.live_max_venue_notional,
         max_unhedged_notional=settings.live_max_unhedged_notional,
         max_daily_loss=settings.live_max_daily_loss,
+        max_open_unhedged_notional=(
+            settings.live_max_open_unhedged_notional
+            if settings.live_max_open_unhedged_notional is not None
+            else settings.live_max_unhedged_notional * max(settings.live_max_in_flight, 1)),
     )
 
 
@@ -546,6 +550,8 @@ class LiveTrader(AutoTrader):
     held: dict[Venue, Decimal] = field(default_factory=dict)
     # Live: each venue's first cash read since start, for the status's change since start.
     first_cash: dict[Venue, Decimal] = field(default_factory=dict)
+    # Start time of each trade in flight, so dry-run keeps their cash reservations.
+    inflight: dict[int, datetime] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -598,10 +604,21 @@ class LiveTrader(AutoTrader):
                for v in (Venue.KALSHI, Venue.POLYMARKET_US) if v in cash]
         return out + (self.watch.lines(now) if self.watch is not None else [])
 
+    async def _trade(self, *args, **kwargs) -> None:
+        """Runs one trade, noting when it started while it is in flight."""
+        token = id(asyncio.current_task())
+        self.inflight[token] = datetime.now(UTC)
+        try:
+            await super()._trade(*args, **kwargs)
+        finally:
+            self.inflight.pop(token, None)
+
     def refresh_treasury(self, now: datetime) -> None:
         """Loads cash into the treasury: the reconciler's latest real reads when live, and in
-        dry-run the virtual cash, which already counts every journaled trade, so no
-        reservation needs to outlive it."""
+        dry-run the virtual cash, which counts every journaled trade. A trade still in flight
+        has not been journaled, so dry-run keeps every reservation made since the oldest one
+        started (a finished trade's may count twice for a moment, which only sizes smaller).
+        """
         for s in self.sim.values():
             s.release_closed(now)
         if self.reconciler is None:
@@ -611,7 +628,8 @@ class LiveTrader(AutoTrader):
             value = r.positions_value + (self.held.get(venue, ZERO) if self.virtual else ZERO)
             self.executor.treasury.snapshot(
                 venue, spendable=cash[venue], positions_value=value, exposure=value,
-                started_at=now if self.virtual else r.started_at)
+                started_at=(min(self.inflight.values(), default=now) if self.virtual
+                            else r.started_at))
 
     def journal(self, plan: PairPlan, result: TradeResult) -> None:
         """Journals a trade, then tracks its positions, round trips, the trade cap and alerts."""

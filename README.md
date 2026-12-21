@@ -250,7 +250,7 @@ the event loop (`fetch_ms` is mostly network waiting and does not).
 
 `AUTO_TRADING=dry-run` runs a live trader beside the paper trader. It makes the paper trader's
 decisions against the real balances and positions, and builds and signs each real order but only
-logs it. `AUTO_TRADING=live` sends real orders, one trade at a time, under the `LIVE_*` limits.
+logs it. `AUTO_TRADING=live` sends real orders, up to three trades at once, under the `LIVE_*` limits.
 Both check the venues' positions against the bot's fills every 30 s and halt on a difference. They
 alert the phone after every trade with each venue's cash left, on every halt, when a venue's cash limits trades, and when its cash will run out
 within 5 days.
