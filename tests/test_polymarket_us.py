@@ -15,6 +15,7 @@ from moneymaker.venues.polymarket_us.client import (
     PolymarketUSClient,
     apply_market_data,
     parse_market,
+    read_market_data,
 )
 
 MARKET = {
@@ -307,9 +308,10 @@ def test_ns_keeps_nanosecond_order():
     assert _ns(None) is None and _ns("garbage") is None
 
 
-def scripted_client(stagger_s: float = 0.0):
+def scripted_client(stagger_s: float = 0.0, honor_skip: bool = True):
     """Returns a client whose _stream_ws reads books and up/down events from one queue per
-    connection, and the dict of those queues."""
+    connection, and the dict of those queues. honor_skip False decodes every state, as the
+    stream did before it skipped known ones; client.decoded counts the states decoded."""
     import asyncio
 
     client = PolymarketUSClient(Settings(_env_file=None, pm_ws_stagger_s=stagger_s))
@@ -317,7 +319,7 @@ def scripted_client(stagger_s: float = 0.0):
     feeds: dict[int, asyncio.Queue] = {}
     started: dict[int, float] = {}
 
-    async def fake_stream(ids, *, conn=0, on_state=None):
+    async def fake_stream(ids, *, conn=0, on_state=None, skip=None):
         """Yields one book per scripted (slug, transactTime, ask) and reports up/down."""
         feed = feeds.setdefault(conn, asyncio.Queue())
         started[conn] = asyncio.get_running_loop().time()
@@ -336,9 +338,12 @@ def scripted_client(stagger_s: float = 0.0):
             slug, tt, ask = item
             md = {**BOOK["marketData"], "marketSlug": slug, "transactTime": tt,
                   "offers": [{"px": {"value": ask}, "qty": "5"}]}
-            apply_market_data(books[slug], md)
-            yield books[slug]
+            book = read_market_data(books, md, skip if honor_skip else None)
+            if book is not None:
+                client.decoded += 1
+                yield book
 
+    client.decoded = 0
     client._stream_ws = fake_stream
     return client, feeds, started
 
@@ -457,3 +462,63 @@ async def test_stream_orderbooks_uses_the_configured_connection_count():
     await stream.aclose()
     await client.aclose()
     assert book.venue_market_id == "b" and client.ws_first == {1: 1}
+
+
+async def test_skipping_known_states_changes_nothing_the_consumer_sees():
+    """When states arrive on two connections in any order, with duplicates, older states,
+    stamps without nanoseconds or none at all, and connections going down and up, skipping
+    the known ones before decoding should yield exactly what decoding them all yielded."""
+    import asyncio
+    import random
+
+    stamps = [f"2026-12-18T14:00:01.00000000{i}Z" for i in range(1, 8)]
+    stamps += ["2026-12-18T14:00:01.5", None]  # no nanoseconds; no stamp at all
+    rng = random.Random(1218)
+    script = []
+    for _ in range(600):
+        conn = rng.randrange(2)
+        r = rng.random()
+        if r < 0.03:
+            script.append((conn, "down"))
+        elif r < 0.06:
+            script.append((conn, "up"))
+        else:
+            stamps_now = stamps[: 2 + len(script) * 7 // 600]  # time moves on, mostly
+            script.append((conn, (rng.choice("ab"), rng.choice(stamps_now),
+                                  f"0.{rng.randint(40, 60)}")))
+
+    async def run(honor_skip):
+        client, feeds, _ = scripted_client(honor_skip=honor_skip)
+        stream = client._stream_redundant(["a", "b"], 2)
+        seen: list = []
+
+        async def read():
+            async for book in stream:
+                seen.append((book.venue_market_id, book.exchange_ns, book.exchange_ts,
+                             book.best_ask(), book.synced))
+
+        reader = asyncio.create_task(read())
+        await _wait_for(lambda: len(feeds) == 2)
+        for conn, item in script:
+            feeds[conn].put_nowait(item)
+            await _wait_for(feeds[conn].empty)
+            for _ in range(5):
+                await asyncio.sleep(0)
+        await _stop(reader, stream)
+        return seen, client.ws_dropped, dict(client.ws_first), client.decoded
+
+    want, got = await run(False), await run(True)
+    assert got[:3] == want[:3]
+    assert len(want[0]) > 50 and want[1] > 100, "the script should yield and drop plenty"
+    assert got[3] < want[3], "known states should not have been decoded"
+
+
+def test_read_market_data_skips_without_decoding():
+    """A state skip names should come back None and leave the book as it was."""
+    book = OrderBook(parse_market(MARKET).venue, "a")
+    books = {"a": book}
+    md = {**BOOK["marketData"], "marketSlug": "a", "transactTime": "2026-12-18T14:00:01Z"}
+    assert read_market_data(books, md, lambda slug, tt: True) is None
+    assert not book.synced
+    assert read_market_data(books, {**md, "marketSlug": "zz"}) is None
+    assert read_market_data(books, md, lambda slug, tt: False) is book and book.synced
