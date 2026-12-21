@@ -741,8 +741,9 @@ class PolymarketUSClient:
                         if is_stale(out, book):
                             self.ws_dropped += 1
                             continue
-                        out.replace(book.yes_bids.items(), book.yes_asks.items(),
-                                    exchange_ts=book.exchange_ts)
+                        # The connection's book is refilled whole by its next snapshot,
+                        # so the shared book can take its levels instead of copying them.
+                        out.take(book)
                         out.exchange_ns = book.exchange_ns
                         self.ws_first[conn] += 1
                         queue.put_nowait(out)

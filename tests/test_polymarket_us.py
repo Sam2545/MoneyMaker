@@ -464,16 +464,14 @@ async def test_stream_orderbooks_uses_the_configured_connection_count():
     assert book.venue_market_id == "b" and client.ws_first == {1: 1}
 
 
-async def test_skipping_known_states_changes_nothing_the_consumer_sees():
-    """When states arrive on two connections in any order, with duplicates, older states,
-    stamps without nanoseconds or none at all, and connections going down and up, skipping
-    the known ones before decoding should yield exactly what decoding them all yielded."""
-    import asyncio
+def _random_script(seed):
+    """Returns 600 scripted (conn, item) steps over two markets: states with duplicate,
+    older, nanosecond-less and missing stamps, and connections going down and up."""
     import random
 
     stamps = [f"2026-12-18T14:00:01.00000000{i}Z" for i in range(1, 8)]
     stamps += ["2026-12-18T14:00:01.5", None]  # no nanoseconds; no stamp at all
-    rng = random.Random(1218)
+    rng = random.Random(seed)
     script = []
     for _ in range(600):
         conn = rng.randrange(2)
@@ -486,31 +484,65 @@ async def test_skipping_known_states_changes_nothing_the_consumer_sees():
             stamps_now = stamps[: 2 + len(script) * 7 // 600]  # time moves on, mostly
             script.append((conn, (rng.choice("ab"), rng.choice(stamps_now),
                                   f"0.{rng.randint(40, 60)}")))
+    return script
 
-    async def run(honor_skip):
-        client, feeds, _ = scripted_client(honor_skip=honor_skip)
-        stream = client._stream_redundant(["a", "b"], 2)
-        seen: list = []
 
-        async def read():
-            async for book in stream:
-                seen.append((book.venue_market_id, book.exchange_ns, book.exchange_ts,
-                             book.best_ask(), book.synced))
+async def _play(script, *, honor_skip=True):
+    """Plays script through a two-connection stream and returns what the consumer saw
+    (every level of every yielded book), the drop and first counts, and states decoded."""
+    import asyncio
 
-        reader = asyncio.create_task(read())
-        await _wait_for(lambda: len(feeds) == 2)
-        for conn, item in script:
-            feeds[conn].put_nowait(item)
-            await _wait_for(feeds[conn].empty)
-            for _ in range(5):
-                await asyncio.sleep(0)
-        await _stop(reader, stream)
-        return seen, client.ws_dropped, dict(client.ws_first), client.decoded
+    client, feeds, _ = scripted_client(honor_skip=honor_skip)
+    stream = client._stream_redundant(["a", "b"], 2)
+    seen: list = []
 
-    want, got = await run(False), await run(True)
+    async def read():
+        async for book in stream:
+            seen.append((book.venue_market_id, book.exchange_ns, book.exchange_ts,
+                         sorted(book.yes_bids.items()), sorted(book.yes_asks.items()),
+                         book.best_ask(), book.synced))
+
+    reader = asyncio.create_task(read())
+    await _wait_for(lambda: len(feeds) == 2)
+    for conn, item in script:
+        feeds[conn].put_nowait(item)
+        await _wait_for(feeds[conn].empty)
+        for _ in range(5):
+            await asyncio.sleep(0)
+    await _stop(reader, stream)
+    return seen, client.ws_dropped, dict(client.ws_first), client.decoded
+
+
+async def test_skipping_known_states_changes_nothing_the_consumer_sees():
+    """When states arrive on two connections in any order, with duplicates, older states,
+    stamps without nanoseconds or none at all, and connections going down and up, skipping
+    the known ones before decoding should yield exactly what decoding them all yielded."""
+    script = _random_script(1218)
+    want, got = await _play(script, honor_skip=False), await _play(script)
     assert got[:3] == want[:3]
     assert len(want[0]) > 50 and want[1] > 100, "the script should yield and drop plenty"
     assert got[3] < want[3], "known states should not have been decoded"
+
+
+async def test_taking_levels_yields_what_copying_them_did(monkeypatch):
+    """The shared book taking a connection's levels should yield exactly what copying them
+    with replace yielded, through reconnects that clear the connection's book."""
+
+    def copy(self, other):
+        """The shared book's update as it was: a copy of the connection's levels."""
+        self.replace(other.yes_bids.items(), other.yes_asks.items(),
+                     exchange_ts=other.exchange_ts)
+
+    yielded = 0
+    for seed in (1, 2, 3):
+        script = _random_script(seed)
+        got = await _play(script)
+        with monkeypatch.context() as m:
+            m.setattr(OrderBook, "take", copy)
+            want = await _play(script)
+        assert got == want
+        yielded += len(want[0])
+    assert yielded > 100, "the scripts should yield plenty"
 
 
 def test_read_market_data_skips_without_decoding():
