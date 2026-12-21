@@ -317,7 +317,7 @@ def test_no_settled_trades_means_no_drain_and_no_warning():
                      notify=lambda *a, **k: sent.append(a))
     w.check(NOW)
     assert not sent and w.outlook(NOW)[K][1] is None
-    assert w.lines(NOW)[0].startswith("  cash: Kalshi $4.50 free")
+    assert w.lines(NOW) == ["  Kalshi $4.50 free", "  Polymarket $4.50 free"]
 
 
 def test_cash_cutting_a_trade_alerts_urgently_once_an_hour():
@@ -411,9 +411,11 @@ async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(t
     assert status == "hedged"
     assert t.reconciler.expected == {(K, "KX"): D(5), (P, "pm"): D(-5)}
     [(title, body)] = sent
-    assert title == "MoneyMaker live: 5 contracts hedged +$0.32"
-    assert "Polymarket NO 5 ct @ 0.500 · Kalshi YES 5 ct @ 0.400" in body
-    assert body.endswith("cash left: Kalshi $97.91 · Polymarket $47.41")
+    assert title == "MoneyMaker live: 5 ct hedged +$0.32"
+    assert body.splitlines()[1:] == [
+        "Polymarket NO 5 ct at 50¢", "Kalshi YES 5 ct at 40¢", "planned 5 ct, expected +$0.32",
+        "fees $0.18 · net +$0.32", "", "cash left", "  Kalshi $97.91", "  Polymarket $47.41"]
+    assert max(len(line) for line in [title, *body.splitlines()]) <= 40
 
 
 async def test_a_failed_cash_read_falls_back_to_an_estimate(tmp_path):
@@ -428,7 +430,7 @@ async def test_a_failed_cash_read_falls_back_to_an_estimate(tmp_path):
     t.read_cash = broken
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
-    assert sent[0][1].endswith("cash left: Kalshi $97.91 · Polymarket $97.41 (estimated)")
+    assert sent[0][1].endswith("cash left (estimated)\n  Kalshi $97.91\n  Polymarket $97.41")
 
 
 async def test_a_slow_cash_read_does_not_hold_up_the_next_trade(tmp_path):
@@ -448,7 +450,7 @@ async def test_a_slow_cash_read_does_not_hold_up_the_next_trade(tmp_path):
     assert not t.tasks and t.alerts and not sent
     gate.set()
     await t.drain()
-    assert "cash left: Kalshi $1.00 · Polymarket $2.00" in sent[0][1]
+    assert sent[0][1].endswith("  Kalshi $1.00\n  Polymarket $2.00")
 
 
 async def test_no_alert_when_nothing_filled(tmp_path):
@@ -481,8 +483,8 @@ async def test_dry_run_spends_virtual_cash_and_expects_no_real_positions(tmp_pat
     assert db.execute("SELECT count(*) FROM dry_trades").fetchone()[0] == 1
     assert t.reconciler.expected == {}
     [(title, body)] = sent
-    assert title == "MoneyMaker dry-run: 5 contracts hedged +$0.32"
-    assert body.endswith("cash left: Kalshi $17.91 · Polymarket $17.41 (dry-run, virtual)")
+    assert title == "MoneyMaker dry-run: 5 ct hedged +$0.32"
+    assert body.endswith("cash left (dry-run, virtual)\n  Kalshi $17.91\n  Polymarket $17.41")
     assert t.cash() == {K: D("17.91"), P: D("17.41")}
 
 
@@ -625,7 +627,8 @@ def test_monitor_gives_edges_to_the_live_trader_first_and_shows_it_in_status(mon
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
     lines = status_lines(mon, summary, datetime.now(UTC))
-    assert lines[2].startswith("DRY-RUN since restart: 0 traded")
+    assert lines[2:5] == ["", "DRY-RUN (since " + lines[3][15:], "  0 trades · +$0.00 (exp +$0.00)"]
+    assert lines[3].startswith("DRY-RUN (since ")
 
 
 @pytest.mark.parametrize("ticker, name", [

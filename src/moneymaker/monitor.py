@@ -863,7 +863,7 @@ class PhoneUpdates:
             return
         if self.next_at is None or now >= self.next_at:
             body = self.status_path.read_text().strip()
-            body += f"\nworst event-loop delay since last update: {self.max_lag_ms:,.0f} ms"
+            body += f"\n\nworst loop delay: {self.max_lag_ms:,.0f} ms"
             title = "MoneyMaker started" if self.next_at is None else "MoneyMaker update"
             self._send(title, body, tags="chart_with_upwards_trend")
             self.next_at = now + timedelta(seconds=self.every_s)
@@ -1041,49 +1041,56 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
         view = StatusView.of(source)
         db = source.store.db if db is None else db
     if "entry_age_s" in summary:
-        lasting = (f"{summary['entry_episodes']} lasting >= {summary['entry_age_s']:g} s "
-                   "(entry age)")
+        lasting = f"{summary['entry_episodes']:,} lasted {summary['entry_age_s']:g} s"
     else:
-        lasting = f"{summary['filtered_episodes']} lasting >= {summary['min_seconds']:g} s"
+        lasting = f"{summary['filtered_episodes']:,} lasted {summary['min_seconds']:g} s"
     lines = [
-        f"{pt(at)} PT · pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
-        f"today: {summary['episodes']} episodes, {lasting}",
+        f"{pt(at, '%-I:%M %p')} PT · {view.pairs} pairs · "
+        f"{view.synced_books}/{view.books} books live",
+        f"today: {summary['episodes']:,} gaps, {lasting}",
     ]
     if not view.paper_active:
         return lines
-    s = summarize_trades(db, "paper_trades", view.started_at)
-    traded = s["trades"] - s["by_status"].get("refused", 0)
-    st = settled_totals(db, view.started_at)
-    lat = view.paper_latency_ms
-    delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms"
-             if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
-    rule = f" (entry {view.entry_rule})" if view.entry_rule else ""
+    since = pt(view.started_at, "%-I:%M %p")
+    if view.started_at.astimezone(PACIFIC).date() != at.astimezone(PACIFIC).date():
+        since = pt(view.started_at, "%b %-d %-I:%M %p")
+
+    def results(table: str, start: datetime) -> list[str]:
+        """Returns "N trades · net (exp …)" and, when any settled, the settled line."""
+        r = summarize_trades(db, table, start)
+        n = r["trades"] - r["by_status"].get("refused", 0)
+        out = [f"  {n} trades · {money(r['net'])} (exp {money(r['expected_net'])})"]
+        if table in ("paper_trades", "trades", "dry_trades"):
+            st = settled_totals(db, start, table)
+            if st["settled"]:
+                out.append(f"  settled {money(st['settled_net'])} on {st['settled']}")
+        return out
+
     if view.live_mode in ("live", "dry-run"):
         table = "trades" if view.live_mode == "live" else "dry_trades"
-        lv = summarize_trades(db, table, view.started_at)
-        lv_traded = lv["trades"] - lv["by_status"].get("refused", 0)
-        lst = settled_totals(db, view.started_at, table)
         name = "LIVE" if view.live_mode == "live" else "DRY-RUN"
-        lines.append(f"{name} since restart: {lv_traded} traded · net ${lv['net']:,.2f} "
-                     f"(expected ${lv['expected_net']:,.2f}) · settled "
-                     f"${lst['settled_net']:,.2f} on {lst['settled']}")
-        lines.extend(view.live_lines)
-    lines.append(f"since restart {pt(view.started_at)} PT{rule}: {traded} traded · "
-                 f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
-                 f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
+        lines += ["", f"{name} (since {since})", *results(table, view.started_at),
+                  *view.live_lines]
+    lines += ["", f"PAPER (since {since})"]
+    if view.entry_rule:
+        lines.append(f"  entry {view.entry_rule}")
+    lines += results("paper_trades", view.started_at)
+    lat = view.paper_latency_ms
+    if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat:
+        lines.append(f"  delay PM {lat[Venue.POLYMARKET_US]:g} ms · "
+                     f"Kalshi {lat[Venue.KALSHI]:g} ms")
     if view.shadow_age_s:
         sh = summarize_trades(db, "paper_trades_shadow", view.started_at)
-        sh_traded = sh["trades"] - sh["by_status"].get("refused", 0)
-        lines.append(f"  shadow at {view.shadow_age_s:g} s entry: {sh_traded} traded · net "
-                     f"${sh['net']:,.2f} (expected ${sh['expected_net']:,.2f})")
+        sh_n = sh["trades"] - sh["by_status"].get("refused", 0)
+        lines.append(f"  shadow {view.shadow_age_s:g} s: {sh_n} trades · {money(sh['net'])}")
     hours = view.status_window.total_seconds() / 3600
     w = summarize_trades(db, "paper_trades", at - view.status_window)
     w_traded = w["trades"] - w["by_status"].get("refused", 0)
     refused = sum(h["refused"] for h in w["by_horizon"].values())
     refused_exp = sum(h["refused_expected"] for h in w["by_horizon"].values())
-    lines.append(f"last {hours:g}h: {w_traded} traded · net ${w['net']:,.2f} (expected "
-                 f"${w['expected_net']:,.2f}) · {refused:.0f} refused "
-                 f"(${refused_exp:,.2f} expected)")
+    lines += ["", f"LAST {hours:g}H (paper)",
+              f"  {w_traded} trades · {money(w['net'])} (exp {money(w['expected_net'])})",
+              f"  {refused:.0f} refused ({money(refused_exp)} exp)"]
     return fit_trades(lines, trade_blocks(db, at - view.status_window), hours)
 
 
@@ -1116,6 +1123,11 @@ def fit_trades(lines: list[str], blocks: list[list[str]], hours: float) -> list[
     return out
 
 
+def money(x: float) -> str:
+    """Returns a signed dollar amount such as +$2.14 or -$0.30."""
+    return f"{'+' if x >= 0 else '-'}${abs(x):,.2f}"
+
+
 def cents(x: float) -> str:
     """Returns a dollar amount as cents with at most two decimals, such as 52¢ or 4.75¢, so
     the edge line adds up exactly."""
@@ -1130,11 +1142,13 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
            +$2.14 on 10 ct (expected +$2.11)
            Kalshi YES 9.5¢ + Poly NO 66¢
            edge 24.5¢ - fees 3.1¢ = 21.4¢/ct
-           planned 21.08¢/ct · 490 ct offered
+           planned 21.08¢/ct
+           490 pairs were available
 
     The fill line has average prices; the edge line is per contract after fees; "planned" is
-    the edge after fees the signal promised, and "offered" the contracts the books had at a
-    positive edge. Unwinds and unhedged contracts add a warning line. The number is left as "#".
+    the edge after fees the signal promised, and "available" the pairs both books could match at
+    1¢ or more after fees, counting half of each visible level. Unwinds and unhedged contracts
+    add a warning line. The number is left as "#".
     """
     import json
 
@@ -1166,18 +1180,16 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
         when = datetime.fromisoformat(started).astimezone(PACIFIC)
         net = locked - loss
 
-        def money(x: float) -> str:
-            return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
-
         block = [f"#. {when:%-I:%M %p} · {short_label(kalshi_id)}",
                  f"   {money(net)} on {paired:g} ct (expected {money(expected)})",
                  f"   Kalshi {ks} {cents(price['kalshi'])} + Poly {ps} "
                  f"{cents(price['polymarket_us'])}",
                  f"   edge {cents(gross)} - fees {cents(fee)} = {cents(gross - fee)}/ct"]
         avail = d.get("available", {}).get("contracts")
-        offered = "" if avail is None else f" · {round(avail):,} ct offered"
         if planned:
-            block.append(f"   planned {cents(expected / planned)}/ct{offered}")
+            block.append(f"   planned {cents(expected / planned)}/ct")
+        if avail is not None:
+            block.append(f"   {round(avail):,} pairs were available")
         unwound = float(d.get("unwound", {}).get("contracts", 0) or 0)
         if unwound > 0:
             block.append(f"   ⚠ unwound {unwound:g} ct, lost ${loss:.2f}")

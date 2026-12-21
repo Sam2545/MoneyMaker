@@ -589,15 +589,14 @@ def test_status_lines_include_paper_results(tmp_path):
     summary = {"episodes": 12, "filtered_episodes": 3, "min_seconds": 2.0,
                "filtered_total_net": 4.5}
     lines = status_lines(mon, summary, T0)
-    assert lines == [lines[0], "today: 12 episodes, 3 lasting >= 2 s"]
+    assert lines == [lines[0], "today: 12 gaps, 3 lasted 2 s"]
     TradeJournal(store.db, "paper_trades")
     mon.paper_active = True
     mon.started_at = T0 - timedelta(hours=5)
     lines = status_lines(mon, summary, T0)
-    assert lines[2] == ("since restart Nov 06 11:00 PM PT: 0 traded · net $0.00 (expected $0.00) "
-                        "· settled $0.00 on 0")
-    assert lines[3] == "last 2h: 0 traded · net $0.00 (expected $0.00) · 0 refused ($0.00 expected)"
-    assert len(lines) == 4
+    assert lines[2:] == ["", "PAPER (since Nov 6 11:00 PM)", "  0 trades · +$0.00 (exp +$0.00)",
+                         "", "LAST 2H (paper)", "  0 trades · +$0.00 (exp +$0.00)",
+                         "  0 refused (+$0.00 exp)"]
 
     def add(at, status, reason, exp, locked, horizon):
         store.db.execute(
@@ -616,11 +615,10 @@ def test_status_lines_include_paper_results(tmp_path):
     add(T0 - timedelta(minutes=10), "refused", "kalshi book 42.0 s old (limit 10 s)", 9.0, 0,
         "15min")
     lines = status_lines(mon, summary, T0)
-    assert lines[2].startswith("since restart Nov 06 11:00 PM PT: 3 traded · net $0.50 "
-                               "(expected $0.60)")
-    assert lines[3] == ("last 2h: 2 traded · net $0.25 (expected $0.30) · 2 refused "
-                        "($0.50 expected)")
-    assert lines[4:6] == ["", "TRADES last 2h (2, best first)"]
+    assert lines[4] == "  3 trades · +$0.50 (exp +$0.60)"
+    assert lines[7:10] == ["  2 trades · +$0.25 (exp +$0.30)", "  2 refused (+$0.50 exp)", ""]
+    assert lines[10] == "TRADES last 2h (2, best first)"
+    assert max(len(line) for line in lines) <= 40
     starts = [i for i, line in enumerate(lines) if line[:3] in ("1. ", "2. ")]
     assert [lines[i][:3] for i in starts] == ["1. ", "2. "]
     assert all(lines[i - 1] == "" and lines[i].endswith(" · k") for i in starts)
@@ -667,7 +665,8 @@ def test_trade_list_shows_fills_edge_after_fees_and_depth():
         "   +$0.23 on 10 ct (expected +$0.20)",
         "   Kalshi YES 52¢ + Poly NO 41¢",
         "   edge 7¢ - fees 4.75¢ = 2.25¢/ct",
-        "   planned 2¢/ct · 31 ct offered",
+        "   planned 2¢/ct",
+        "   31 pairs were available",
     ]
     assert blocks[0][-2:] == ["   ⚠ unwound 2 ct, lost $0.12", "   ⚠ UNHEDGED $1.50"]
     assert all(len(line) <= 40 for block in blocks for line in block)
@@ -691,7 +690,7 @@ def test_fifteen_minute_trades_fit_forty_characters():
         ((T0 - timedelta(minutes=5)).isoformat(timespec="milliseconds"), json.dumps(detail)))
     [block] = trade_blocks(store.db, T0 - timedelta(hours=2))
     assert block[0].endswith(" · SOL 15m, closes 9:15")
-    assert block[-1] == "   planned 21.1¢/ct · 5,303 ct offered"
+    assert block[-2:] == ["   planned 21.1¢/ct", "   5,303 pairs were available"]
     assert max(len(line) for line in block) <= 40
 
 
@@ -748,7 +747,7 @@ def test_shadow_paper_trader_gets_the_same_edges_with_its_own_age_and_journal(mo
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
     lines = status_lines(mon, summary, datetime.now(UTC))
-    assert lines[3] == "  shadow at 0.25 s entry: 0 traded · net $0.00 (expected $0.00)"
+    assert "  shadow 0.25 s: 0 trades · +$0.00" in lines
 
 
 def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
@@ -766,8 +765,7 @@ def test_probed_latency_replaces_the_paper_delay_and_shows_in_status():
     assert trader.sim[Venue.POLYMARKET_US].latency_s == 0.2
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
-    assert status_lines(mon, summary, now)[2].endswith(
-        " · delay PM 200 / Kalshi 125 ms")
+    assert "  delay PM 200 ms · Kalshi 125 ms" in status_lines(mon, summary, now)
 
 
 def test_paper_orders_draw_delays_from_recent_probes_unless_median_mode():
@@ -790,8 +788,7 @@ def test_paper_orders_draw_delays_from_recent_probes_unless_median_mode():
     assert trader.sim[Venue.KALSHI].latency_samples_s == (0.017,) * 9 + (0.03,)
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
-    assert status_lines(mon, summary, now)[2].endswith(
-        " · delay PM 45 / Kalshi 15 ms")
+    assert "  delay PM 45 ms · Kalshi 15 ms" in status_lines(mon, summary, now)
 
 
 def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path):
@@ -864,8 +861,8 @@ def test_summary_off_the_loop_writes_what_the_loop_would(tmp_path):
     paths = asyncio.run(mon.write_summary_off_loop(at))
     assert paths == (json_path, md_path)
     assert (mon.status_path.read_text(), json_path.read_text(), md_path.read_text()) == on_loop
-    assert "pairs 1 · books 0/0 synced" in on_loop[0]
-    assert "delay PM 55 / Kalshi 15 ms" in on_loop[0]
+    assert "1 pairs · 0/0 books live" in on_loop[0]
+    assert "delay PM 55 ms · Kalshi 15 ms" in on_loop[0]
 
 
 def test_status_counts_episodes_lasting_the_entry_age():
@@ -882,7 +879,7 @@ def test_status_counts_episodes_lasting_the_entry_age():
     summary = {"episodes": 4, "filtered_episodes": 1, "min_seconds": 2.0,
                "entry_age_s": 0.25, "entry_episodes": 2}
     assert status_lines(mon, summary, T0)[1] == (
-        "today: 4 episodes, 2 lasting >= 0.25 s (entry age)")
+        "today: 4 gaps, 2 lasted 0.25 s")
 
 
 def test_status_lines_need_a_database_with_a_view():

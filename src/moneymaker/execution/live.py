@@ -504,14 +504,18 @@ class BalanceWatch:
                     wanted=float(wanted), pair=getattr(pair, "key", None))
 
     def lines(self, now: datetime) -> list[str]:
-        """Returns the status line on each venue's cash."""
-        parts = []
+        """Returns one short status line per venue, its free cash and, once trades have
+        settled, its change per day; a draining venue adds a line with the days it has left."""
+        out, warn = [], []
         for v, (free, rate, days) in self.outlook(now).items():
-            drift = "" if rate is None else f" ({'+' if rate >= 0 else '-'}${abs(rate):,.2f}/day"
+            line = f"  {VENUE_NAME[v]} ${free:,.2f} free"
             if rate is not None:
-                drift += f", ~{days:.0f} days)" if days is not None else ")"
-            parts.append(f"{VENUE_NAME[v]} ${free:,.2f} free{drift}")
-        return ["  cash: " + " · ".join(parts)]
+                line += f" · {'+' if rate >= 0 else '-'}${abs(rate):,.2f}/day"
+            out.append(line)
+            if days is not None:
+                n = max(round(days), 1)
+                warn.append(f"  ⚠ {VENUE_NAME[v]} runs dry in ~{n} day{'s' * (n > 1)}")
+        return out + warn
 
 
 # --- the trader --------------------------------------------------------------------------------
@@ -691,6 +695,11 @@ def market_name(plan: PairPlan) -> str:
     return market_label(market.venue_market_id, market.close_time or plan.pm.market.close_time)
 
 
+def cents(x: Decimal) -> str:
+    """Returns a price as cents, such as 40¢ or 9.5¢."""
+    return f"{round(float(x) * 100, 2):g}¢"
+
+
 def trade_message(plan: PairPlan, result: TradeResult,
                   cash: dict[Venue, Decimal] | None = None, cash_note: str = "",
                   label: str = "") -> tuple[str, str]:
@@ -700,7 +709,7 @@ def trade_message(plan: PairPlan, result: TradeResult,
     money = f"{'+' if net >= 0 else '-'}${abs(net):.2f}"
     name = f"MoneyMaker{label or ' live'}"
     n = result.leg2.contracts if result.status == "hedged" else result.leg1.contracts
-    title = f"{name}: {n:g} contracts {result.status.replace('_', ' ')} {money}"
+    title = f"{name}: {n:g} ct {result.status.replace('_', ' ')} {money}"
     first = result.first or Venue.POLYMARKET_US
     legs = {first: result.leg1,
             Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US: result.leg2}
@@ -710,19 +719,19 @@ def trade_message(plan: PairPlan, result: TradeResult,
         side = plan.leg(venue).side.value.upper()
         if f.contracts == 0:
             return f"{VENUE_NAME[venue]} {side} none"
-        return f"{VENUE_NAME[venue]} {side} {f.contracts:g} ct @ {f.cost / f.contracts:.3f}"
+        return f"{VENUE_NAME[venue]} {side} {f.contracts:g} ct at {cents(f.cost / f.contracts)}"
 
     fees = result.leg1.fees + result.leg2.fees + result.unwound.fees
-    lines = [market_name(plan),
-             f"{leg(Venue.POLYMARKET_US)} · {leg(Venue.KALSHI)}",
-             f"planned {plan.contracts:g} ct, expected ${plan.expected_net:.2f} · fees ${fees:.2f}"
-             f" · net {money}"]
+    exp = plan.expected_net
+    lines = [market_name(plan), leg(Venue.POLYMARKET_US), leg(Venue.KALSHI),
+             f"planned {plan.contracts:g} ct, expected {'+' if exp >= 0 else '-'}${abs(exp):.2f}",
+             f"fees ${fees:.2f} · net {money}"]
     if result.unwound.contracts:
-        lines.append(f"unwound {result.unwound.contracts:g} on {VENUE_NAME[first]}")
+        lines.append(f"⚠ unwound {result.unwound.contracts:g} ct on {VENUE_NAME[first]}")
     if result.reason:
         lines.append(result.reason[:200])
     if cash:
-        lines.append("cash left: " + " · ".join(
-            f"{VENUE_NAME[v]} ${cash[v]:,.2f}" for v in (Venue.KALSHI, Venue.POLYMARKET_US)
-            if v in cash) + cash_note)
+        lines += ["", "cash left" + cash_note] + [
+            f"  {VENUE_NAME[v]} ${cash[v]:,.2f}" for v in (Venue.KALSHI, Venue.POLYMARKET_US)
+            if v in cash]
     return title, "\n".join(lines)
