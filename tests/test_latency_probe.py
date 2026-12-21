@@ -250,22 +250,102 @@ async def test_cli_probe_adds_an_idle_order_per_venue_outside_the_median(monkeyp
     settings = patch_cli(monkeypatch, tmp_path, kalshi, pm)
     await cmd_latency_probe(3)
     assert kalshi.keepalive_started and pm.keepalive_started and kalshi.closed and pm.closed
-    assert len(kalshi.placed) == len(pm.placed) == 4 and len(kalshi.cancelled) == 4
+    # 3 one at a time, 3 at the same moment, 1 after the idle wait, each venue
+    assert len(kalshi.placed) == len(pm.placed) == 7 and len(kalshi.cancelled) == 7
     db = sqlite3.connect(settings.match_db_path)
-    rows = db.execute("SELECT venue, orders, idle_ms IS NOT NULL, idle_new_connection "
+    rows = db.execute("SELECT venue, orders, idle_ms IS NOT NULL, idle_new_connection, "
+                      "burst_orders, burst_new_connections "
                       "FROM latency_probes ORDER BY id").fetchall()
-    assert rows == [("kalshi", 3, 1, 0), ("polymarket_us", 3, 1, 0)]
+    assert rows == [("kalshi", 3, 1, 0, 3, 0), ("polymarket_us", 3, 1, 0, 3, 0)]
 
 
 async def test_cli_probe_idle_cancel_failure_still_alerts_and_keeps_the_other_venue(
         monkeypatch, tmp_path):
     from moneymaker.cli import cmd_latency_probe
 
-    kalshi, pm = CliClient(), CliClient(fail_from=4)
+    kalshi, pm = CliClient(), CliClient(fail_from=7)  # the idle order is each venue's 7th
     settings = patch_cli(monkeypatch, tmp_path, kalshi, pm)
-    with pytest.raises(CancelFailed, match="polymarket_us order o4"):
+    with pytest.raises(CancelFailed, match="polymarket_us order o7"):
         await cmd_latency_probe(3)
     db = sqlite3.connect(settings.match_db_path)
     rows = db.execute("SELECT venue, idle_ms IS NOT NULL FROM latency_probes ORDER BY id")
     assert rows.fetchall() == [("kalshi", 1), ("polymarket_us", 0)]
-    assert kalshi.cancelled == ["o1", "o2", "o3", "o4"]
+    assert kalshi.cancelled == [f"o{i}" for i in range(1, 8)]
+
+
+async def test_burst_orders_go_out_together_and_are_all_cancelled(monkeypatch):
+    """It should place every order before any answer comes back, cancel each, and report
+    each order's round trip."""
+    import asyncio
+
+    from moneymaker import venue_checks
+    from moneymaker.latency_probe import burst_orders
+
+    async def no_wait(s):
+        pass
+
+    monkeypatch.setattr(venue_checks, "settle", no_wait)
+
+    class Slow(FakeClient):
+        in_flight = peak = 0
+
+        async def place_order(self, req):
+            Slow.in_flight += 1
+            Slow.peak = max(Slow.peak, Slow.in_flight)
+            await asyncio.sleep(0.01)
+            Slow.in_flight -= 1
+            return await super().place_order(req)
+
+    client = Slow()
+    burst = await burst_orders(client, Venue.KALSHI, "k", Side.NO, n=3)
+    assert Slow.peak == 3, "all three should be in flight at once"
+    assert len(burst.rtts_ms) == 3 and all(r >= 9 for r in burst.rtts_ms)
+    assert burst.new_connections == 0
+    assert sorted(client.cancelled) == ["o1", "o2", "o3"]
+    assert all(r.price == D("0.01") for r in client.placed)
+
+
+async def test_burst_orders_cancel_what_was_placed_before_reporting_a_failure(monkeypatch):
+    """When one order fails to place, the others should still be cancelled before the error
+    is raised; when a cancel fails, the rest should still be tried and CancelFailed raised."""
+    from moneymaker import venue_checks
+    from moneymaker.latency_probe import burst_orders
+
+    async def no_wait(s):
+        pass
+
+    monkeypatch.setattr(venue_checks, "settle", no_wait)
+
+    class OneRefused(FakeClient):
+        async def place_order(self, req):
+            if len(self.placed) == 1:
+                self.placed.append(req)
+                raise RuntimeError("refused")
+            return await super().place_order(req)
+
+    client = OneRefused()
+    with pytest.raises(RuntimeError, match="refused"):
+        await burst_orders(client, Venue.KALSHI, "k", Side.NO, n=3)
+    assert sorted(client.cancelled) == ["o1", "o3"]
+
+    class SecondCancelFails(FakeClient):
+        async def cancel_order(self, order_id, market_id):
+            if order_id == "o2":
+                raise RuntimeError("boom")
+            self.cancelled.append(order_id)
+
+    client = SecondCancelFails()
+    with pytest.raises(CancelFailed, match="o2"):
+        await burst_orders(client, Venue.KALSHI, "k", Side.NO, n=3)
+    assert sorted(client.cancelled) == ["o1", "o3"]
+
+
+def test_save_burst_adds_its_numbers_to_the_summary_row():
+    from moneymaker.latency_probe import BurstResult, save_burst
+
+    db = sqlite3.connect(":memory:")
+    row = save(db, ProbeSummary(Venue.POLYMARKET_US, "p", [50.0, 60.0]), T0)
+    save_burst(db, row, BurstResult([58.0, 61.0, 80.0], 1))
+    assert db.execute("SELECT burst_orders, burst_median_ms, burst_max_ms, "
+                      "burst_new_connections, burst_samples_ms FROM latency_probes").fetchone() == (
+        3, 61.0, 80.0, 1, "[58.0, 61.0, 80.0]")

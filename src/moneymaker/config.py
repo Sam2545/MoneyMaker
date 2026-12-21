@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     http_timeout_s: float = 10.0
     order_timeout_s: float = 5.0
     keepalive_s: float = 30.0
+    http2: bool = True
+    """Talk HTTP/2 to the venues' REST APIs: orders sent at the same moment, such as legs of
+    trades on different pairs, share one warm connection instead of each extra order opening
+    a new one (about 22 ms of TCP and TLS from Ashburn). HTTP2=false falls back to HTTP/1.1."""
     live_trading: bool = False
     pm_short_price_verified: bool = False
     fees_verified: bool = False

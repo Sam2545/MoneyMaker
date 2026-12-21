@@ -35,6 +35,8 @@ MIN_ASK = Decimal("0.05")
 STEP_MS = 5
 MAX_AGE = timedelta(hours=6)
 IDLE_S = 150.0
+BURST = 3
+"""Orders the probe places at the same moment, as trades on different pairs can."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS latency_probes (
@@ -52,13 +54,21 @@ CREATE TABLE IF NOT EXISTS latency_probes (
     cancel_median_ms REAL,
     cancel_mean_ms REAL,
     cancel_max_ms REAL,
-    samples_ms TEXT
+    samples_ms TEXT,
+    burst_orders INTEGER,
+    burst_median_ms REAL,
+    burst_max_ms REAL,
+    burst_new_connections INTEGER,
+    burst_samples_ms TEXT
 );
 CREATE INDEX IF NOT EXISTS latency_probes_at ON latency_probes (venue, at);
 """
 ADDED_COLUMNS = (("idle_ms", "REAL"), ("idle_new_connection", "INTEGER"),
                  ("cancel_median_ms", "REAL"), ("cancel_mean_ms", "REAL"),
-                 ("cancel_max_ms", "REAL"), ("samples_ms", "TEXT"))
+                 ("cancel_max_ms", "REAL"), ("samples_ms", "TEXT"),
+                 ("burst_orders", "INTEGER"), ("burst_median_ms", "REAL"),
+                 ("burst_max_ms", "REAL"), ("burst_new_connections", "INTEGER"),
+                 ("burst_samples_ms", "TEXT"))
 MIN_SAMPLES = 10
 """Fewer recent placement times than this and the paper trader keeps the median delay."""
 
@@ -132,6 +142,25 @@ def save_idle(db: sqlite3.Connection, row_id: int, idle: IdleResult) -> None:
     ensure_schema(db)
     db.execute("UPDATE latency_probes SET idle_ms = ?, idle_new_connection = ? WHERE id = ?",
                (round(idle.rtt_ms, 1), int(idle.new_connection), row_id))
+    db.commit()
+
+
+@dataclass(frozen=True)
+class BurstResult:
+    """Orders placed at the same moment: each one's round trip and the connections opened."""
+
+    rtts_ms: list[float]
+    new_connections: int
+
+
+def save_burst(db: sqlite3.Connection, row_id: int, burst: BurstResult) -> None:
+    """Adds the same-moment orders' round trips and new connections to summary row row_id."""
+    ensure_schema(db)
+    r = burst.rtts_ms
+    db.execute("UPDATE latency_probes SET burst_orders = ?, burst_median_ms = ?, "
+               "burst_max_ms = ?, burst_new_connections = ?, burst_samples_ms = ? WHERE id = ?",
+               (len(r), round(statistics.median(r), 1), round(max(r), 1),
+                burst.new_connections, json.dumps([round(x, 1) for x in r]), row_id))
     db.commit()
 
 
@@ -261,6 +290,43 @@ async def probe_venue(client, venue: Venue, market_id: str, side: Side, orders: 
         cancels.append(cancel_ms)
         await settle(pause_s)
     return ProbeSummary(venue, market_id, rtts, cancels)
+
+
+async def burst_orders(client, venue: Venue, market_id: str, side: Side, n: int = BURST,
+                       pause_s: float = 0.5) -> BurstResult:
+    """Places n resting $0.01 buys of side at the same moment, as legs of trades on different
+    pairs go out together, then cancels each, and returns their round trips and how many new
+    connections they opened. Over HTTP/1.1 every order beyond the first warm connection
+    opens one; over HTTP/2 they share it.
+
+    Every order that was placed is cancelled, even when another failed to place. A cancel
+    that fails raises CancelFailed naming the orders to cancel by hand, after trying the rest.
+    """
+    from moneymaker.orders import TimeInForce
+    from moneymaker.venue_checks import one_contract, settle, timed
+    from moneymaker.venues.keepalive import watch_connects
+
+    async def one():
+        req = one_contract(venue, market_id, side, PRICE, TimeInForce.GTC)
+        with watch_connects() as connects:
+            ack, sample = await timed("order", lambda: client.place_order(req))
+        return ack, sample.rtt_ms, len(connects)
+
+    results = await asyncio.gather(*(one() for _ in range(n)), return_exceptions=True)
+    placed = [r for r in results if not isinstance(r, BaseException)]
+    await settle(pause_s)
+    stuck = []
+    for ack, _, _ in placed:
+        try:
+            await client.cancel_order(ack.order_id, market_id)
+        except Exception as exc:
+            stuck.append(f"{venue.value} order {ack.order_id} on {market_id}: {exc!r}")
+    if stuck:
+        raise CancelFailed("could not cancel " + "; ".join(stuck) + "; cancel them in the app")
+    errors = [r for r in results if isinstance(r, BaseException)]
+    if errors:
+        raise errors[0]
+    return BurstResult([rtt for _, rtt, _ in placed], sum(c for _, _, c in placed))
 
 
 async def idle_order(client, venue: Venue, market_id: str, side: Side, since: float,
