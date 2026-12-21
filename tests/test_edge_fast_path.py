@@ -134,7 +134,7 @@ def same(got: Edge, want: Edge) -> None:
 def test_price_pair_matches_the_full_walk_on_random_books():
     """When pricing random books both ways, it should return the Edge the full walk returns."""
     rng = random.Random(20261220)
-    sized = shortcut = 0
+    sized = shortcut = deep = 0
     for _ in range(20000):
         kb, pb = random_book(rng, Venue.KALSHI), random_book(rng, Venue.POLYMARKET_US)
         stir(rng, kb)
@@ -158,10 +158,12 @@ def test_price_pair_matches_the_full_walk_on_random_books():
         got = price_pair(a, b, fees, **kwargs)
         same(got, want)
         sized += bool(want.contracts)
+        deep += max(len({p for p, _ in want.fills_a}), len({p for p, _ in want.fills_b})) > 5
         shortcut += want.top_marginal is None or want.top_marginal < kwargs["min_edge_per_contract"]
     # Both branches must have been exercised for the comparison to mean anything.
     assert sized > 2000
     assert shortcut > 5000
+    assert deep > 100, "walks past the cached top levels must be covered too"
 
 
 def test_best_edge_picks_the_same_direction_as_before():
@@ -228,3 +230,16 @@ def test_best_edge_gives_both_directions_the_same_days_to_settle():
     assert price_pair(a, b, FEES[0], days_to_settle=days).days_to_settle == days
     assert price_pair(a, b, FEES[0], days_to_settle=None).days_to_settle is None
     assert best_edge((KALSHI, kb), (PM, pb), "same", FEES[0]).days_to_settle == MIN_DAYS
+
+
+def test_iter_buy_levels_matches_the_sorted_ladder():
+    """When the top levels are cached at any depth or not at all, it should yield exactly
+    the levels buy_levels returns, in the same order."""
+    rng = random.Random(9)
+    for _ in range(5000):
+        book = random_book(rng, Venue.KALSHI)
+        stir(rng, book)
+        if rng.random() < 0.2:
+            book.top(rng.choice([0, 1, 2, 7]))
+        for side in (Side.YES, Side.NO):
+            assert list(book.iter_buy_levels(side)) == book.buy_levels(side)

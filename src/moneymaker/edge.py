@@ -110,16 +110,18 @@ def price_pair(
     if top_marginal < min_edge_per_contract:
         return _unsized(label, top_marginal, days_to_settle)
 
-    ladder_a = [(p, s * depth_haircut) for p, s in a.book.buy_levels(a.side)]
-    ladder_b = [(p, s * depth_haircut) for p, s in b.book.buy_levels(b.side)]
+    # Only the levels the walk reaches are read and cut by the haircut; it rarely gets
+    # past the cached top few, so the sides are seldom sorted whole.
+    levels_a = a.book.iter_buy_levels(a.side)
+    levels_b = b.book.iter_buy_levels(b.side)
+    pa, rem_a = next(levels_a)
+    pb, rem_b = next(levels_b)
+    rem_a *= depth_haircut
+    rem_b *= depth_haircut
     fills_a: list[tuple[Decimal, Decimal]] = []
     fills_b: list[tuple[Decimal, Decimal]] = []
     total = ZERO
-    i = j = 0
-    rem_a = ladder_a[0][1]
-    rem_b = ladder_b[0][1]
-    while i < len(ladder_a) and j < len(ladder_b):
-        pa, pb = ladder_a[i][0], ladder_b[j][0]
+    while True:
         marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
         if marginal < min_edge_per_contract:
             break
@@ -134,11 +136,15 @@ def price_pair(
         rem_a -= take
         rem_b -= take
         if rem_a <= 0:
-            i += 1
-            rem_a = ladder_a[i][1] if i < len(ladder_a) else ZERO
+            nxt = next(levels_a, None)
+            if nxt is None:
+                break
+            pa, rem_a = nxt[0], nxt[1] * depth_haircut
         if rem_b <= 0:
-            j += 1
-            rem_b = ladder_b[j][1] if j < len(ladder_b) else ZERO
+            nxt = next(levels_b, None)
+            if nxt is None:
+                break
+            pb, rem_b = nxt[0], nxt[1] * depth_haircut
 
     cost = sum((p * c for p, c in fills_a + fills_b), ZERO)
     fee_total = (fees.order_fee(a.market, fills_a) if fills_a else ZERO) + (

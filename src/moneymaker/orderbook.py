@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import heapq
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -10,6 +10,9 @@ from moneymaker.models import BookSnapshot, PriceLevel, Side, Venue
 
 ONE = Decimal(1)
 ZERO = Decimal(0)
+LAZY_TOP_N = 5
+"""Levels iter_buy_levels takes from the cached top before sorting a side; the survival
+recorder caches the same five."""
 
 
 class SequenceGap(Exception):
@@ -182,6 +185,26 @@ class OrderBook:
         if side is Side.YES:
             return sorted(self.yes_asks.items())
         return sorted(((ONE - p, s) for p, s in self.yes_bids.items()))
+
+    def iter_buy_levels(self, side: Side) -> Iterator[tuple[Decimal, Decimal]]:
+        """Yields the levels available to a buyer of side, best price first, as buy_levels
+        returns them, without sorting the whole side unless the reader gets past the top.
+
+        The first levels come from the cached top levels (computed if need be); only a
+        reader that uses them all and wants more pays for sorting the side.
+        """
+        cached = self._top
+        n = cached[0] if cached is not None and cached[0] >= 1 else LAZY_TOP_N
+        bids, asks = self.top(n)
+        if side is Side.YES:
+            yield from asks
+            if len(asks) == n and len(self.yes_asks) > n:
+                yield from sorted(self.yes_asks.items())[n:]
+            return
+        for p, s in bids:
+            yield ONE - p, s
+        if len(bids) == n and len(self.yes_bids) > n:
+            yield from sorted((ONE - p, s) for p, s in self.yes_bids.items())[n:]
 
     def best_buy_price(self, side: Side) -> Decimal | None:
         """Returns the best price a buyer of side pays, or None when there is nothing to buy.
