@@ -3,12 +3,32 @@
 import random
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from decimal import Decimal as D
 
-from moneymaker.edge import ONE, ZERO, Edge, Leg, best_edge, days_until, price_pair
+from moneymaker.edge import (
+    MIN_DAYS,
+    ONE,
+    ZERO,
+    Edge,
+    Leg,
+    best_edge,
+    days_until,
+    price_pair,
+)
 from moneymaker.fees import FeeModel
 from moneymaker.models import Market, Side, Venue
 from moneymaker.orderbook import OrderBook
+
+
+def reference_days_until(*markets, now=None):
+    """days_until as it was: Decimal division every time, floored at 1/24."""
+    now = now or datetime.now(UTC)
+    times = [m.expiration_time or m.close_time for m in markets]
+    if any(t is None for t in times):
+        return None
+    seconds = max((t - now).total_seconds() for t in times)
+    return max(Decimal(seconds) / Decimal(86400), Decimal(1) / Decimal(24))
 
 
 def reference_price_pair(a, b, fees, *, min_edge_per_contract=D("0.002"),
@@ -52,7 +72,8 @@ def reference_price_pair(a, b, fees, *, min_edge_per_contract=D("0.002"),
         fees.order_fee(b.market, fills_b) if fills_b else ZERO
     )
     return Edge(label=label, contracts=total, cost=cost, fees=fee_total,
-                net=total - cost - fee_total, days_to_settle=days_until(a.market, b.market),
+                net=total - cost - fee_total,
+                days_to_settle=reference_days_until(a.market, b.market),
                 top_marginal=top_marginal, fills_a=tuple(fills_a), fills_b=tuple(fills_b))
 
 
@@ -173,3 +194,37 @@ def test_best_buy_price_matches_the_sorted_ladder():
         for side in (Side.YES, Side.NO):
             levels = book.buy_levels(side)
             assert book.best_buy_price(side) == (levels[0][0] if levels else None)
+
+
+def test_days_until_matches_the_old_division_everywhere():
+    """When settling from minutes to months away, around the one-hour floor and past it,
+    it should return exactly what the plain Decimal division returned."""
+    rng = random.Random(11)
+    now = datetime(2026, 12, 20, 22, 0, tzinfo=UTC)
+    offsets = [-60.0, 0.0, 1e-6, 900.0, 3599.999999, 3600.0, 3600.000001, 3601.0, 86400.0,
+               *(rng.uniform(-600, 40 * 86400) for _ in range(5000)),
+               *(3600 + rng.uniform(-1e-3, 1e-3) for _ in range(2000))]
+    for s in offsets:
+        when = now + timedelta(seconds=s)
+        later = when + timedelta(seconds=rng.uniform(0, 7200))
+        markets = [
+            (Market(venue=Venue.KALSHI, venue_market_id="K-1", title="t", expiration_time=when),),
+            (Market(venue=Venue.KALSHI, venue_market_id="K-1", title="t", expiration_time=when),
+             Market(venue=Venue.POLYMARKET_US, venue_market_id="p", title="t", close_time=later)),
+            (Market(venue=Venue.KALSHI, venue_market_id="K-1", title="t", close_time=later,
+                    expiration_time=when), UNDATED),
+        ]
+        for ms in markets:
+            got, want = days_until(*ms, now=now), reference_days_until(*ms, now=now)
+            assert repr(got) == repr(want), (s, ms)
+
+
+def test_best_edge_gives_both_directions_the_same_days_to_settle():
+    """When best_edge prices a pair, it should work out the time to settle once for both."""
+    rng = random.Random(5)
+    kb, pb = random_book(rng, Venue.KALSHI), random_book(rng, Venue.POLYMARKET_US)
+    a, b = Leg(KALSHI, kb, Side.YES), Leg(PM, pb, Side.NO)
+    days = D("0.75")
+    assert price_pair(a, b, FEES[0], days_to_settle=days).days_to_settle == days
+    assert price_pair(a, b, FEES[0], days_to_settle=None).days_to_settle is None
+    assert best_edge((KALSHI, kb), (PM, pb), "same", FEES[0]).days_to_settle == MIN_DAYS

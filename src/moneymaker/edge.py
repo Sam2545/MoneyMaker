@@ -10,6 +10,12 @@ from moneymaker.orderbook import OrderBook
 
 ONE = Decimal(1)
 ZERO = Decimal(0)
+DAY_S = Decimal(86400)
+MIN_DAYS = Decimal(1) / Decimal(24)
+"""The shortest time to settle annualized returns use: one hour."""
+MIN_DAYS_S = 3600.0
+AUTO = object()
+"""Default of price_pair's days_to_settle: work it out from the markets."""
 
 
 @dataclass(frozen=True)
@@ -55,12 +61,19 @@ class Edge:
 
 def days_until(*markets: Market, now: datetime | None = None) -> Decimal | None:
     """Returns days until the latest expiration (or close) among markets, at least 1/24."""
-    now = now or datetime.now(UTC)
-    times = [m.expiration_time or m.close_time for m in markets]
-    if any(t is None for t in times):
-        return None
-    seconds = max((t - now).total_seconds() for t in times)  # type: ignore[operator]
-    return max(Decimal(seconds) / Decimal(86400), Decimal(1) / Decimal(24))
+    latest = None
+    for m in markets:
+        t = m.expiration_time or m.close_time
+        if t is None:
+            return None
+        if latest is None or t > latest:
+            latest = t
+    if latest is None:
+        raise ValueError("days_until needs at least one market")
+    seconds = (latest - (now or datetime.now(UTC))).total_seconds()
+    if seconds < MIN_DAYS_S:  # always so for 15-minute markets: skip the Decimal division
+        return MIN_DAYS
+    return max(Decimal(seconds) / DAY_S, MIN_DAYS)
 
 
 def price_pair(
@@ -72,6 +85,7 @@ def price_pair(
     max_contracts: Decimal | None = None,
     depth_haircut: Decimal = Decimal("0.5"),
     label: str = "",
+    days_to_settle: Decimal | object | None = AUTO,
 ) -> Edge:
     """Sizes a two-leg buy that pays $1 per pair and returns its fee-adjusted edge.
 
@@ -82,14 +96,19 @@ def price_pair(
     When either side is empty, or the best prices already fall short of
     min_edge_per_contract, nothing can be sized: the ladders are not built and the empty
     Edge is returned straight away. Most evaluations end here.
+
+    days_to_settle is worked out from the markets unless given, as best_edge does once
+    for both directions of a pair.
     """
+    if days_to_settle is AUTO:
+        days_to_settle = days_until(a.market, b.market)
     pa, pb = a.book.best_buy_price(a.side), b.book.best_buy_price(b.side)
     if pa is None or pb is None:
-        return _unsized(label, None, a, b)
+        return _unsized(label, None, days_to_settle)
     rate_a, rate_b = fees.rate(a.market), fees.rate(b.market)
     top_marginal = ONE - pa - pb - rate_a * pa * (ONE - pa) - rate_b * pb * (ONE - pb)
     if top_marginal < min_edge_per_contract:
-        return _unsized(label, top_marginal, a, b)
+        return _unsized(label, top_marginal, days_to_settle)
 
     ladder_a = [(p, s * depth_haircut) for p, s in a.book.buy_levels(a.side)]
     ladder_b = [(p, s * depth_haircut) for p, s in b.book.buy_levels(b.side)]
@@ -131,14 +150,14 @@ def price_pair(
         cost=cost,
         fees=fee_total,
         net=total - cost - fee_total,
-        days_to_settle=days_until(a.market, b.market),
+        days_to_settle=days_to_settle,  # type: ignore[arg-type]
         top_marginal=top_marginal,
         fills_a=tuple(fills_a),
         fills_b=tuple(fills_b),
     )
 
 
-def _unsized(label: str, top_marginal: Decimal | None, a: Leg, b: Leg) -> Edge:
+def _unsized(label: str, top_marginal: Decimal | None, days_to_settle) -> Edge:
     """Returns the Edge price_pair gives when no contract can be sized."""
     return Edge(
         label=label,
@@ -146,7 +165,7 @@ def _unsized(label: str, top_marginal: Decimal | None, a: Leg, b: Leg) -> Edge:
         cost=ZERO,
         fees=ZERO,
         net=ZERO,
-        days_to_settle=days_until(a.market, b.market),
+        days_to_settle=days_to_settle,
         top_marginal=top_marginal,
         fills_a=(),
         fills_b=(),
@@ -185,8 +204,9 @@ def best_edge(
     **kwargs,
 ) -> Edge:
     """Returns the better of the two directions, by net dollars then top-of-book marginal edge."""
+    days = days_until(kalshi[0], pm[0])
     edges = [
-        price_pair(ka, pa, fees, label=label, **kwargs)
+        price_pair(ka, pa, fees, label=label, days_to_settle=days, **kwargs)
         for label, ka, pa in pair_legs(kalshi, pm, polarity)
     ]
     return max(edges, key=lambda e: (e.net, e.top_marginal if e.top_marginal is not None else -ONE))
