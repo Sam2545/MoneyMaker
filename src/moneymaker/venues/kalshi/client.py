@@ -351,9 +351,12 @@ class KalshiClient:
         resp.raise_for_status()
         return True
 
-    async def list_series(self) -> list[dict[str, Any]]:
-        """Returns every Kalshi series with its category and fee settings."""
-        return (await self._get("/series", {})).get("series") or []
+    async def list_series(self, category: str | None = None) -> list[dict[str, Any]]:
+        """Returns Kalshi series with their category and fee settings: all of them, or only
+        those in category. The full list is about 24 MB (18,000 series); decoding it holds the
+        event loop for about 200 ms, so callers on the loop should ask for their categories."""
+        params = {"category": category} if category else {}
+        return (await self._get("/series", params)).get("series") or []
 
     async def list_markets(
         self, *, limit: int | None = None, series_ticker: str | None = None

@@ -43,6 +43,7 @@ from moneymaker.edge import Edge
 from moneymaker.fees import FeeModel
 from moneymaker.opportunities import Episode, iso, iso_or_none, percentile
 from moneymaker.orderbook import OrderBook
+from moneymaker.timing import Reservoir
 
 log = structlog.get_logger(__name__)
 
@@ -305,7 +306,7 @@ class SurvivalRecorder:
     skipped: int = 0
     in_flight: int = 0
     write_s: float = 0.0
-    spent: list[float] = field(default_factory=list)
+    spent: list[float] = field(default_factory=Reservoir)
     book_updates: dict[tuple[str, str], int] = field(default_factory=dict)
     marks: list[tuple] = field(default_factory=list)
     marked: int = 0
@@ -563,7 +564,7 @@ class SurvivalRecorder:
             "survival_mark_us_p99": (round(percentile(mark_spent, 0.99), 1)
                                      if mark_spent else 0.0),
         }
-        self.spent = []
+        self.spent = Reservoir()
         self.mark_spent = []
         self.write_s = 0.0
         return out

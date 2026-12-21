@@ -231,3 +231,15 @@ async def test_balance_can_be_read_for_one_shard():
     await client.get_balance(exchange_index=2)
     assert route.calls[0].request.url.params["exchange_index"] == "2"
     await client.aclose()
+
+
+@respx.mock
+async def test_list_series_asks_kalshi_for_one_category():
+    """With a category, list_series should pass it to Kalshi instead of listing every series."""
+    client = KalshiClient(Settings(_env_file=None))
+    route = respx.get(url__regex=r".*/series.*").mock(
+        return_value=httpx.Response(200, json={"series": [{"ticker": "KXBTC15M"}]}))
+    got = await client.list_series(category="Crypto")
+    await client.aclose()
+    assert got == [{"ticker": "KXBTC15M"}]
+    assert route.calls.last.request.url.params["category"] == "Crypto"
