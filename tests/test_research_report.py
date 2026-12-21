@@ -7,6 +7,7 @@ from test_research_replay import T0, research_db, rp_iso
 from moneymaker.research import report, search, stress
 from moneymaker.research.report import Chart, Series, nice_ticks, render, verdict_text
 from moneymaker.research.search import SearchConfig
+from moneymaker.research.strategies import AgeSchedule
 
 
 def test_ticks_cover_the_range():
@@ -42,10 +43,12 @@ def test_build_writes_the_page_and_a_headline(tmp_path):
     db = research_db(tmp_path / "r.db")
     since, until = rp_iso(T0 - 60), rp_iso(T0 + 3540)
     search.save(db, search.search(db, since, until, SearchConfig(bootstrap=50), current=0.15))
-    stress.save(db, stress.stress(db, since, until, {"current": 0.15}))
+    stress.save(db, stress.stress(db, since, until, {"current": 0.15,
+                                                     "schedule": AgeSchedule(0.04, 0.15)}))
     now = datetime.fromtimestamp(T0 + 3540, UTC)
     r = report.build(db, tmp_path / "reports", now=now)
     page = r.path.read_text()
+    assert "schedule: entry at 0.04 s, 0.15 s in the last 5 min" in page
     assert r.path.name == "index.html" and page.startswith("<!DOCTYPE html>")
     assert "Profit by entry age" in page and "Stress tests" in page and "Data health" in page
     assert r.lines[0].startswith("current 0.15 s:")

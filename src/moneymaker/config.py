@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     # and books so two ages can be compared; it journals to paper_trades_shadow and halts with
     # data/HALT.shadow. 0 turns it off.
     paper_shadow_min_signal_age_s: float = 0.0
+    # In the last paper_late_window_s seconds before a pair settles (or when its close time is
+    # unknown), the main paper trader waits this entry age instead of paper_min_signal_age_s:
+    # an early entry near close is the one most often left with one leg filled. 0 turns it off.
+    paper_late_min_signal_age_s: float = 0.0
+    paper_late_window_s: float = 300.0
     paper_max_book_age_s: float = 10.0
     paper_first_leg_limit: Literal["planned", "edge"] = "planned"
     # Paper trades are refused while a venue's newest message was read more than this long

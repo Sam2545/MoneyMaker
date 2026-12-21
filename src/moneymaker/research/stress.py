@@ -17,7 +17,13 @@ from moneymaker.research import feedgate
 from moneymaker.research.latency import Latencies, LatencyModel, ProbeRuns, quantile
 from moneymaker.research.replay import EdgeCache, EpisodeResult, ExecParams, RunConfig, run
 from moneymaker.research.runs import LATE_S, TRADED, recorded_hours, tape_lags, totals
-from moneymaker.research.strategies import FixedAge
+from moneymaker.research.strategies import (
+    EntrySpec,
+    entry_max_age,
+    entry_record,
+    entry_strategy,
+    entry_text,
+)
 from moneymaker.research.tape import Episode, load_episodes, ts, utc_text
 
 BREAKEVEN_PM_MS = tuple(range(25, 625, 25))
@@ -128,14 +134,15 @@ class StressResult:
     since: str
     until: str
     hours: float
-    ages: dict[str, float]
+    ages: dict[str, EntrySpec]
     table: dict[str, dict[str, dict]]
     extras: dict[str, dict]
 
 
-def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, float],
+def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, EntrySpec],
            seed: int = 1) -> StressResult:
-    """Runs every scenario for each named age (e.g. current and a*)."""
+    """Runs every scenario for each named entry: a fixed age (e.g. current and a*) or an
+    age schedule."""
     episodes = load_episodes(db, since, until)
     probes = ProbeRuns.load(db)
     hours = recorded_hours(db, since, until)
@@ -155,8 +162,8 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, float
                 table[label][sc.name] = {"error": str(exc)}
                 continue
             params = replace(ExecParams(), **dict(sc.exec_changes))
-            results = run(eps, FixedAge(age, params), lat.draw,
-                          RunConfig("lagged", lag_pm, lag_k, max(age, 1.0), seed,
+            results = run(eps, entry_strategy(age, params), lat.draw,
+                          RunConfig("lagged", lag_pm, lag_k, max(entry_max_age(age), 1.0), seed,
                                     gate if sc.feed_gate else None))
             table[label][sc.name] = scenario_row(results, hours)
             if sc is SCENARIOS[0]:
@@ -167,8 +174,9 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, float
         breakeven = None
         for pm_ms in BREAKEVEN_PM_MS:
             lat = Latencies(LatencyModel.parse(f"{pm_ms},{k_ms}"), probes, ts(since), ts(until))
-            results = run(episodes, FixedAge(age), lat.draw,
-                          RunConfig("lagged", lag_pm, lag_k, max(age, 1.0), seed, gate), cache)
+            results = run(episodes, entry_strategy(age), lat.draw,
+                          RunConfig("lagged", lag_pm, lag_k, max(entry_max_age(age), 1.0), seed,
+                                    gate), cache)
             if scenario_row(results, hours)["per_day"] > 0:
                 breakeven = pm_ms
         extras.setdefault(label, {})["breakeven_pm_ms"] = breakeven
@@ -181,7 +189,8 @@ def save(db: sqlite3.Connection, r: StressResult) -> int:
     run_id = db.execute(
         "INSERT INTO stress_runs (created_at, window_since, window_until, hours, ages, results) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (datetime.now(UTC).isoformat(), r.since, r.until, r.hours, json.dumps(r.ages),
+        (datetime.now(UTC).isoformat(), r.since, r.until, r.hours,
+         json.dumps({k: entry_record(v) for k, v in r.ages.items()}),
          json.dumps({"table": r.table, "extras": r.extras}))).lastrowid
     db.commit()
     return run_id
@@ -192,7 +201,7 @@ def summary_lines(r: StressResult) -> list[str]:
     lines = [f"stress tests {r.since[:16]} to {r.until[:16]} UTC, recorder on {r.hours:.1f} h "
              "(excl. last 3 min; $ per recorded day)"]
     for label, age in r.ages.items():
-        lines.append(f"-- {label}: entry at {age:.2f} s")
+        lines.append(f"-- {label}: entry at {entry_text(age)}")
         lines.append(f"{'scenario':<36}{'$/day':>8}{'trades':>8}{'hedged':>8}{'1-sided':>8}"
                      f"{'worst $':>9}{'held':>6}")
         for name, row in r.table[label].items():

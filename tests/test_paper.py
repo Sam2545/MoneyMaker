@@ -160,6 +160,33 @@ async def test_episode_trades_once_after_min_age_and_is_journaled(tmp_path):
     assert status == "hedged" and n == 5.0
 
 
+async def test_late_entry_age_applies_only_near_close(tmp_path):
+    """With a late age set, an episode far from close trades at min_signal_age_s, but one in the
+    last late_window_s seconds waits for late_age_s; without it, the close does not matter."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    e = live_edge(books)
+    ms = timedelta(milliseconds=1)
+    early, _ = trader(books, tmp_path, min_signal_age_s=0.04)
+    early.late_age_s, early.late_window_s = 0.15, 300.0
+    assert early.entry_age(pair(), T0) == 0.04                      # 10 min left
+    assert early.entry_age(pair(), T0 + timedelta(minutes=6)) == 0.15   # 4 min left
+    early.on_edge(pair(), e, T0, T0 + 50 * ms)
+    await early.drain()
+    assert [r.status for r in early.results] == ["hedged"]
+
+    late, _ = trader(books, tmp_path, min_signal_age_s=0.04)
+    late.late_age_s, late.late_window_s = 0.15, 300.0
+    start = T0 + timedelta(minutes=8)                                # 2 min left
+    late.on_edge(pair(), e, start, start + 50 * ms)
+    assert not late.tasks
+    late.on_edge(pair(), e, start, start + 200 * ms)
+    await late.drain()
+    assert [r.status for r in late.results] == ["hedged"]
+
+    off, _ = trader(books, tmp_path, min_signal_age_s=0.04)
+    assert off.entry_age(pair(), start) == 0.04
+
+
 async def test_trades_record_the_depth_the_books_offered(tmp_path):
     """Each journaled trade should keep the contracts available at >= 1c an edge and what
     20 and 50 of them were expected to make, while the trade itself stays at its size."""

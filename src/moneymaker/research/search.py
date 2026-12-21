@@ -224,6 +224,20 @@ def current_age(db: sqlite3.Connection) -> float:
     return DEFAULT_CURRENT_AGE
 
 
+def current_entry(db: sqlite3.Connection):
+    """Returns the paper trader's entry rule from the newest collector session's settings: its
+    age, or an AgeSchedule when a late entry age is set."""
+    from moneymaker.research.strategies import AgeSchedule
+
+    early = current_age(db)
+    row = db.execute("SELECT config FROM collector_sessions ORDER BY id DESC LIMIT 1").fetchone()
+    config = json.loads(row[0] or "{}") if row else {}
+    late = config.get("paper_late_min_signal_age_s") or 0.0
+    if late > 0:
+        return AgeSchedule(early, float(late), float(config.get("paper_late_window_s") or 300.0))
+    return early
+
+
 def split_time(db: sqlite3.Connection, since: str, until: str, share: float) -> str:
     """Returns the time by which share of the window's recorded minutes had passed."""
     ats = [r[0] for r in db.execute(

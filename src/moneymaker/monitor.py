@@ -22,6 +22,7 @@ import structlog
 
 from moneymaker.config import Settings, get_settings
 from moneymaker.edge import Edge
+from moneymaker.execution.entry_rules import rule_text
 from moneymaker.execution.horizons import classify, settles_at
 from moneymaker.fees import FeeModel
 from moneymaker.fees import fee_model as make_fee_model
@@ -289,6 +290,7 @@ class Monitor:
         self.started_at = clock()
         self.status_window = timedelta(hours=2)
         self.entry_age_s: float | None = None
+        self.entry_rule: str | None = None
         self.episodes_valid_since: datetime | None = None
 
     def _store_episode(self, episode: Episode) -> None:
@@ -993,6 +995,7 @@ class StatusView:
     status_window: timedelta
     paper_latency_sampled: bool = False
     shadow_age_s: float | None = None
+    entry_rule: str | None = None
 
     @classmethod
     def of(cls, monitor: Monitor) -> StatusView:
@@ -1000,7 +1003,7 @@ class StatusView:
         return cls(len(monitor.pairs), monitor.synced_books(), len(monitor.books),
                    monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
                    monitor.paper_latency_probed, monitor.status_window,
-                   monitor.paper_latency_sampled, monitor.shadow_age_s)
+                   monitor.paper_latency_sampled, monitor.shadow_age_s, monitor.entry_rule)
 
 
 def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
@@ -1013,6 +1016,7 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     stale-book refusals left out. Longer views are in the 8am daily report. Paper results are
     read from db, which defaults to a monitor's own store and is required with a StatusView.
     """
+    from moneymaker.execution.entry_rules import pt
     from moneymaker.execution.journal import summarize_trades
     from moneymaker.execution.settlement import settled_totals
 
@@ -1029,7 +1033,7 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     else:
         lasting = f"{summary['filtered_episodes']} lasting >= {summary['min_seconds']:g} s"
     lines = [
-        f"{iso(at)} pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
+        f"{pt(at)} PT · pairs {view.pairs} · books {view.synced_books}/{view.books} synced",
         f"today: {summary['episodes']} episodes, {lasting}",
     ]
     if not view.paper_active:
@@ -1038,13 +1042,10 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     traded = s["trades"] - s["by_status"].get("refused", 0)
     st = settled_totals(db, view.started_at)
     lat = view.paper_latency_ms
-    probed = view.paper_latency_probed
-    source = f"probed {probed:%H:%M} UTC" if probed else "from settings, no recent probe"
-    kind = "median, each trade drawn from recent probes" if view.paper_latency_sampled else ""
-    source = f"{kind}, {source}" if kind else source
-    delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms "
-             f"({source})" if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
-    lines.append(f"since restart {view.started_at:%b %d %H:%M} UTC: {traded} traded · "
+    delay = (f" · delay PM {lat[Venue.POLYMARKET_US]:g} / Kalshi {lat[Venue.KALSHI]:g} ms"
+             if Venue.POLYMARKET_US in lat and Venue.KALSHI in lat else "")
+    rule = f" (entry {view.entry_rule})" if view.entry_rule else ""
+    lines.append(f"since restart {pt(view.started_at)} PT{rule}: {traded} traded · "
                  f"net ${s['net']:,.2f} (expected ${s['expected_net']:,.2f}) · settled "
                  f"${st['settled_net']:,.2f} on {st['settled']}{delay}")
     if view.shadow_age_s:
@@ -1060,9 +1061,6 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     lines.append(f"last {hours:g}h: {w_traded} traded · net ${w['net']:,.2f} (expected "
                  f"${w['expected_net']:,.2f}) · {refused:.0f} refused "
                  f"(${refused_exp:,.2f} expected)")
-    for name, h in w["by_horizon"].items():
-        lines.append(f"  {name}: {h['traded']:.0f} traded, net ${h['net']:,.2f} · "
-                     f"{h['refused']:.0f} refused (${h['refused_expected']:,.2f} expected)")
     return fit_trades(lines, trade_blocks(db, at - view.status_window), hours)
 
 
@@ -1144,7 +1142,7 @@ def trade_blocks(db, since: datetime) -> list[list[str]]:
             notes += f" · unwound {unwound:g} ct -${loss:.2f}"
         if unhedged > 0:
             notes += f" · UNHEDGED ${unhedged:.2f}"
-        block = [f"#. {when:%H:%M} PT · {plan.get('horizon', '?')} · {kalshi_id}"]
+        block = [f"#. {when:%-I:%M %p} PT · {kalshi_id}"]
         try:
             pk, pp = float(plan["kalshi"][1]), float(plan["pm"][1])
         except (KeyError, IndexError, TypeError, ValueError):
@@ -1278,6 +1276,12 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
                         behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
+    if not shadow:
+        trader.late_age_s = settings.paper_late_min_signal_age_s
+        trader.late_window_s = settings.paper_late_window_s
+        if trader.late_age_s > 0:
+            log.info("monitor.paper_schedule", early_age_s=limits.min_signal_age_s,
+                     late_age_s=trader.late_age_s, late_window_s=trader.late_window_s)
     if shadow:
         main = monitor.on_edge
 
@@ -1440,6 +1444,9 @@ async def run_monitor(
         "paper_pm_latency_ms": settings.paper_pm_latency_ms,
         "paper_kalshi_latency_ms": settings.paper_kalshi_latency_ms,
         "paper_min_signal_age_s": settings.paper_min_signal_age_s,
+        "paper_late_min_signal_age_s": settings.paper_late_min_signal_age_s,
+        "paper_late_window_s": settings.paper_late_window_s,
+        "paper_shadow_min_signal_age_s": settings.paper_shadow_min_signal_age_s,
         "survival": {k: v for k, v in settings.model_dump().items() if k.startswith("survival_")},
     })
     log.info("monitor.session", session=session_uid, crashed_before=crashed)
@@ -1478,6 +1485,9 @@ async def run_monitor(
                    if engine is not None else None)
     monitor.status_window = timedelta(hours=settings.notify_every_hours)
     monitor.entry_age_s = settings.paper_min_signal_age_s
+    monitor.entry_rule = rule_text(settings.paper_min_signal_age_s,
+                                   settings.paper_late_min_signal_age_s,
+                                   settings.paper_late_window_s)
     monitor.episodes_valid_since = settings.episodes_valid_since
     updates = PhoneUpdates.from_settings(settings, monitor.status_path)
     last_cpu = time.process_time()

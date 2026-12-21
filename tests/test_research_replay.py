@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import random
 import sqlite3
@@ -13,7 +14,7 @@ from moneymaker.research import replay as rp
 from moneymaker.research.latency import LatencyModel, ProbeRuns
 from moneymaker.research.replay import EdgeCache, ExecParams, RunConfig, Timing
 from moneymaker.research.runs import replay_window, save
-from moneymaker.research.strategies import AgeEdge, FixedAge
+from moneymaker.research.strategies import AgeEdge, AgeSchedule, FixedAge, entry_text
 from moneymaker.research.tape import Episode, PairInfo, State, Tape, load_episodes
 
 T0 = 1_766_000_000.0
@@ -135,6 +136,24 @@ def test_decision_state_trajectory():
     assert s.open_cents < s.net_cents and s.peak_cents == s.net_cents
     assert s.states_since_open == 2 and s.k_updates_100ms == 1
     assert s.seconds_to_close == pytest.approx(600 - 0.12)
+
+
+def test_age_schedule_waits_longer_near_close():
+    """Far from close the schedule enters at its early age; in the last late_s seconds, or
+    when the close time is unknown, it waits for the late age."""
+    sched = AgeSchedule(0.04, 0.15, late_s=300)
+    ep = episode([state(0.0), state(0.05), state(0.2)], end=0.5)
+    early = run_one(ep, sched)
+    assert early.entered and early.state.age_s == pytest.approx(0.05)
+    near = dataclasses.replace(ep, pair=dataclasses.replace(PAIR, close=T0 + 120))
+    late = run_one(near, sched)
+    assert late.entered and late.state.age_s == pytest.approx(0.2)
+    unknown = dataclasses.replace(ep, pair=dataclasses.replace(PAIR, close=None))
+    assert run_one(unknown, sched).state.age_s == pytest.approx(0.2)
+    assert sched.min_age == 0.04
+    assert entry_text(sched) == "0.04 s, 0.15 s in the last 5 min"
+    assert entry_text({"early_age": 0.04, "late_age": 0.15, "late_s": 300}) == entry_text(sched)
+    assert entry_text(0.15) == "0.15 s"
 
 
 # --- end to end against a research database -----------------------------------------------

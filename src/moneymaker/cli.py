@@ -608,7 +608,7 @@ def cmd_replay(args) -> None:
         hedge_extra=args.hedge_extra_cents / 100, retry_allow=args.retry_allow_cents / 100,
         hedge_delay=args.hedge_delay_ms / 1000, depth_fraction=args.depth_fraction)
     strategy = build(args.strategy, age=args.age, min_cents=args.min_cents,
-                     exec_params=exec_params)
+                     exec_params=exec_params, late_age=args.late_age, late_s=args.late_s)
     db = sqlite3.connect(get_settings().research_db, timeout=60)
     try:
         rr = replay_window(db, strategy, since=since, until=until,
@@ -680,20 +680,29 @@ def cmd_research_search(args) -> None:
         db.close()
 
 
-def cmd_research_stress(days: float | None, age: float | None) -> None:
-    """Runs the stress scenarios for the current age and a* (or --age), prints and stores them."""
+def cmd_research_stress(days: float | None, age: float | None, late_age: float | None = None,
+                        late_s: float = 300.0) -> None:
+    """Runs the stress scenarios for the current age and a* (or --age), prints and stores them.
+    With late_age, the other entry is a schedule: --age (or a*), then late_age in the last
+    late_s seconds before close."""
     import sqlite3
 
     from moneymaker.config import get_settings
     from moneymaker.research import search, stress
+    from moneymaker.research.strategies import AgeSchedule
 
     since, until = research_window(days)
     db = sqlite3.connect(get_settings().research_db, timeout=60)
     try:
-        current = search.current_age(db)
+        current = search.current_entry(db)
         ages = {"current": current}
         other = age if age is not None else search.latest_a_star(db)
-        if other is not None and abs(other - current) > 1e-9:
+        if late_age is not None:
+            if other is None:
+                raise SystemExit("give --age: no a* is stored yet")
+            ages["schedule"] = AgeSchedule(other, late_age, late_s)
+        elif other is not None and (isinstance(current, AgeSchedule)
+                                    or abs(other - current) > 1e-9):
             ages["a*" if age is None else "requested"] = other
         r = stress.stress(db, since, until, ages)
         print("\n".join(stress.summary_lines(r)))
@@ -810,7 +819,6 @@ async def cmd_daily_report(send: bool) -> None:
     It runs as its own process from the launchd daily job, apart from the monitor, and opens
     the database read-only.
     """
-    import tomllib
     from datetime import UTC, datetime
 
     from moneymaker.config import get_settings
@@ -818,12 +826,9 @@ async def cmd_daily_report(send: bool) -> None:
     from moneymaker.notify import Notifier
 
     s = get_settings()
-    thresholds = Path(__file__).parent / "matching" / "thresholds.toml"
-    blocked = tuple(tomllib.loads(thresholds.read_text()).get("auto", {})
-                    .get("blocked_kalshi_series", ()))
     db = open_read_only(s.match_db_path)
     try:
-        title, body = build(db, datetime.now(UTC), blocked_series=blocked)
+        title, body = build(db, datetime.now(UTC))
     finally:
         db.close()
     print(title)
@@ -1184,10 +1189,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("research-stress", help="stress scenarios for the current age and a*")
     p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
     p.add_argument("--age", type=float, help="age to test beside the current one (default a*)")
+    p.add_argument("--late-age", type=float,
+                   help="test a schedule instead: --age, then this age in the last --late-s")
+    p.add_argument("--late-s", type=float, default=300.0,
+                   help="seconds before close where --late-age applies")
 
     p = sub.add_parser("replay", help="replay recorded 15-minute episodes under a strategy")
-    p.add_argument("--strategy", choices=["fixed_age", "age_edge"], default="fixed_age")
-    p.add_argument("--age", type=float, default=0.15, help="entry age in seconds")
+    p.add_argument("--strategy", choices=["fixed_age", "age_edge", "age_schedule"],
+                   default="fixed_age")
+    p.add_argument("--age", type=float, default=0.15,
+                   help="entry age in seconds (age_schedule: before the last --late-s)")
+    p.add_argument("--late-age", type=float,
+                   help="age_schedule: entry age in the last --late-s seconds before close")
+    p.add_argument("--late-s", type=float, default=300.0,
+                   help="age_schedule: seconds before close where --late-age applies")
     p.add_argument("--min-cents", type=float, help="age_edge: minimum net edge, cents/contract")
     p.add_argument("--days", type=float, default=7.0, help="window length ending at --until")
     p.add_argument("--since", help="window start (ISO, UTC unless given)")
@@ -1319,7 +1334,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "research-search":
             cmd_research_search(args)
         elif args.cmd == "research-stress":
-            cmd_research_stress(args.days, args.age)
+            cmd_research_stress(args.days, args.age, args.late_age, args.late_s)
         elif args.cmd == "research-nightly":
             cmd_research_nightly()
         elif args.cmd == "opportunities":
