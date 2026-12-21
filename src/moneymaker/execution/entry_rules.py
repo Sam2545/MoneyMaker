@@ -53,7 +53,7 @@ class Period:
 def session_rule(config: dict, trader: str) -> str | None:
     """Returns the rule a session's settings give trader, None when it did not trade, or
     UNRECORDED for a shadow age the session did not store."""
-    if config.get("auto_trading") != "paper":
+    if config.get("auto_trading") not in ("paper", "dry-run", "live"):
         return None
     if trader == "main":
         early = config.get("paper_min_signal_age_s")

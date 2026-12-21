@@ -26,7 +26,7 @@ from moneymaker.orders import (
     ack_status,
 )
 from moneymaker.portfolio import Balance, Fill, Order, Position
-from moneymaker.treasury import leg_costs
+from moneymaker.treasury import Sizing, leg_costs
 
 log = structlog.get_logger(__name__)
 
@@ -254,6 +254,19 @@ class AutoTrader:
     max_start_delay_s: float | None = 0.1
     late_age_s: float = 0.0
     late_window_s: float = 300.0
+    # The live trader reads the monitor's books directly and has no simulator; paper reads
+    # them through its simulated venues.
+    books: BookLookup | None = None
+    # At most this many trades in flight across all pairs (None: one per market only). An
+    # edge that arrives while the cap is full is skipped without using up its episode.
+    max_in_flight: int | None = None
+    # Called with each trade's pair, sizing and edge depth before it is sent or refused.
+    on_sizing: Callable[[object, Sizing, Decimal], None] | None = None
+
+    def book(self, venue: Venue, market_id: str) -> OrderBook | None:
+        """Returns the live book of market_id on venue."""
+        lookup = self.books if self.books is not None else self.sim[venue].books
+        return lookup(venue, market_id)
 
     def entry_age(self, pair, now: datetime) -> float:
         """Returns the age pair's episode must reach to trade now: late_age_s in the last
@@ -272,6 +285,8 @@ class AutoTrader:
         markets = {(Venue.KALSHI, pair.kalshi.venue_market_id),
                    (Venue.POLYMARKET_US, pair.pm.venue_market_id)}
         if episode in self.traded or markets & self.busy or edge.contracts < 1:
+            return
+        if self.max_in_flight is not None and len(self.tasks) >= self.max_in_flight:
             return
         if pair.status not in self.limits.allowed_statuses:
             return
@@ -314,6 +329,8 @@ class AutoTrader:
                 self._refuse(ctx, edge, fees, age, now, f"{horizon.name}: {why}", horizon.name)
                 return
             sizing = self.executor.treasury.size(edge.contracts, costs)
+            if self.on_sizing is not None:
+                self.on_sizing(pair, sizing, edge.contracts)
             contracts = min(sizing.contracts, self.limits.max_contracts, allowed)
             if contracts < 1:
                 self._refuse(ctx, edge, fees, age, now,
@@ -357,7 +374,7 @@ class AutoTrader:
             return None
         for venue, market_id in ((Venue.KALSHI, pair.kalshi.venue_market_id),
                                  (Venue.POLYMARKET_US, pair.pm.venue_market_id)):
-            book = self.sim[venue].books(venue, market_id)
+            book = self.book(venue, market_id)
             if book is None or book.updated_ts is None:
                 return f"{venue.value} book has no update time"
             age = (now - book.updated_ts).total_seconds()
@@ -385,7 +402,7 @@ class AutoTrader:
         ages = {}
         for name, venue, market in (("kalshi", Venue.KALSHI, ctx.kalshi),
                                     ("pm", Venue.POLYMARKET_US, ctx.pm)):
-            book = self.sim[venue].books(venue, market.venue_market_id)
+            book = self.book(venue, market.venue_market_id)
             if book is not None and book.updated_ts is not None:
                 ages[name] = round((now - book.updated_ts).total_seconds(), 3)
         return ages

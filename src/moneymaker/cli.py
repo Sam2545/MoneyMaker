@@ -772,15 +772,18 @@ def cmd_research_nightly() -> None:
         raise SystemExit(1)
 
 
-def cmd_trades(paper: bool, hours: float, shadow: bool = False) -> None:
-    """Prints trade counts, money and fill quality from the live or paper journal."""
+def cmd_trades(paper: bool, hours: float, shadow: bool = False, dry: bool = False,
+               twins: bool = False) -> None:
+    """Prints trade counts, money and fill quality from the live, dry-run or paper journal,
+    and with twins each live or dry-run trade beside its paper twin."""
     from datetime import UTC, datetime, timedelta
 
     from moneymaker.config import get_settings
     from moneymaker.execution.journal import summarize_trades
     from moneymaker.matching.store import MatchStore
 
-    table = "paper_trades_shadow" if shadow else "paper_trades" if paper else "trades"
+    table = ("paper_trades_shadow" if shadow else "paper_trades" if paper
+             else "dry_trades" if dry else "trades")
     store = MatchStore(get_settings().match_db_path)
     s = summarize_trades(store.db, table, datetime.now(UTC) - timedelta(hours=hours))
     print(f"{table}, last {hours:g} h: {s['trades']} trades · "
@@ -795,6 +798,38 @@ def cmd_trades(paper: bool, hours: float, shadow: bool = False) -> None:
         for name, h in s["by_horizon"].items():
             print(f"    {name:<8} {h['traded']:>6.0f}  {h['net']:>6.2f}   {h['refused']:>7.0f}"
                   f"   {h['refused_expected']:>9.2f}")
+    if twins and table in ("trades", "dry_trades"):
+        print_twins(store.db, table, datetime.now(UTC) - timedelta(hours=hours))
+
+
+def print_twins(db, table: str, start) -> None:
+    """Prints each live or dry-run trade beside its paper twin, then the totals of both."""
+    from moneymaker.execution.entry_rules import pt
+    from moneymaker.execution.journal import twin_rows
+
+    rows = twin_rows(db, table, start)
+    if not rows:
+        print("  no trades to compare")
+        return
+    print(f"\n  {'time PT':<14} {'pair':<26} {'this':<16} {'net':>7}   {'paper':<16} {'net':>7}"
+          f"   fees this/paper")
+    tot = [0.0, 0.0, 0]
+    for r in rows:
+        p = r["paper"]
+        mine = f"{r['status']} {r['filled'][0]:g}/{r['filled'][1]:g}"
+        theirs = "-" if p is None else f"{p['status']} {p['filled'][0]:g}/{p['filled'][1]:g}"
+        p_net = "" if p is None else f"{p['net']:7.2f}"
+        p_fees = "-" if p is None else f"{p['fees']:.4f}"
+        print(f"  {pt(r['started_at']):<14} {r['kalshi_id'][:26]:<26} {mine:<16} "
+              f"{r['net']:7.2f}   {theirs:<16} {p_net:>7}   {r['fees']:.4f}/{p_fees}")
+        if p is not None and r["status"] != "refused":
+            tot[0] += r["net"]
+            tot[1] += p["net"]
+            tot[2] += 1
+    if tot[2]:
+        ratio = f"{tot[0] / tot[1] * 100:.0f}%" if tot[1] > 0 else "-"
+        print(f"  {tot[2]} traded with a paper twin: this ${tot[0]:,.2f} vs paper "
+              f"${tot[1]:,.2f} ({ratio} of paper)")
 
 
 async def cmd_notify_test() -> None:
@@ -1118,6 +1153,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--paper", action="store_true", help="read the paper_trades table")
     p.add_argument("--shadow", action="store_true",
                    help="read the shadow paper trader's table (paper_trades_shadow)")
+    p.add_argument("--dry", action="store_true", help="read the dry-run trader's table")
+    p.add_argument("--twins", action="store_true",
+                   help="list each live or dry-run trade beside its paper twin")
     p.add_argument("--hours", type=float, default=24)
 
     p = sub.add_parser("portfolio", help="print balance, positions, orders, fills and settlements")
@@ -1282,7 +1320,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.cmd == "notify-test":
             asyncio.run(cmd_notify_test())
         elif args.cmd == "trades":
-            cmd_trades(args.paper, args.hours, args.shadow)
+            cmd_trades(args.paper, args.hours, args.shadow, args.dry, args.twins)
         elif args.cmd == "halt":
             asyncio.run(cmd_halt(args.reason))
         elif args.cmd == "resume":

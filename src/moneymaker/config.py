@@ -38,7 +38,41 @@ class Settings(BaseSettings):
     live_trading: bool = False
     pm_short_price_verified: bool = False
     fees_verified: bool = False
-    auto_trading: Literal["off", "paper"] = "off"
+    # off: no trader. paper: simulated fills only. dry-run: paper plus a live trader that makes
+    # the live decisions against real balances and positions, builds and signs each real order
+    # and logs it instead of sending it, filling it in the simulator. live: paper plus a live
+    # trader that sends real orders; it needs LIVE_TRADING=true, FEES_VERIFIED=true and
+    # PM_SHORT_PRICE_VERIFIED=true or the monitor refuses to start (docs/LIVE.md).
+    auto_trading: Literal["off", "paper", "dry-run", "live"] = "off"
+    # Live trader limits (dry-run uses the same ones). Entry ages come from the paper settings,
+    # so the live trader enters on exactly the paper trader's rule.
+    live_max_contracts: Decimal = Decimal(1)
+    live_max_pair_notional: Decimal = Decimal(10)
+    live_max_venue_notional: Decimal = Decimal(50)
+    live_max_unhedged_notional: Decimal = Decimal(5)
+    live_max_daily_loss: Decimal = Decimal(10)
+    # Halt after this many live trades (any that sent an order) since the monitor started;
+    # 0 means no cap. A first live session should use a small number and be reviewed.
+    live_trade_cap: int = 0
+    # Venue positions and resting orders are compared with the bot's own fills this often;
+    # trades are refused while the last good comparison is older than live_reconcile_stale_s.
+    live_reconcile_s: float = 30.0
+    live_reconcile_stale_s: float = 120.0
+    # Slow-venue pause: no live entries on either venue for live_slow_pause_s after a venue's
+    # order round trips (the last live_slow_window orders within 5 minutes) reach a p90 above
+    # live_max_ack_ms, or it rejects an order for latency.
+    live_max_ack_ms: float = 1000.0
+    live_slow_window: int = 5
+    live_slow_pause_s: float = 300.0
+    # Balance alerts: warn when a venue's cash at its recent drain rate (from settled live
+    # trades over live_drain_days) lasts fewer than live_balance_alert_days.
+    live_balance_alert_days: float = 5.0
+    live_drain_days: float = 3.0
+    # Dry-run keeps virtual cash per venue: these starting amounts (or the real balances when
+    # unset), minus what its trades spent, plus unwind proceeds and settlement payouts, so cash
+    # runs out on one side as it would live. Set them to try a funding plan before depositing.
+    dry_run_kalshi_cash: Decimal | None = None
+    dry_run_pm_cash: Decimal | None = None
     paper_pm_latency_ms: float = 200.0
     paper_kalshi_latency_ms: float = 100.0
     # sampled: each simulated order waits a random placement time from the last few hours of
