@@ -1355,8 +1355,9 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
 
     trader.read_cash = read_cash
+    trader.cash_db, trader.cash_table = store.db, table
     if not live:
-        trader.cash_db, trader.cash_table, trader.cash_since = store.db, table, now
+        trader.cash_since = trader.profit_since = now
         trader.start_cash = {Venue.KALSHI: settings.dry_run_kalshi_cash,
                              Venue.POLYMARKET_US: settings.dry_run_pm_cash}
     trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),

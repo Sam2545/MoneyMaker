@@ -544,6 +544,9 @@ class LiveTrader(AutoTrader):
     cash_since: datetime | None = None
     moved: dict[Venue, Decimal] = field(default_factory=dict)
     held: dict[Venue, Decimal] = field(default_factory=dict)
+    # Where the trade alert's "profit since" line counts from: dry-run from its start (its
+    # virtual cash starts there too), live from its first trade (profit_since None).
+    profit_since: datetime | None = None
 
     @property
     def label(self) -> str:
@@ -636,10 +639,31 @@ class LiveTrader(AutoTrader):
                     cash[venue] = cash.get(venue, ZERO) - spent
             note = " (estimated)"
         try:
-            title, body = trade_message(plan, result, cash, note, self.label)
+            title, body = trade_message(plan, result, cash, note, self.label,
+                                        held=sum(self.held.values(), ZERO) if self.virtual
+                                        else None, profit=self.profit())
             self.notify(title, body, urgent=result.status != "hedged", tags="money_with_wings")
         except Exception as exc:
             log.warning("live.trade_alert_failed", error=repr(exc)[:200])
+
+    def profit(self) -> tuple[datetime, float, int] | None:
+        """Returns when profit is counted from, the net (locked minus unwind losses) of every
+        trade since then, and how many traded; None without a journal."""
+        if self.cash_db is None:
+            return None
+        from moneymaker.execution.journal import summarize_trades
+
+        since = self.profit_since
+        if since is None:
+            first = self.cash_db.execute(
+                f"SELECT min(started_at) FROM {self.cash_table} WHERE status NOT IN "
+                "('refused', 'no_fill')").fetchone()[0]
+            if first is None:
+                return None
+            since = datetime.fromisoformat(first)
+        r = summarize_trades(self.cash_db, self.cash_table, since)
+        n = r["trades"] - r["by_status"].get("refused", 0) - r["by_status"].get("no_fill", 0)
+        return since, r["net"], n
 
     async def drain(self) -> None:
         """Waits for trades in flight, then for their alerts."""
@@ -702,9 +726,11 @@ def cents(x: Decimal) -> str:
 
 def trade_message(plan: PairPlan, result: TradeResult,
                   cash: dict[Venue, Decimal] | None = None, cash_note: str = "",
-                  label: str = "") -> tuple[str, str]:
-    """Returns the phone alert for one trade: what filled at what price, net, and each venue's
-    cash left."""
+                  label: str = "", held: Decimal | None = None,
+                  profit: tuple[datetime, float, int] | None = None) -> tuple[str, str]:
+    """Returns the phone alert for one trade: what filled at what price, net, each venue's
+    cash left and their total (with what open trades hold, when known), and the profit of all
+    trades since profit's start."""
     net = result.locked_net - result.realized_loss
     money = f"{'+' if net >= 0 else '-'}${abs(net):.2f}"
     name = f"MoneyMaker{label or ' live'}"
@@ -734,4 +760,17 @@ def trade_message(plan: PairPlan, result: TradeResult,
         lines += ["", "cash left" + cash_note] + [
             f"  {VENUE_NAME[v]} ${cash[v]:,.2f}" for v in (Venue.KALSHI, Venue.POLYMARKET_US)
             if v in cash]
+        total = f"  total ${sum(cash.values(), ZERO):,.2f}"
+        if held:
+            total += f" (+${held:,.2f} in trades)"
+        lines.append(total)
+    if profit is not None:
+        since, pnet, n = profit
+        from moneymaker.execution.entry_rules import pt
+
+        when = pt(since, "%-I:%M %p" if datetime.now(UTC) - since < timedelta(hours=20)
+                  else "%b %-d")
+        lines += ["", f"profit since {when}",
+                  f"  {'+' if pnet >= 0 else '-'}${abs(pnet):,.2f} on {n} "
+                  f"trade{'s' * (n != 1)}"]
     return title, "\n".join(lines)

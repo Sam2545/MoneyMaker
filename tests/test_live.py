@@ -414,7 +414,8 @@ async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(t
     assert title == "MoneyMaker live: 5 ct hedged +$0.32"
     assert body.splitlines()[1:] == [
         "Polymarket NO 5 ct at 50¢", "Kalshi YES 5 ct at 40¢", "planned 5 ct, expected +$0.32",
-        "fees $0.18 · net +$0.32", "", "cash left", "  Kalshi $97.91", "  Polymarket $47.41"]
+        "fees $0.18 · net +$0.32", "", "cash left", "  Kalshi $97.91", "  Polymarket $47.41",
+        "  total $145.32"]
     assert max(len(line) for line in [title, *body.splitlines()]) <= 40
 
 
@@ -430,7 +431,8 @@ async def test_a_failed_cash_read_falls_back_to_an_estimate(tmp_path):
     t.read_cash = broken
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
-    assert sent[0][1].endswith("cash left (estimated)\n  Kalshi $97.91\n  Polymarket $97.41")
+    assert sent[0][1].endswith(
+        "cash left (estimated)\n  Kalshi $97.91\n  Polymarket $97.41\n  total $195.32")
 
 
 async def test_a_slow_cash_read_does_not_hold_up_the_next_trade(tmp_path):
@@ -450,7 +452,7 @@ async def test_a_slow_cash_read_does_not_hold_up_the_next_trade(tmp_path):
     assert not t.tasks and t.alerts and not sent
     gate.set()
     await t.drain()
-    assert sent[0][1].endswith("  Kalshi $1.00\n  Polymarket $2.00")
+    assert "  Kalshi $1.00\n  Polymarket $2.00\n  total $3.00" in sent[0][1]
 
 
 async def test_no_alert_when_nothing_filled(tmp_path):
@@ -484,7 +486,13 @@ async def test_dry_run_spends_virtual_cash_and_expects_no_real_positions(tmp_pat
     assert t.reconciler.expected == {}
     [(title, body)] = sent
     assert title == "MoneyMaker dry-run: 5 ct hedged +$0.32"
-    assert body.endswith("cash left (dry-run, virtual)\n  Kalshi $17.91\n  Polymarket $17.41")
+    # $35.32 cash + $4.68 held in the open trade is the $40 it started with; the trade's
+    # +$0.32 comes back with its $5 payout at settlement.
+    assert body.endswith("cash left (dry-run, virtual)\n  Kalshi $17.91\n  Polymarket $17.41\n"
+                         "  total $35.32 (+$4.68 in trades)\n\nprofit since "
+                         + body.split("profit since ")[1].split("\n")[0]
+                         + "\n  +$0.32 on 1 trade")
+    assert max(len(line) for line in body.splitlines()) <= 40
     assert t.cash() == {K: D("17.91"), P: D("17.41")}
 
 
