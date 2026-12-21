@@ -397,24 +397,82 @@ def live_trader(books, tmp_path, mode="live", **kw):
     return t, db, sent
 
 
-async def test_a_live_trade_is_journaled_tracked_and_announced(tmp_path):
+async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(tmp_path):
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
     t, db, sent = live_trader(books, tmp_path)
+
+    async def read_cash(plan):
+        return {K: D("97.91"), P: D("47.41")}
+
+    t.read_cash = read_cash
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
     [(status,)] = db.execute("SELECT status FROM trades").fetchall()
     assert status == "hedged"
     assert t.reconciler.expected == {(K, "KX"): D(5), (P, "pm"): D(-5)}
-    assert sent and sent[0][0].startswith("MoneyMaker live: hedged +$")
+    [(title, body)] = sent
+    assert title == "MoneyMaker live: hedged +$0.32"
+    assert "Polymarket NO 5 @ 0.500 · Kalshi YES 5 @ 0.400" in body
+    assert body.endswith("cash left: Kalshi $97.91 · Polymarket $47.41")
 
 
-async def test_dry_run_trades_announce_nothing_and_expect_no_positions(tmp_path):
+async def test_a_failed_cash_read_falls_back_to_an_estimate(tmp_path):
+    """Without a fresh read, cash is the last position check's balance minus this trade's
+    spend: Kalshi $100 - $2.09, PM $100 - $2.59."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, sent = live_trader(books, tmp_path)
+
+    async def broken(plan):
+        raise RuntimeError("429")
+
+    t.read_cash = broken
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    assert sent[0][1].endswith("cash left: Kalshi $97.91 · Polymarket $97.41 (estimated)")
+
+
+async def test_a_slow_cash_read_does_not_hold_up_the_next_trade(tmp_path):
+    import asyncio
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, sent = live_trader(books, tmp_path)
+    gate = asyncio.Event()
+
+    async def slow(plan):
+        await gate.wait()
+        return {K: D(1), P: D(2)}
+
+    t.read_cash = slow
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await asyncio.gather(*list(t.tasks))
+    assert not t.tasks and t.alerts and not sent
+    gate.set()
+    await t.drain()
+    assert "cash left: Kalshi $1.00 · Polymarket $2.00" in sent[0][1]
+
+
+async def test_no_alert_when_nothing_filled(tmp_path):
+    """A first leg that does not fill bought nothing, so it is no trade to announce."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, sent = live_trader(books, tmp_path)
+    edge = live_edge(books)
+    books["pm"].replace([(D("0.30"), D(100))], [(D("0.31"), D(100))])  # PM NO now costs 0.70
+    t.on_edge(pair(), edge, T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    [(status,)] = db.execute("SELECT status FROM trades").fetchall()
+    assert status == "no_fill" and not sent
+
+
+async def test_dry_run_trades_alert_with_real_balances_and_expect_no_positions(tmp_path):
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
     t, db, sent = live_trader(books, tmp_path, mode="dry-run")
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
     assert db.execute("SELECT count(*) FROM dry_trades").fetchone()[0] == 1
-    assert t.reconciler.expected == {} and not sent
+    assert t.reconciler.expected == {}
+    [(title, body)] = sent
+    assert title == "MoneyMaker dry-run: hedged +$0.32"
+    assert body.endswith("Polymarket $100.00 (real balances; dry-run spent nothing)")
 
 
 async def test_sizing_uses_the_real_balances(tmp_path):

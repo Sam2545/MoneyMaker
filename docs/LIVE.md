@@ -81,7 +81,7 @@ out why, fix it, delete the file and restart the monitor.
 
 | Alert | When | Urgent |
 |---|---|---|
-| Live trade | Every live trade (not dry-run): status, sizes, net | when it did not end hedged or unfilled |
+| Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the real balances, which nothing changed. The read runs beside trading and never delays the next trade. A first leg that did not fill sends nothing | when it did not end hedged |
 | Halted | Any halt file appears | yes |
 | Positions do not match | Position check halts | yes |
 | Cash is limiting trades | A trade was cut below the book and limits, or refused, by a venue's cash; at most hourly per venue | yes |

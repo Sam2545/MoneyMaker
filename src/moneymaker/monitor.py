@@ -1327,6 +1327,13 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                         record=journal.record,
                         pause=SlowVenuePause(settings.live_max_ack_ms, settings.live_slow_window,
                                              settings.live_slow_pause_s))
+    async def read_cash(plan) -> dict:
+        """Reads both venues' cash after a trade: Kalshi on the shard its market trades on."""
+        k = await kalshi.get_balance(exchange_index=plan.kalshi.market.exchange_index)
+        p = await pm.get_balance()
+        return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
+
+    trader.read_cash = read_cash
     trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),
                                    notify=updates.send, stale_s=settings.live_reconcile_stale_s,
                                    label=label)

@@ -22,7 +22,7 @@ import asyncio
 import json
 import sqlite3
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -528,6 +528,10 @@ class LiveTrader(AutoTrader):
     sent: int = 0
     notify: Notify = lambda *a, **k: None
     record: Callable[[PairPlan, TradeResult], None] | None = None
+    # Reads each venue's cash right after a trade for its alert: Kalshi on the trade's shard.
+    read_cash: Callable[[PairPlan], Awaitable[dict[Venue, Decimal]]] | None = None
+    cash_timeout_s: float = 3.0
+    alerts: set[asyncio.Task] = field(default_factory=set)
 
     @property
     def label(self) -> str:
@@ -558,12 +562,45 @@ class LiveTrader(AutoTrader):
         if self.mode == "live" and self.reconciler is not None:
             self.reconciler.add(result.summary() | {"plan": {
                 "kalshi": [plan.kalshi.side.value], "pm": [plan.pm.side.value]}}, plan, now)
-        if self.mode == "live":
-            self.notify(*trade_message(plan, result), urgent=result.status not in
-                        ("hedged", "no_fill"), tags="money_with_wings")
+        if result.leg1.contracts > 0:
+            task = asyncio.get_running_loop().create_task(self.announce(plan, result))
+            self.alerts.add(task)
+            task.add_done_callback(self.alerts.discard)
         if self.trade_cap and self.sent >= self.trade_cap:
             self.executor.risk.halt(f"trade cap reached: {self.sent} {self.mode} trades since "
                                     "start; review them, then remove the HALT file")
+
+    async def announce(self, plan: PairPlan, result: TradeResult) -> None:
+        """Sends the trade's alert with each venue's cash left, read fresh from the venues, or
+        estimated from the last position check minus this trade's spend when the read fails.
+
+        It runs beside trading, so the next trade never waits for these reads.
+        """
+        cash, note = None, ""
+        if self.read_cash is not None:
+            try:
+                cash = await asyncio.wait_for(self.read_cash(plan), self.cash_timeout_s)
+            except Exception as exc:
+                log.warning("live.cash_read_failed", error=repr(exc)[:200])
+        if cash is None and self.reconciler is not None and self.reconciler.readings:
+            cash = {v: r.spendable for v, r in self.reconciler.readings.items()}
+            if self.mode == "live":
+                for venue, spent in spend_by_venue(result).items():
+                    cash[venue] = cash.get(venue, ZERO) - spent
+            note = " (estimated)"
+        if self.mode != "live":
+            note = " (real balances; dry-run spent nothing)"
+        try:
+            title, body = trade_message(plan, result, cash, note, self.label)
+            self.notify(title, body, urgent=result.status != "hedged", tags="money_with_wings")
+        except Exception as exc:
+            log.warning("live.trade_alert_failed", error=repr(exc)[:200])
+
+    async def drain(self) -> None:
+        """Waits for trades in flight, then for their alerts."""
+        await super().drain()
+        if self.alerts:
+            await asyncio.gather(*list(self.alerts), return_exceptions=True)
 
     def gate(self, base: Callable[[], str | None]) -> Callable[[], str | None]:
         """Returns the feed gate plus reconciliation and the slow-venue pause."""
@@ -595,16 +632,47 @@ class LiveTrader(AutoTrader):
             await asyncio.sleep(every_s)
 
 
-def trade_message(plan: PairPlan, result: TradeResult) -> tuple[str, str]:
-    """Returns the phone alert for one live trade."""
+def spend_by_venue(result: TradeResult) -> dict[Venue, Decimal]:
+    """Returns the cash a trade took from each venue: legs with fees, less any unwind proceeds."""
+    first = result.first or Venue.POLYMARKET_US
+    second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
+    return {first: result.leg1.cost + result.leg1.fees - (result.unwound.cost
+                                                          - result.unwound.fees),
+            second: result.leg2.cost + result.leg2.fees}
+
+
+def trade_message(plan: PairPlan, result: TradeResult,
+                  cash: dict[Venue, Decimal] | None = None, cash_note: str = "",
+                  label: str = "") -> tuple[str, str]:
+    """Returns the phone alert for one trade: what filled at what price, net, and each venue's
+    cash left."""
     net = result.locked_net - result.realized_loss
-    title = {"hedged": f"MoneyMaker live: hedged {'+' if net >= 0 else '-'}${abs(net):.2f}",
-             "no_fill": "MoneyMaker live: first leg did not fill"}.get(
-        result.status, f"MoneyMaker live: {result.status}")
-    body = (f"{plan.label} · {plan.kalshi.market.venue_market_id}\n"
-            f"planned {plan.contracts:g} ct, expected ${plan.expected_net:.2f}\n"
-            f"filled PM {result.leg1.contracts:g} / Kalshi {result.leg2.contracts:g}"
-            f" / unwound {result.unwound.contracts:g}")
+    money = f"{'+' if net >= 0 else '-'}${abs(net):.2f}"
+    name = f"MoneyMaker{label or ' live'}"
+    title = (f"{name}: hedged {money}" if result.status == "hedged"
+             else f"{name}: {result.status.replace('_', ' ')} {money}")
+    first = result.first or Venue.POLYMARKET_US
+    legs = {first: result.leg1,
+            Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US: result.leg2}
+
+    def leg(venue: Venue) -> str:
+        f = legs[venue]
+        side = plan.leg(venue).side.value.upper()
+        if f.contracts == 0:
+            return f"{VENUE_NAME[venue]} {side} none"
+        return f"{VENUE_NAME[venue]} {side} {f.contracts:g} @ {f.cost / f.contracts:.3f}"
+
+    fees = result.leg1.fees + result.leg2.fees + result.unwound.fees
+    lines = [f"{plan.label} · {plan.kalshi.market.venue_market_id}",
+             f"{leg(Venue.POLYMARKET_US)} · {leg(Venue.KALSHI)}",
+             f"planned {plan.contracts:g}, expected ${plan.expected_net:.2f} · fees ${fees:.2f}"
+             f" · net {money}"]
+    if result.unwound.contracts:
+        lines.append(f"unwound {result.unwound.contracts:g} on {VENUE_NAME[first]}")
     if result.reason:
-        body += f"\n{result.reason[:200]}"
-    return title, body
+        lines.append(result.reason[:200])
+    if cash:
+        lines.append("cash left: " + " · ".join(
+            f"{VENUE_NAME[v]} ${cash[v]:,.2f}" for v in (Venue.KALSHI, Venue.POLYMARKET_US)
+            if v in cash) + cash_note)
+    return title, "\n".join(lines)
