@@ -98,10 +98,14 @@ async def fetch_markets(
     pm: PolymarketUSClient,
     *,
     only_series: Collection[str] | None = None,
+    include: str | None = None,
 ) -> tuple[list[Market], list[Market], FeeModel]:
     """Fetches open markets in scope from both venues and builds the Kalshi fee model.
 
-    With only_series, only those in-scope Kalshi series are fetched.
+    With only_series, only those in-scope Kalshi series are fetched. With include, only the
+    series whose ticker or title matches the regex are fetched, so a monitor narrowed to a few
+    markets does not download and parse thousands it would filter out; when no series matches
+    (an include written against market ids or titles alone), every series is fetched as before.
     """
     pm_categories, kalshi_categories = SCOPES[scope]
     # Only the scope's categories: the full series list holds the event loop ~200 ms to decode.
@@ -117,6 +121,16 @@ async def fetch_markets(
         if s.get("category") in kalshi_categories
         and (only_series is None or s["ticker"] in only_series)
     ]
+    if include:
+        pattern = re.compile(include, re.IGNORECASE)
+        by_ticker = {s["ticker"]: s for s in series}
+        narrowed = [t for t in tickers
+                    if pattern.search(f"{t} {by_ticker[t].get('title') or ''}")]
+        if narrowed:
+            tickers = narrowed
+        else:
+            log.warning("fetch_markets.include_matches_no_series", include=include,
+                        series=len(tickers))
     sem = asyncio.Semaphore(8)
 
     async def one(t: str) -> list[Market]:

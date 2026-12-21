@@ -343,7 +343,8 @@ class TemplateMatcher:
         log.info("templates.fetching", scope=self.scope, full=full,
                  series=None if full else len(self.series))
         k_markets, p_markets, fee_model = await fetch_markets(
-            self.scope, kalshi, pm, only_series=None if full else self.series
+            self.scope, kalshi, pm, only_series=None if full else self.series,
+            include=self.include,
         )
         if full:
             self.last_full = started
