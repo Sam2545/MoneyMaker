@@ -68,6 +68,11 @@ class Settings(BaseSettings):
     # trades over live_drain_days) lasts fewer than live_balance_alert_days.
     live_balance_alert_days: float = 5.0
     live_drain_days: float = 3.0
+    # Dry-run keeps virtual cash per venue: these starting amounts (or the real balances when
+    # unset), minus what its trades spent, plus unwind proceeds and settlement payouts, so cash
+    # runs out on one side as it would live. Set them to try a funding plan before depositing.
+    dry_run_kalshi_cash: Decimal | None = None
+    dry_run_pm_cash: Decimal | None = None
     paper_pm_latency_ms: float = 200.0
     paper_kalshi_latency_ms: float = 100.0
     # sampled: each simulated order waits a random placement time from the last few hours of

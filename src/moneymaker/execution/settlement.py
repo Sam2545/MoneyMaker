@@ -283,3 +283,36 @@ def venue_flows(db: sqlite3.Connection, trades: str, since: datetime
             flows[venue] += amount
     first = datetime.fromisoformat(rows[0][0]) if rows else None
     return flows, first, len(rows)
+
+
+def cash_moved(db: sqlite3.Connection, trades: str, since: datetime
+               ) -> tuple[dict[Venue, Decimal], dict[Venue, Decimal]]:
+    """Returns, for the trades journal's trades started at or after since, the cash they moved
+    on each venue so far and the cost of what they still hold unsettled on each venue.
+
+    Cash moved is each trade's leg costs and fees out and unwind proceeds in, plus, once its
+    markets have settled, the payout on the venue whose side won: what a real account would
+    show. Dry-run adds it to the real starting balances to get its virtual cash.
+    """
+    settled = settle_table(trades)
+    from moneymaker.execution.journal import SCHEMA as JOURNAL_SCHEMA
+
+    db.executescript(SETTLE_SCHEMA.format(table=settled))
+    db.executescript(JOURNAL_SCHEMA.format(table=trades))
+    rows = db.execute(
+        f"SELECT t.detail, s.trade_id, s.kalshi_result, s.pm_result FROM {trades} t "
+        f"LEFT JOIN {settled} s ON s.trade_id = t.id "
+        f"WHERE t.started_at >= ? AND t.status != 'refused'",
+        (since.isoformat(timespec="milliseconds"),)).fetchall()
+    moved = {Venue.KALSHI: ZERO, Venue.POLYMARKET_US: ZERO}
+    held = {Venue.KALSHI: ZERO, Venue.POLYMARKET_US: ZERO}
+    for detail, settled_id, kr, pr in rows:
+        d = json.loads(detail)
+        if "leg1" not in d:
+            continue
+        cash = venue_cash(d, kr, pr) if settled_id is not None else venue_cash(d, None, None)
+        for venue, amount in cash.items():
+            moved[venue] += amount
+            if settled_id is None:
+                held[venue] -= amount
+    return moved, held

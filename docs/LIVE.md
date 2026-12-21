@@ -47,6 +47,20 @@ The monitor refuses to start in `live` without `LIVE_TRADING=true`, `FEES_VERIFI
 `PM_SHORT_PRICE_VERIFIED=true`, both venues' keys and `NTFY_TOPIC`. It refuses `dry-run` with
 `LIVE_TRADING=true`, so a dry-run can never send.
 
+### Dry-run cash
+
+Dry-run spends nothing real, so it keeps **virtual cash** per venue to behave as live would when money
+runs out on one side. Each venue starts at `DRY_RUN_KALSHI_CASH` / `DRY_RUN_PM_CASH`, or at the real
+balance when those are unset. Every dry-run trade takes its legs' cost and fees from it as soon as it
+fills, and adds back anything it unwound. When the markets settle, the venue whose side won is credited
+$1 per contract, at the monitor's settlement run, within minutes of close. Sizing, the cash alerts, the
+status line and each trade alert's "cash left" all use the virtual cash. Positions stay tied up until
+settlement and Kalshi drains the way it would live, so a dry-run long enough, or sized large enough,
+runs a venue dry: trades get cut, then refused, and the urgent cash alert fires.
+
+Real balance changes, such as your deposits, still flow in when the starting amounts are unset. A
+monitor restart starts the virtual cash again from the start amounts or the real balances.
+
 ## 4. Safety
 
 - **One trade at a time.** An edge that arrives while a live trade is in flight is skipped, and its
@@ -63,7 +77,7 @@ The monitor refuses to start in `live` without `LIVE_TRADING=true`, `FEES_VERIFI
   what it holds from the last 6 hours of its journal. No trades start until the first check has
   passed, or while the last one is older than `LIVE_RECONCILE_STALE_S` (120 s). A check that
   overlaps a trade is thrown away.
-- **Balances.** Sizing uses the position check's balance reads: Kalshi cash on the shard the
+- **Balances.** In live, sizing uses the position check's balance reads (in dry-run, the virtual cash): Kalshi cash on the shard the
   watched markets trade on (the least-funded one if several), PM buying power, minus reservations
   and the 10% buffer.
 - **Slow-venue pause.** No entries for `LIVE_SLOW_PAUSE_S` (300 s) after a venue's last
@@ -81,7 +95,7 @@ out why, fix it, delete the file and restart the monitor.
 
 | Alert | When | Urgent |
 |---|---|---|
-| Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the real balances, which nothing changed. The read runs beside trading and never delays the next trade. A first leg that did not fill sends nothing | when it did not end hedged |
+| Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the virtual cash. The read runs beside trading and never delays the next trade. A first leg that did not fill sends nothing | when it did not end hedged |
 | Halted | Any halt file appears | yes |
 | Positions do not match | Position check halts | yes |
 | Cash is limiting trades | A trade was cut below the book and limits, or refused, by a venue's cash; at most hourly per venue | yes |

@@ -532,23 +532,62 @@ class LiveTrader(AutoTrader):
     read_cash: Callable[[PairPlan], Awaitable[dict[Venue, Decimal]]] | None = None
     cash_timeout_s: float = 3.0
     alerts: set[asyncio.Task] = field(default_factory=set)
+    # Dry-run's virtual cash (docs/LIVE.md): starting cash per venue (None: the real balance),
+    # and the cash its trades since cash_since moved and the cost they still hold, from db.
+    start_cash: dict[Venue, Decimal | None] = field(default_factory=dict)
+    cash_db: sqlite3.Connection | None = None
+    cash_table: str = "dry_trades"
+    cash_since: datetime | None = None
+    moved: dict[Venue, Decimal] = field(default_factory=dict)
+    held: dict[Venue, Decimal] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
         """Returns the alert title tag: empty when live, " dry-run" otherwise."""
         return "" if self.mode == "live" else " dry-run"
 
+    @property
+    def virtual(self) -> bool:
+        """Returns True when cash is virtual: dry-run, which spends nothing real."""
+        return self.mode != "live"
+
+    def recount(self) -> None:
+        """Recomputes the cash dry-run trades moved and still hold, from the journal and its
+        settlements. Called after each trade and each settlement run."""
+        if not self.virtual or self.cash_db is None or self.cash_since is None:
+            return
+        from moneymaker.execution.settlement import cash_moved
+
+        self.moved, self.held = cash_moved(self.cash_db, self.cash_table, self.cash_since)
+
+    def cash(self) -> dict[Venue, Decimal]:
+        """Returns each venue's cash: the latest real read when live; in dry-run, the starting
+        cash (or real read) plus what dry-run trades moved."""
+        readings = self.reconciler.readings if self.reconciler is not None else {}
+        out = {}
+        for venue, r in readings.items():
+            base = r.spendable
+            if self.virtual:
+                if self.start_cash.get(venue) is not None:
+                    base = self.start_cash[venue]
+                base += self.moved.get(venue, ZERO)
+            out[venue] = base
+        return out
+
     def refresh_treasury(self, now: datetime) -> None:
-        """Loads the reconciler's latest real balance reads into the treasury; in dry-run the
-        simulator also frees positions in closed markets."""
+        """Loads cash into the treasury: the reconciler's latest real reads when live, and in
+        dry-run the virtual cash, which already counts every journaled trade, so no
+        reservation needs to outlive it."""
         for s in self.sim.values():
             s.release_closed(now)
         if self.reconciler is None:
             return
+        cash = self.cash()
         for venue, r in self.reconciler.readings.items():
-            self.executor.treasury.snapshot(venue, spendable=r.spendable,
-                                            positions_value=r.positions_value,
-                                            exposure=r.positions_value, started_at=r.started_at)
+            value = r.positions_value + (self.held.get(venue, ZERO) if self.virtual else ZERO)
+            self.executor.treasury.snapshot(
+                venue, spendable=cash[venue], positions_value=value, exposure=value,
+                started_at=now if self.virtual else r.started_at)
 
     def journal(self, plan: PairPlan, result: TradeResult) -> None:
         """Journals a trade, then tracks its positions, round trips, the trade cap and alerts."""
@@ -556,6 +595,7 @@ class LiveTrader(AutoTrader):
             self.record(plan, result)
         if result.status == "refused":
             return
+        self.recount()
         now = datetime.now(UTC)
         self.sent += 1
         self.pause.note(plan, result, now)
@@ -577,7 +617,10 @@ class LiveTrader(AutoTrader):
         It runs beside trading, so the next trade never waits for these reads.
         """
         cash, note = None, ""
-        if self.read_cash is not None:
+        if self.virtual:
+            self.refresh_treasury(datetime.now(UTC))
+            cash, note = self.cash(), " (dry-run, virtual)"
+        elif self.read_cash is not None:
             try:
                 cash = await asyncio.wait_for(self.read_cash(plan), self.cash_timeout_s)
             except Exception as exc:
@@ -588,8 +631,6 @@ class LiveTrader(AutoTrader):
                 for venue, spent in spend_by_venue(result).items():
                     cash[venue] = cash.get(venue, ZERO) - spent
             note = " (estimated)"
-        if self.mode != "live":
-            note = " (real balances; dry-run spent nothing)"
         try:
             title, body = trade_message(plan, result, cash, note, self.label)
             self.notify(title, body, urgent=result.status != "hedged", tags="money_with_wings")

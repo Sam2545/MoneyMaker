@@ -463,16 +463,67 @@ async def test_no_alert_when_nothing_filled(tmp_path):
     assert status == "no_fill" and not sent
 
 
-async def test_dry_run_trades_alert_with_real_balances_and_expect_no_positions(tmp_path):
+def dry_trader(books, tmp_path, kalshi_cash, pm_cash, **kw):
+    """Returns a dry-run trader with virtual cash starting at the given amounts."""
+    t, db, sent = live_trader(books, tmp_path, mode="dry-run", **kw)
+    t.cash_db, t.cash_table, t.cash_since = db, "dry_trades", T0 - timedelta(hours=1)
+    t.start_cash = {K: D(kalshi_cash), P: D(pm_cash)}
+    return t, db, sent
+
+
+async def test_dry_run_spends_virtual_cash_and_expects_no_real_positions(tmp_path):
+    """A dry-run trade takes its legs' cost from the virtual cash at once: Kalshi
+    $20 - $2.09, PM $20 - $2.59."""
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
-    t, db, sent = live_trader(books, tmp_path, mode="dry-run")
+    t, db, sent = dry_trader(books, tmp_path, 20, 20)
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
     assert db.execute("SELECT count(*) FROM dry_trades").fetchone()[0] == 1
     assert t.reconciler.expected == {}
     [(title, body)] = sent
     assert title == "MoneyMaker dry-run: 5 contracts hedged +$0.32"
-    assert body.endswith("Polymarket $100.00 (real balances; dry-run spent nothing)")
+    assert body.endswith("cash left: Kalshi $17.91 · Polymarket $17.41 (dry-run, virtual)")
+    assert t.cash() == {K: D("17.91"), P: D("17.41")}
+
+
+async def test_dry_run_settlement_pays_the_winning_venue(tmp_path):
+    """When the markets settle NO, the PM NO leg pays $5 on PM and the Kalshi YES leg nothing,
+    so the cash moves toward PM as it would in real accounts."""
+    from moneymaker.execution.settlement import SETTLE_SCHEMA
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, _ = dry_trader(books, tmp_path, 20, 20)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    assert t.held == {K: D("2.09"), P: D("2.59")}
+    db.executescript(SETTLE_SCHEMA.format(table="dry_trade_settlements"))
+    db.execute("INSERT INTO dry_trade_settlements VALUES (1, 'no', 'no', 5, 0.32, 'x')")
+    t.recount()
+    assert t.cash() == {K: D("17.91"), P: D("22.41")}
+    assert t.held == {K: D(0), P: D(0)}
+
+
+async def test_dry_run_runs_out_of_kalshi_cash_and_says_so(tmp_path):
+    """With $3 virtual on Kalshi and nothing settling, trades shrink, then stop, and the phone
+    gets the urgent cash alert, as it would live."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, sent = dry_trader(books, tmp_path, 3, 100)
+    t.watch = BalanceWatch(db, "dry_trades", t.executor.treasury, D(10),
+                           notify=lambda *a, **k: sent.append(a), label=" dry-run")
+    t.on_sizing = t.sizing_hook
+    for i in range(4):
+        t.on_edge(pair(), live_edge(books), T0 + timedelta(minutes=i),
+                  T0 + timedelta(minutes=i, seconds=1))
+        await t.drain()
+    sizes = [r[0] for r in db.execute("SELECT planned FROM dry_trades ORDER BY id")]
+    statuses = [r[0] for r in db.execute("SELECT status FROM dry_trades ORDER BY id")]
+    # $2.69 usable after the buffer fits one full trade ($2.09 on Kalshi), then one contract,
+    # then nothing.
+    assert sizes[:2] == [5.0, 1.0] and statuses == ["hedged", "hedged", "refused", "refused"]
+    assert "cash_kalshi" in db.execute(
+        "SELECT reason FROM dry_trades ORDER BY id DESC").fetchone()[0]
+    assert t.cash()[K] < D(1)
+    assert any("Kalshi cash is limiting trades" in a[0] for a in sent)
 
 
 async def test_sizing_uses_the_real_balances(tmp_path):
