@@ -1355,9 +1355,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
 
     trader.read_cash = read_cash
-    trader.cash_db, trader.cash_table = store.db, table
     if not live:
-        trader.cash_since = trader.profit_since = now
+        trader.cash_db, trader.cash_table, trader.cash_since = store.db, table, now
         trader.start_cash = {Venue.KALSHI: settings.dry_run_kalshi_cash,
                              Venue.POLYMARKET_US: settings.dry_run_pm_cash}
     trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),
@@ -1728,8 +1727,7 @@ async def run_monitor(
                     for v, s in live.sim.items():
                         s.latency_s = paper.sim[v].latency_s
                         s.latency_samples_s = paper.sim[v].latency_samples_s
-                if live.watch is not None:
-                    monitor.live_lines = live.watch.lines(datetime.now(UTC))
+                monitor.live_lines = live.status_lines(datetime.now(UTC))
             except Exception as exc:
                 log.warning("monitor.live_refresh_failed", error=repr(exc)[:300])
         try:
