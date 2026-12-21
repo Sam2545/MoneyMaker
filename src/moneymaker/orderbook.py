@@ -121,6 +121,19 @@ class OrderBook:
         self._bid = self._ask = UNKNOWN
         self._touch(exchange_ts)
 
+    def take(self, other: OrderBook) -> None:
+        """Replaces this book with other's levels by taking them over, not copying them,
+        and leaves other cleared and unsynced until its next snapshot.
+
+        other's levels hold no empty sizes already (it was filled by replace), so this
+        equals replace(other's levels) without building and filtering both sides again.
+        """
+        bids, asks = other.yes_bids, other.yes_asks
+        other.yes_bids, other.yes_asks = {}, {}
+        other.invalidate()
+        self.replace((), (), seq=other.seq, exchange_ts=other.exchange_ts)
+        self.yes_bids, self.yes_asks = bids, asks
+
     def check_seq(self, seq: int | None) -> None:
         """Raises SequenceGap when seq does not directly follow the last applied seq."""
         if seq is None or self.seq is None:

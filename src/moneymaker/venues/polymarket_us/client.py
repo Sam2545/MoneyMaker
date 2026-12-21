@@ -187,6 +187,27 @@ def apply_market_data(book: OrderBook, md: dict[str, Any]) -> None:
     book.exchange_ns = _ns(md.get("transactTime"))
 
 
+def read_market_data(
+    books: dict[str, OrderBook], md: dict[str, Any],
+    skip: Callable[[str, str | None], bool] | None = None,
+) -> OrderBook | None:
+    """Applies a marketData payload to its market's book and returns the book, or None for a
+    market not in books or a state skip(slug, transactTime) says is already known.
+
+    Every payload is a full snapshot, so a skipped one leaves nothing behind: the next one
+    replaces the whole book. Skipping before the levels are decoded saves that work for
+    the states another connection already delivered.
+    """
+    slug = md.get("marketSlug", "")
+    book = books.get(slug)
+    if book is None:
+        return None
+    if skip is not None and skip(slug, md.get("transactTime")):
+        return None
+    apply_market_data(book, md)
+    return book
+
+
 def is_stale(current: OrderBook, incoming: OrderBook) -> bool:
     """Returns True when incoming holds no state newer than current: the same transactTime
     (PM resends a state unchanged on every socket) or an older one.
@@ -693,13 +714,25 @@ class PolymarketUSClient:
                 for book in shared.values():
                     book.invalidate()
 
+        def known(slug: str, transact: str | None) -> bool:
+            """Returns True, and counts a drop, when the shared book already holds the state
+            stamped transact or a newer one: what is_stale would say after decoding it."""
+            out = shared.get(slug)
+            if out is None or not out.synced or out.exchange_ns is None:
+                return False
+            ns = _ns(transact)
+            if ns is None or ns > out.exchange_ns:
+                return False
+            self.ws_dropped += 1
+            return True
+
         async def pump(conn: int) -> None:
             """Applies one connection's newer states to the shared books and queues them."""
             try:
                 if conn:
                     await asyncio.sleep(conn * stagger)
                 source = self._stream_ws(venue_market_ids, conn=conn,
-                                         on_state=lambda u: on_state(conn, u))
+                                         on_state=lambda u: on_state(conn, u), skip=known)
                 async with contextlib.aclosing(source) as stream:
                     async for book in stream:
                         out = shared.get(book.venue_market_id)
@@ -708,8 +741,9 @@ class PolymarketUSClient:
                         if is_stale(out, book):
                             self.ws_dropped += 1
                             continue
-                        out.replace(book.yes_bids.items(), book.yes_asks.items(),
-                                    exchange_ts=book.exchange_ts)
+                        # The connection's book is refilled whole by its next snapshot,
+                        # so the shared book can take its levels instead of copying them.
+                        out.take(book)
                         out.exchange_ns = book.exchange_ns
                         self.ws_first[conn] += 1
                         queue.put_nowait(out)
@@ -747,10 +781,12 @@ class PolymarketUSClient:
     async def _stream_ws(
         self, venue_market_ids: Sequence[str], *, conn: int = 0,
         on_state: Callable[[bool], None] | None = None,
+        skip: Callable[[str, str | None], bool] | None = None,
     ) -> AsyncIterator[OrderBook]:
         """Subscribes to market data and yields each book on every full snapshot.
         Reconnects with backoff on disconnect or heartbeat timeout. on_state hears True once
-        subscribed and False on each disconnect; conn only labels the log lines.
+        subscribed and False on each disconnect; conn only labels the log lines. A snapshot
+        skip(slug, transactTime) returns True for is passed over without being decoded.
         """
         assert self.signer is not None
         books = {slug: OrderBook(self.venue, slug) for slug in venue_market_ids}
@@ -795,11 +831,9 @@ class PolymarketUSClient:
                             md = msg.get("marketData")
                             if not md:
                                 continue
-                            book = books.get(md.get("marketSlug", ""))
-                            if book is None:
-                                continue
-                            apply_market_data(book, md)
-                            yield book
+                            book = read_market_data(books, md, skip)
+                            if book is not None:
+                                yield book
             except (OSError, TimeoutError, websockets.WebSocketException) as exc:
                 delay = backoff_delay(attempt, cap=self.settings.reconnect_max_backoff_s)
                 log.warning("polymarket_us.ws_reconnect", error=repr(exc), delay=round(delay, 2),
