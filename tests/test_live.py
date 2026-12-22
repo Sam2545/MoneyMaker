@@ -969,3 +969,36 @@ async def test_a_hedged_trade_settled_at_the_window_end_does_not_halt(tmp_path):
     clock[0] = end + timedelta(seconds=90)  # both venues have settled and hold nothing
     assert await r.check() == [] and await r.check() == []
     assert not r.risk.halted() and not sent
+
+
+async def test_a_trade_just_before_close_does_not_halt_when_the_venue_clears_it(tmp_path):
+    """The second 2026-12-22 halt: a trade hedged 8 s before close, and Kalshi showed 0 held
+    8 s after close. Positions are compared only until close, so it does not halt."""
+    from types import SimpleNamespace
+
+    from moneymaker.execution.executor import LegPlan
+    from moneymaker.execution.live import watched_closes
+
+    end = NOW + timedelta(seconds=8)
+    km = KM.model_copy(update={"close_time": end})
+    pm = PM.model_copy(update={"close_time": end + timedelta(minutes=30)})
+    plan = PairPlan(LegPlan(km, Side.NO, D("0.11")), LegPlan(pm, Side.YES, D("0.87")),
+                    "K-NO + PM-YES", D(1), D("0.003"), "auto_approved", 0.15, NOW)
+    clock = [NOW]
+    r, sent = reconciler(tmp_path, clock=lambda: clock[0],
+                         p=FakeClient(P, positions=[pos(P, pm.venue_market_id, 1)]),
+                         scope=watched_closes([SimpleNamespace(kalshi=km, pm=pm)]))
+    r.add(detail("no", "yes", "1", "1"), plan, NOW)
+    clock[0] = end + timedelta(seconds=8)  # Kalshi has cleared its leg; PM still shows its
+    assert await r.check() == [] and await r.check() == []
+    assert not r.risk.halted() and not sent
+
+
+async def test_positions_are_still_compared_right_up_to_close(tmp_path):
+    """A difference before close still halts."""
+    end = NOW + timedelta(seconds=10)
+    r, _ = reconciler(tmp_path, k=FakeClient(K), scope={(K, "KX"): end})
+    r.expected = {(K, "KX"): D(-1)}
+    await r.check()
+    await r.check()
+    assert "venue holds 0, bot expects -1" in r.risk.halted()
