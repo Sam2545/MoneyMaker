@@ -61,8 +61,11 @@ status line and each trade alert's "cash left" all use the virtual cash. Positio
 settlement and Kalshi drains the way it would live, so a dry-run long enough, or sized large enough,
 runs a venue dry: trades get cut, then refused, and the urgent cash alert fires.
 
-Real balance changes, such as your deposits, still flow in when the starting amounts are unset. A
-monitor restart starts the virtual cash again from the start amounts or the real balances.
+Real balance changes, such as your deposits, still flow in when the starting amounts are unset.
+With `DRY_RUN_SINCE` set (an ISO time, UTC if no zone is given), the virtual cash carries across
+restarts: each start replays every dry-run trade and settlement since that time onto the start
+amounts. Without it, a monitor restart starts the virtual cash again from the start amounts or the
+real balances.
 
 ## 4. Safety
 
