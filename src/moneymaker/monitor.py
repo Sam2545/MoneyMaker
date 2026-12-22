@@ -1343,38 +1343,44 @@ def cost_fields(monitor: Monitor, updates: int, cpu_s: float) -> dict[str, float
 
 def apply_probed_latency(monitor: Monitor, trader, db, now: datetime,
                          sampled: bool = True) -> None:
-    """Sets each simulated venue's delay from its newest latency probe, if one is recent, and,
-    when sampled, the recent placement times its orders draw their delays from.
+    """Sets each simulated venue's order delay from the live bot's real orders and the
+    latency probes (latency_probe.paper_delays): the median delay and, when sampled, the times
+    its orders draw from.
 
-    Venues without a probe in the last few hours keep their current delay, which starts at the
-    PAPER_PM_LATENCY_MS / PAPER_KALSHI_LATENCY_MS settings.
+    Paper delays follow real IOC buys: once there are enough live round trips paper draws from
+    them; before that from recent probe times plus the measured gap between live orders and
+    probes. Venues without a recent probe or live orders keep their current delay, which starts
+    at the PAPER_PM_LATENCY_MS / PAPER_KALSHI_LATENCY_MS settings.
     """
-    from moneymaker.latency_probe import latest_paper_ms, recent_samples_ms
+    from moneymaker.latency_probe import latest_paper_ms, paper_delays
 
     try:
         probed = latest_paper_ms(db, now)
-        samples = recent_samples_ms(db, now) if sampled else {}
+        delays = paper_delays(db, now)
     except Exception as exc:
         log.warning("monitor.latency_probe_read_failed", error=repr(exc)[:300])
         return
     for venue, sim in trader.sim.items():
-        drawn = tuple(ms / 1000 for ms in samples.get(venue, ()))
+        d = delays.get(venue)
+        if d is None:
+            continue
+        drawn = tuple(ms / 1000 for ms in d.samples_ms) if sampled else ()
         if drawn != sim.latency_samples_s:
             if drawn:
                 ms = sorted(x * 1000 for x in drawn)
                 log.info("monitor.paper_latency_samples", venue=venue.value, n=len(ms),
                          p50=round(ms[len(ms) // 2], 1), p90=round(ms[len(ms) * 9 // 10], 1),
-                         max=round(ms[-1], 1))
+                         max=round(ms[-1], 1), source=d.source, gap_ms=d.gap_ms,
+                         live_orders=d.live_n)
             sim.latency_samples_s = drawn
+        if d.median_ms is not None and sim.latency_s != d.median_ms / 1000:
+            log.info("monitor.paper_latency", venue=venue.value,
+                     old_ms=round(sim.latency_s * 1000), new_ms=d.median_ms, source=d.source,
+                     gap_ms=d.gap_ms, live_orders=d.live_n)
+            sim.latency_s = d.median_ms / 1000
+            monitor.paper_latency_ms[venue] = d.median_ms
     monitor.paper_latency_sampled = bool(trader.sim) and all(
         sim.latency_samples_s for sim in trader.sim.values())
-    for venue, (ms, _) in probed.items():
-        sim = trader.sim.get(venue)
-        if sim is not None and sim.latency_s != ms / 1000:
-            log.info("monitor.paper_latency", venue=venue.value,
-                     old_ms=round(sim.latency_s * 1000), new_ms=ms)
-            sim.latency_s = ms / 1000
-            monitor.paper_latency_ms[venue] = ms
     monitor.paper_latency_probed = min((at for _, at in probed.values()), default=None)
 
 

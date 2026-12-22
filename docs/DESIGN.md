@@ -427,7 +427,9 @@ rejected, or unknown (our request timed out, or the connection dropped before a 
   doing anything else, and counts its full size as unhedged until it does. Kalshi orders carry
   our `client_order_id`, so it looks that up. PM US orders have no client order id, so it reads
   the market's open orders, then its recent trade activity (each trade's own execution carries
-  the order id) and the position change, and also watches the private WebSocket. Only one
+  the order id) and the position change. (PM US has a private order WebSocket,
+  `wss://api.polymarket.us/v1/ws/private`, that the bot does not use yet; measured 2026-12-22, it
+  delivers a fill about 4 ms before the synchronous reply.) Only one
   order per PM market may be in flight at a time, so the match is unambiguous.
 - **First leg rejected or unfilled:** no position exists, so the trade is dropped. This is the
   cheap failure, which is why the leg more likely to be rejected goes first: PM US while its
