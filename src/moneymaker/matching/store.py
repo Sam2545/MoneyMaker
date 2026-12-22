@@ -377,7 +377,7 @@ def opportunities_between(db: sqlite3.Connection, start: str, end: str) -> list[
     """Returns episodes whose ISO start time is in [start, end), oldest first."""
     rows = db.execute(
         "SELECT * FROM opportunities WHERE started_at >= ? AND started_at < ? "
-        "ORDER BY started_at",
+        "ORDER BY started_at, id",
         (start, end),
     )
     return [dict(r) for r in rows]

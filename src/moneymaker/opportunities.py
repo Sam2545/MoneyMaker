@@ -368,10 +368,11 @@ def group_counts(
 
 def summarize(
     rows: Iterable[dict[str, Any]], *, start: str, end: str, merge_gap_s: float = MERGE_GAP_S,
-    min_seconds: float = MIN_SECONDS,
+    min_seconds: float = MIN_SECONDS, timing_parts: Iterable[TimingPart] | None = None,
 ) -> dict[str, Any]:
     """Aggregates raw episode rows by max-net dollars, plus merged_* and filtered_* views of
-    episodes merged across gaps up to merge_gap_s and kept when lasting at least min_seconds."""
+    episodes merged across gaps up to merge_gap_s and kept when lasting at least min_seconds.
+    timing_parts, when given, are the rows' row_timing() results in order (see timing)."""
     rows = list(rows)
     nets = [r["max_net"] for r in rows]
     groups: dict[str, dict[str, dict[str, float]]] = {"asset": {}, "template": {}}
@@ -407,7 +408,7 @@ def summarize(
         "filtered_by_template": group_counts(merged, kept, "template"),
         "filtered_top": sorted(kept, key=lambda r: r["max_net"], reverse=True)[:TOP_N],
         "filtered_longest": sorted(kept, key=lambda r: r["duration_s"], reverse=True)[:LONGEST_N],
-        "timing": timing(rows),
+        "timing": timing(rows, timing_parts),
     }
 
 
@@ -417,7 +418,31 @@ def percentile(values: list[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, max(0, round(q * (len(ordered) - 1))))]
 
 
-def timing(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+TimingPart = tuple[tuple[tuple[str, float], ...], float | None, bool, float]
+"""One episode's share of timing(): its (leg, feed delay ms) pairs, its exchange window in
+seconds (None when untimed), whether a cross-venue close never had both prices live, and its
+max net."""
+
+
+def row_timing(r: dict[str, Any]) -> TimingPart:
+    """Returns one raw episode's share of timing(), parsing its timestamps once."""
+    delays = tuple(
+        (leg, (parse_iso(recv) - parse_iso(exch)).total_seconds() * 1000)
+        for leg, exch, recv in (
+            (r.get("open_leg"), r.get("open_exchange_at"), r.get("open_received_at")),
+            (r.get("close_leg"), r.get("close_exchange_at"), r.get("close_received_at")),
+        )
+        if leg and exch and recv
+    )
+    if not (r.get("open_exchange_at") and r.get("close_exchange_at") and r.get("close_leg")):
+        return delays, None, False, r["max_net"]
+    window = (parse_iso(r["close_exchange_at"])
+              - parse_iso(r["open_exchange_at"])).total_seconds()
+    return delays, window, r["close_leg"] != r.get("open_leg"), r["max_net"]
+
+
+def timing(rows: Iterable[dict[str, Any]],
+           parts: Iterable[TimingPart] | None = None) -> dict[str, Any]:
     """Summarizes leg timestamps of raw episodes.
 
     An episode is timed when both its opening and closing updates carry exchange times. Its
@@ -425,27 +450,24 @@ def timing(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     window on a cross-venue close means the closing leg had already moved on its exchange before
     the opening leg moved on its own, so both prices were never live at once. Feed delay is
     receive time minus exchange time per venue, which includes clock offset between machines.
+    parts, when given, are the rows' row_timing() results in the same order, kept from earlier.
     """
     delays: dict[str, list[float]] = defaultdict(list)
     windows: list[float] = []
     cross = never = 0
     never_net = 0.0
-    for r in rows:
-        for leg, exch, recv in (
-            (r.get("open_leg"), r.get("open_exchange_at"), r.get("open_received_at")),
-            (r.get("close_leg"), r.get("close_exchange_at"), r.get("close_received_at")),
-        ):
-            if leg and exch and recv:
-                delays[leg].append((parse_iso(recv) - parse_iso(exch)).total_seconds() * 1000)
-        if not (r.get("open_exchange_at") and r.get("close_exchange_at") and r.get("close_leg")):
+    for leg_delays, window, crossed, net in (parts if parts is not None
+                                              else map(row_timing, rows)):
+        for leg, ms in leg_delays:
+            delays[leg].append(ms)
+        if window is None:
             continue
-        window = (parse_iso(r["close_exchange_at"]) - parse_iso(r["open_exchange_at"]))
-        windows.append(window.total_seconds())
-        if r["close_leg"] != r.get("open_leg"):
+        windows.append(window)
+        if crossed:
             cross += 1
-            if window.total_seconds() < 0:
+            if window < 0:
                 never += 1
-                never_net += r["max_net"]
+                never_net += net
     return {
         "timed": len(windows),
         "cross_venue": cross,

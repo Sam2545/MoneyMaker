@@ -1274,3 +1274,57 @@ def test_stopwatch_records_each_steps_loop_stall():
     watch.lap("fetch_ms")
     watch.lap("store_ms")
     assert watch.laps["fetch_lag_ms"] == 3.0 and watch.laps["store_lag_ms"] == 45.0
+
+
+def test_kept_day_episodes_give_the_same_summary_as_reading_the_whole_day(tmp_path):
+    """Reading only new rows must match a full re-read at every step: new episodes, one
+    written late that started earlier, ties in start time, another day's, and a new day."""
+    from moneymaker.matching.store import opportunities_between
+    from moneymaker.monitor import DayEpisodes
+    from moneymaker.opportunities import iso, local_day_bounds, summarize
+
+    store = MatchStore(tmp_path / "m.db")
+    day = datetime(2026, 12, 21, 20, 0, tzinfo=UTC)
+    n = 0
+
+    def add(start: datetime, net: float, legs=("kalshi", "pm")) -> None:
+        nonlocal n
+        n += 1
+        open_x = start + timedelta(milliseconds=5)
+        close_x = start + timedelta(milliseconds=300 + n)
+        store.add_opportunity({
+            "kalshi_id": f"K{n % 3}", "pm_id": f"p{n % 3}", "label": "L",
+            "started_at": iso(start), "ended_at": iso(start + timedelta(seconds=0.3 * n)),
+            "duration_s": 0.3 * n, "max_cents_per_contract": 1.0, "max_contracts": 5.0,
+            "max_net": net, "capital_at_max": 4.9, "updates": 2, "horizon": "15min",
+            "end_reason": "edge_gone", "censored": 0, "episode_uid": f"e{n}",
+            "asset": ["BTC", "ETH", "SOL"][n % 3], "template": "t",
+            "open_leg": legs[0], "close_leg": legs[1],
+            "open_exchange_at": iso(open_x if n % 2 else close_x),
+            "close_exchange_at": iso(close_x if n % 2 else open_x),
+            "open_received_at": iso(open_x + timedelta(milliseconds=20)),
+            "close_received_at": iso(close_x + timedelta(milliseconds=30))})
+
+    kept = DayEpisodes()
+
+    def same(at: datetime) -> None:
+        start, end = (iso(x) for x in local_day_bounds(at))
+        rows, parts = kept.read(store.db, start, end)
+        full = opportunities_between(store.db, start, end)
+        assert rows == full
+        assert (summarize(rows, start=start, end=end, timing_parts=parts)
+                == summarize(full, start=start, end=end))
+
+    for i in range(5):
+        add(day + timedelta(minutes=i), 0.1 * i)
+    same(day)
+    add(day + timedelta(minutes=9), 0.7, ("pm", "kalshi"))
+    add(day - timedelta(minutes=30), 0.2)                       # ends late, started earlier
+    add(day + timedelta(minutes=2), 0.05)                       # same start as an earlier row
+    add(day - timedelta(days=2), 9.0)                           # another day
+    same(day)
+    same(day)                                                   # nothing new
+    add(day + timedelta(days=1), 0.3)
+    same(day + timedelta(days=1))                               # a new day reads whole again
+    assert len(kept.rows) == 1
+    store.close()

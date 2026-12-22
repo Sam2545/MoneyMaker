@@ -37,9 +37,11 @@ from moneymaker.opportunities import (
     Episode,
     EpisodeTracker,
     LegTiming,
+    TimingPart,
     iso,
     local_day_bounds,
     render_text,
+    row_timing,
     summarize,
     write_daily,
 )
@@ -285,6 +287,7 @@ class Monitor:
         self.books_added_at: datetime | None = None
         self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
+        self.day_episodes = DayEpisodes()
         self.paper_active = False
         self.paper_latency_ms: dict[Venue, float] = {}
         self.paper_latency_probed: datetime | None = None
@@ -569,14 +572,19 @@ class Monitor:
         the database through its own connection and never the live monitor state.
         """
         view = StatusView.of(self)
-        return await run_read_only(self.store.db, lambda db: self._write_summary(db, view, at))
+        return await run_read_only(
+            self.store.db, lambda db: self._write_summary(db, view, at, self.day_episodes))
 
-    def _write_summary(self, db: sqlite3.Connection, view: StatusView,
-                       at: datetime) -> tuple[Path, Path]:
-        """Writes the summary files from db and a status view taken earlier."""
+    def _write_summary(self, db: sqlite3.Connection, view: StatusView, at: datetime,
+                       kept: DayEpisodes | None = None) -> tuple[Path, Path]:
+        """Writes the summary files from db and a status view taken earlier; with kept, reads
+        only the episodes written since its last read."""
         start, end = local_day_bounds(at)
-        rows = opportunities_between(db, iso(start), iso(end))
-        summary = summarize(rows, start=iso(start), end=iso(end))
+        if kept is None:
+            rows, parts = opportunities_between(db, iso(start), iso(end)), None
+        else:
+            rows, parts = kept.read(db, iso(start), iso(end))
+        summary = summarize(rows, start=iso(start), end=iso(end), timing_parts=parts)
         if self.entry_age_s is not None:
             summary["entry_age_s"] = self.entry_age_s
             summary["entry_episodes"] = entry_episodes(rows, self.entry_age_s,
@@ -585,6 +593,42 @@ class Monitor:
         with contextlib.suppress(OSError):
             write_status(self.status_path, status_lines(view, summary, at, db))
         return paths
+
+
+@dataclass
+class DayEpisodes:
+    """Today's episodes for the summary, read whole once a day and then only the rows written
+    since, by id (rows are written when an episode ends, so a late one that started earlier
+    still comes in). Written episodes never change, so the kept rows and their parsed
+    timestamps (row_timing) give the same summary as reading the whole day again, in a
+    fraction of the time. Used from one worker thread at a time (the refresh)."""
+
+    start: str = ""
+    end: str = ""
+    last_id: int = 0
+    rows: list[dict] = field(default_factory=list)
+    parts: list[TimingPart] = field(default_factory=list)
+
+    def read(self, db: sqlite3.Connection, start: str, end: str
+             ) -> tuple[list[dict], list[TimingPart]]:
+        """Returns episodes starting in [start, end), ordered as opportunities_between
+        returns them, and their row_timing parts."""
+        if (start, end) != (self.start, self.end):
+            self.start, self.end, self.rows, self.parts = start, end, [], []
+            new = opportunities_between(db, start, end)
+            self.last_id = max((r["id"] for r in new), default=0)
+        else:
+            fresh = [dict(r) for r in db.execute(
+                "SELECT * FROM opportunities WHERE id > ? ORDER BY id", (self.last_id,))]
+            self.last_id = max((r["id"] for r in fresh), default=self.last_id)
+            new = [r for r in fresh if start <= r["started_at"] < end]
+        if new:
+            both = sorted([*zip(self.rows, self.parts, strict=True),
+                           *((r, row_timing(r)) for r in new)],
+                          key=lambda x: (x[0]["started_at"], x[0]["id"]))
+            self.rows = [r for r, _ in both]
+            self.parts = [p for _, p in both]
+        return self.rows, self.parts
 
 
 def entry_episodes(rows: Iterable[dict], age_s: float, since: datetime | None) -> int:
