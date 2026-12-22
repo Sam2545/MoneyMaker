@@ -43,9 +43,10 @@ log = structlog.get_logger(__name__)
 
 ZERO = Decimal(0)
 TOLERANCE = Decimal("0.0001")
-# Positions are compared until this long after a market closes; after that settlement may
-# clear them at any moment. Expected positions are forgotten this long after close.
-CLOSE_GRACE = timedelta(seconds=60)
+# Positions are compared only until a market closes: both venues may clear a position within
+# seconds of close (Kalshi within 8 s on 2026-12-22), and after close the bot can no longer
+# trade or unwind there anyway. Expected positions are forgotten this long after close.
+CLOSE_GRACE = timedelta(0)
 FORGET_AFTER = timedelta(hours=2)
 # A journal row this recent may still hold a position when the monitor restarts.
 REBUILD_WINDOW = timedelta(hours=6)
@@ -330,7 +331,7 @@ class Reconciler:
         compared: set[tuple[Venue, str]] = set()
         for key in set(scope) | set(self.expected):
             close = scope.get(key, self.closes.get(key))
-            if close is not None and now > close + CLOSE_GRACE:
+            if close is not None and now >= close + CLOSE_GRACE:
                 continue
             if close is None and key not in scope:
                 continue  # an expected market no longer watched and with no known close
