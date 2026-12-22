@@ -104,15 +104,18 @@ under 6 hours old; otherwise it keeps the `PAPER_*_LATENCY_MS` settings, and the
 shows whether the delay was probed or came from settings. Only a cancel that fails sends a
 phone alert (urgent); other failures are logged and the venue keeps its previous delay.
 
-Probe orders rest and never match, and a real immediate-or-cancel buy answers slower: on
-Polymarket about 35-45 ms (measured 2026-12-22 with real 1-contract orders; Kalshi showed no
-gap). So paper delays follow the live bot's own orders, recomputed on every refresh
-(`latency_probe.paper_delays`). The buy legs of the `trades` table's last 7 days (each
-`legN_send` to `legN_ack` in `detail.timings`; unwinds are sells and left out) are the live
-round trips. With 20 or more for a venue, paper draws from the newest 200 of them. With
-fewer, it draws from the recent probe times plus a gap: the live median minus the 7-day probe
-median once there are 5 live round trips, otherwise 40 ms for Polymarket and 0 for Kalshi.
-The `monitor.paper_latency_samples` log line gives the source, gap and live count.
+Paper delays follow the live bot's own orders, recomputed on every refresh
+(`latency_probe.paper_delays`). Each live order records when it was sent, when the venue says it
+acted on it (`legN_book`, from the execution time in the venue's reply) and when the reply
+arrived, in the `trades` table's `detail.timings`. A paper order fills against the book at its
+book moment and answers at its reply moment, so the second leg starts when it really would.
+The live buys of the last 7 days that carry a book time count (unwinds are sells and are left
+out; orders before 2026-12-22's move to Polymarket's /v2 endpoint have none and drop out). With
+20 or more for a venue, paper draws (book, reply) pairs from the newest 200. With fewer, it
+draws replies from the recent probe times plus a gap (live median minus 7-day probe median once
+there are 5 live orders, otherwise 0) and fills a return time before each reply (live median of
+reply minus book, otherwise 35 ms for Polymarket and 8 ms for Kalshi). The
+`monitor.paper_latency_samples` log line gives the source, gap, return time and live count.
 
 Those 10 orders go back to back, so they only time a warm connection. The probe then waits
 until each venue has placed no order for 150 s (longer than Kalshi keeps an idle connection),
