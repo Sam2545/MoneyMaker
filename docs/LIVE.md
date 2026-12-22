@@ -13,6 +13,7 @@ Nothing here moves money between accounts. The bot tells you when to.
 | Date (UTC) | Decision |
 |---|---|
 | 2026-12-21 | Start real-money trading in stages (section 2), stage 0 first. |
+| 2026-12-22 | Stage 1 exit counts filled trades (25-30), not all attempts: live fills about 3 times in 10 hours, most attempts are no-fills that move no money, and 100 trades would take weeks. Live is compared with paper after its PM clock check. The stage 2 `.env` is written out in section 8 and not applied. |
 | 2026-12-21 | Keep a short dry-run (a few hours) before stage 1. Paper already shows the decisions; dry-run checks what paper never runs: real order bodies and signing, sizing against real balances, and the position check against the real accounts. |
 | 2026-12-21 | Phone alerts when a venue's cash runs low. Over Dec 15-21 paper, Kalshi lost about $7/day at 10 contracts while PM gained about $19/day (Kalshi usually holds the cheap side, which usually loses), so cash drifts one way, not randomly. |
 | 2026-12-21 | Fees: real fills since Dec 3 match PM theta 0.0695 (API orders) and Kalshi 0.07 at $0.0001 rounding. Set `PM_FEE_THETA=0.0695`, `FEES_VERIFIED=true` at deploy (section 5). |
@@ -27,7 +28,7 @@ Nothing here moves money between accounts. The bot tells you when to.
 | Stage | What | Limits | Move on when |
 |---|---|---|---|
 | 0. Prep | Build dry-run and live modes, position check, slow-venue pause, balance alerts, `trades --twins`. Verify fees. Run `AUTO_TRADING=dry-run` for a few hours. Fund both accounts. | none sent | Dry-run decisions match paper's, no false position-check halts, sizing binds where expected |
-| 1. Small live | `AUTO_TRADING=live`, `LIVE_TRADE_CAP=5` for the first session, then 0 | 1-5 contracts, $10/pair, $5 unhedged, $10/day loss | About 100 live trades; fees to the cent; live earns at least about 70% of paper per trade; no position mismatches |
+| 1. Small live | `AUTO_TRADING=live`, `LIVE_TRADE_CAP=5` per reviewed session | 1-5 contracts, $10/pair, $5 unhedged, $10/day loss | 25-30 filled trades (no-fills move no money and do not count); fees to the cent; no position mismatches; at least one Kalshi hedge priced on a tapered (0.1¢) market's fine steps; live earns at least about 70% of PM-clock-checked paper per trade on the same signals |
 | 2. Paper size | 10 contracts | 10 | Live keeps pace with paper for a week |
 | 3. Size ladder | 25, 50, 100 contracts; measure fill shortfall against the replay's depth model | rising | $/extra contract stops growing |
 
@@ -149,3 +150,37 @@ fill counts (`filled PM/Kalshi`), net, and fees, which must match the fee model 
    Expect no `live.reconcile_mismatch`.
 4. Stage 1 is a separate decision: fund the accounts, set `LIVE_TRADING=true`, `AUTO_TRADING=live`,
    `LIVE_TRADE_CAP=5`.
+
+## 8. Moving to stage 2 (server, not applied)
+
+Only once stage 1's exit criteria hold. On the server, back up `.env`
+(`sudo cp /home/moneymaker/MoneyMaker/.env /home/moneymaker/env.bak-$(date +%Y%m%d)-stage1`), then
+change these lines in it:
+
+```
+LIVE_MAX_CONTRACTS=10
+LIVE_MAX_PAIR_NOTIONAL=20
+LIVE_MAX_UNHEDGED_NOTIONAL=10
+LIVE_MAX_VENUE_NOTIONAL=80
+LIVE_MAX_DAILY_LOSS=20
+LIVE_TRADE_CAP=0
+```
+
+| Setting | Stage 1 | Stage 2 | Why |
+|---|---|---|---|
+| `LIVE_MAX_CONTRACTS` | 5 | 10 | the stage's point; paper's size |
+| `LIVE_MAX_PAIR_NOTIONAL` | 10 | 20 | a 10-contract pair costs up to about $10-$20 |
+| `LIVE_MAX_UNHEDGED_NOTIONAL` | 5 | 10 | a 10-contract first leg costs up to $10; $5 would refuse most of them |
+| `LIVE_MAX_VENUE_NOTIONAL` | 50 (default) | 80 | 3 trades in flight plus positions held to settlement, with each venue holding about $105 |
+| `LIVE_MAX_DAILY_LOSS` | 10 (default) | 20 | scales with size: one failed hedge at 10 contracts costs about $5-6 |
+| `LIVE_TRADE_CAP` | 5 | 0 | no cap once stage 1 trades were reviewed |
+
+The open-unhedged limit follows by itself (unhedged x `LIVE_MAX_IN_FLIGHT` = $30). Everything else
+stays: entry ages, the feed gate (`PAPER_MAX_PM_FEED_LAG_MS=250`), PM first, 3 trades in flight.
+Restart with `sudo systemctl restart moneymaker-monitor` and check the `monitor.live_trading` log line
+shows `max_contracts=10`.
+
+Expect more partial fills (the Kalshi leg follows what PM filled), about $11/day in the replay against
+about $8 at 5 contracts, and twice stage 1's loss when a hedge fails. Move on to stage 3 when live keeps
+pace with PM-clock-checked paper per trade for a week (`trades --twins`, and each alert's paper line).
+
