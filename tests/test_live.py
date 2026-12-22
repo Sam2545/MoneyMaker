@@ -927,3 +927,45 @@ async def test_refresh_recount_off_the_loop_credits_settlements_but_never_overwr
     monkeypatch.setattr(store_mod, "run_read_only", racing)
     await t.recount_off_loop()
     assert t.moved == {K: D(1), P: D(1)}
+
+
+# --- a PM 15-minute market lists its close 30 minutes after its window ------------------------
+
+def test_a_pair_settles_at_its_earlier_close():
+    """Both legs settle when the window ends, even though PM lists a close 30 minutes later."""
+    from types import SimpleNamespace
+
+    from moneymaker.execution.live import pair_close, watched_closes
+
+    end = NOW + timedelta(minutes=5)
+    assert pair_close(end, end + timedelta(minutes=30)) == end
+    assert pair_close(None, end) == end and pair_close(None, None) is None
+    late = end + timedelta(minutes=30)
+    p = SimpleNamespace(kalshi=SimpleNamespace(venue_market_id="KX", close_time=end),
+                        pm=SimpleNamespace(venue_market_id="pm", close_time=late))
+    assert watched_closes([p]) == {(K, "KX"): end, (P, "pm"): end}
+
+
+async def test_a_hedged_trade_settled_at_the_window_end_does_not_halt(tmp_path):
+    """The 2026-12-22 halt: a hedged trade's window closed at 10:30 and both venues settled it
+    at once, while PM's market listed 11:00. The check went on comparing PM until 11:01, saw 0
+    held against -5 expected and halted. Now both legs stop being compared after the window."""
+    from moneymaker.execution.executor import LegPlan
+
+    end = NOW + timedelta(minutes=1)
+    km = KM.model_copy(update={"close_time": end})
+    pm = PM.model_copy(update={"close_time": end + timedelta(minutes=30)})
+    plan = PairPlan(LegPlan(km, Side.YES, D("0.67")), LegPlan(pm, Side.NO, D("0.28")),
+                    "K-YES + PM-NO", D(5), D("0.05"), "auto_approved", 0.15, NOW)
+    from types import SimpleNamespace
+
+    from moneymaker.execution.live import watched_closes
+
+    clock = [NOW]
+    r, sent = reconciler(tmp_path, clock=lambda: clock[0],
+                         scope=watched_closes([SimpleNamespace(kalshi=km, pm=pm)]))
+    r.add(detail(n1="5", n2="5"), plan, NOW)
+    assert r.closes[(P, pm.venue_market_id)] == end
+    clock[0] = end + timedelta(seconds=90)  # both venues have settled and hold nothing
+    assert await r.check() == [] and await r.check() == []
+    assert not r.risk.halted() and not sent

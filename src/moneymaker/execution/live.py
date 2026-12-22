@@ -107,6 +107,24 @@ def signed(side: Side | str, contracts: Decimal) -> Decimal:
     return contracts if Side(side) is Side.YES else -contracts
 
 
+def pair_close(*closes: datetime | None) -> datetime | None:
+    """Returns when a pair's positions settle: the earlier of its legs' close times. Both legs
+    resolve on the same window, but a PM 15-minute market lists its close 30 minutes after the
+    window ends while PM settles the position at the window's end, as Kalshi does."""
+    known = [c for c in closes if c is not None]
+    return min(known) if known else None
+
+
+def watched_closes(pairs: Iterable) -> dict[tuple[Venue, str], datetime | None]:
+    """Returns each watched market keyed by venue and id, with its pair's close (pair_close)."""
+    out: dict[tuple[Venue, str], datetime | None] = {}
+    for p in pairs:
+        close = pair_close(p.kalshi.close_time, p.pm.close_time)
+        out[(Venue.KALSHI, p.kalshi.venue_market_id)] = close
+        out[(Venue.POLYMARKET_US, p.pm.venue_market_id)] = close
+    return out
+
+
 def trade_positions(detail: dict) -> dict[Venue, Decimal]:
     """Returns the net position change a journaled trade left on each venue."""
     first = Venue(detail.get("first") or Venue.POLYMARKET_US.value)
@@ -198,7 +216,8 @@ class Reconciler:
     """Compares venue positions and resting orders with the bot's own fills, and keeps the
     latest balance reads.
 
-    scope returns the watched markets with their close times. expected holds the net position
+    scope returns the watched markets with their close times (watched_closes: each pair's
+    earlier close, when both legs settle). expected holds the net position
     the bot's fills should have left in each market; markets not in it should hold nothing.
     """
 
@@ -223,13 +242,14 @@ class Reconciler:
     def add(self, detail: dict, plan: PairPlan, at: datetime) -> None:
         """Adds a trade's fills to the expected positions."""
         ids = {Venue.KALSHI: plan.kalshi.market, Venue.POLYMARKET_US: plan.pm.market}
+        close = pair_close(plan.kalshi.market.close_time, plan.pm.market.close_time)
         for venue, change in trade_positions(detail).items():
             if change == 0:
                 continue
             key = (venue, ids[venue].venue_market_id)
             self.expected[key] = self.expected.get(key, ZERO) + change
             self.added_at[key] = at
-            self.closes[key] = ids[venue].close_time
+            self.closes[key] = close
 
     def rebuild(self, db: sqlite3.Connection, table: str, now: datetime) -> int:
         """Loads expected positions from journaled trades of the last REBUILD_WINDOW, so a
