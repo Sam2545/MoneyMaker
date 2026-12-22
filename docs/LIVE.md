@@ -74,7 +74,8 @@ real balances.
   (default: the per-trade cap times trades in flight), counted from the moment each trade is cleared.
   An edge that arrives when all slots are busy is skipped and can still trade once one frees.
 - **Limits** (`LIVE_*` in `.env`): contracts, pair notional, venue notional, unhedged notional, daily
-  loss, and `LIVE_TRADE_CAP`, which halts after that many trades since start.
+  loss, and `LIVE_TRADE_CAP`, which halts after that many trades whose first leg filled since start
+  (orders that filled nothing do not count).
 - **Position check** (`Reconciler`, every `LIVE_RECONCILE_S` = 30 s). It reads both venues' balances,
   positions and resting orders. In the watched 15-minute markets, positions must equal what the
   bot's own fills say. Any resting order there is wrong, because the bot only sends IOC orders.
@@ -107,7 +108,7 @@ halt alerts always use `NTFY_TOPIC`.
 
 | Alert | When | Urgent |
 |---|---|---|
-| Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the virtual cash. The read runs beside trading and never delays the next trade. A first leg that did not fill sends nothing | when it did not end hedged |
+| Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the virtual cash. The read runs beside trading and never delays the next trade. A first leg that did not fill sends a short no-fill alert instead (the order, its limit, the venue's answer time), not urgent | when it did not end hedged |
 | Halted | Any halt file appears | yes |
 | Positions do not match | Position check halts | yes |
 | Cash is limiting trades | A trade was cut below the book and limits, or refused, by a venue's cash; at most hourly per venue | yes |

@@ -457,16 +457,25 @@ async def test_a_slow_cash_read_does_not_hold_up_the_next_trade(tmp_path):
         in sent[0][1]
 
 
-async def test_no_alert_when_nothing_filled(tmp_path):
-    """A first leg that does not fill bought nothing, so it is no trade to announce."""
+async def test_a_first_leg_that_fills_nothing_sends_a_short_no_fill_alert(tmp_path):
+    """A first leg that buys nothing moves no money; its alert says what was sent, the limit,
+    the venue's answer time and why, in lines that fit a phone, and it does not count toward
+    the trade cap."""
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
-    t, db, sent = live_trader(books, tmp_path)
+    t, db, sent = live_trader(books, tmp_path, trade_cap=1)
     edge = live_edge(books)
     books["pm"].replace([(D("0.30"), D(100))], [(D("0.31"), D(100))])  # PM NO now costs 0.70
     t.on_edge(pair(), edge, T0, T0 + timedelta(seconds=1))
     await t.drain()
     [(status,)] = db.execute("SELECT status FROM trades").fetchall()
-    assert status == "no_fill" and not sent
+    assert status == "no_fill"
+    [(title, body)] = sent
+    assert title == "MoneyMaker live: no fill"
+    lines = body.splitlines()
+    assert lines[1:4] == ["Polymarket NO 5 ct up to 50¢: none filled", "answered in 0 ms",
+                          "expected +$0.32 · no money moved"]
+    assert lines[4] == "first leg did not fill: best 0.70 (100 ct) beyond limit 0.50"
+    assert t.filled == 0 and t.executor.risk.halted() is None
 
 
 def dry_trader(books, tmp_path, kalshi_cash, pm_cash, **kw):
@@ -567,7 +576,7 @@ async def test_the_trade_cap_halts_after_n_trades(tmp_path):
     t, _, _ = live_trader(books, tmp_path, trade_cap=1)
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
-    assert "trade cap reached: 1 live trades" in t.executor.risk.halted()
+    assert "trade cap reached: 1 live trades filled" in t.executor.risk.halted()
 
 
 async def test_one_trade_at_a_time(tmp_path):

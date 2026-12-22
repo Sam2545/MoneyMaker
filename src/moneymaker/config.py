@@ -56,8 +56,9 @@ class Settings(BaseSettings):
     # live_max_unhedged_notional times live_max_in_flight.
     live_max_in_flight: int = 3
     live_max_open_unhedged_notional: Decimal | None = None
-    # Halt after this many live trades (any that sent an order) since the monitor started;
-    # 0 means no cap. A first live session should use a small number and be reviewed.
+    # Halt after this many live trades whose first leg filled (bought anything) since the
+    # monitor started; 0 means no cap. A first live session should use a small number and be
+    # reviewed.
     live_trade_cap: int = 0
     # Venue positions and resting orders are compared with the bot's own fills this often;
     # trades are refused while the last good comparison is older than live_reconcile_stale_s.

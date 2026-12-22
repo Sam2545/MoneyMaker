@@ -537,8 +537,9 @@ class LiveTrader(AutoTrader):
     reconciler: Reconciler | None = None
     pause: SlowVenuePause = field(default_factory=SlowVenuePause)
     watch: BalanceWatch | None = None
+    # Halt once this many trades have bought anything (first leg filled) since start; 0: none.
     trade_cap: int = 0
-    sent: int = 0
+    filled: int = 0
     notify: Notify = lambda *a, **k: None
     record: Callable[[PairPlan, TradeResult], None] | None = None
     # Reads each venue's cash right after a trade for its alert: Kalshi on the trade's shard.
@@ -660,18 +661,24 @@ class LiveTrader(AutoTrader):
             return
         self.recount()
         now = datetime.now(UTC)
-        self.sent += 1
         self.pause.note(plan, result, now)
         if self.mode == "live" and self.reconciler is not None:
             self.reconciler.add(result.summary() | {"plan": {
                 "kalshi": [plan.kalshi.side.value], "pm": [plan.pm.side.value]}}, plan, now)
         if result.leg1.contracts > 0:
+            self.filled += 1
             task = asyncio.get_running_loop().create_task(self.announce(plan, result))
             self.alerts.add(task)
             task.add_done_callback(self.alerts.discard)
-        if self.trade_cap and self.sent >= self.trade_cap:
-            self.executor.risk.halt(f"trade cap reached: {self.sent} {self.mode} trades since "
-                                    "start; review them, then remove the HALT file")
+        else:
+            try:
+                title, body = no_fill_message(plan, result, self.label)
+                self.notify(title, body, tags="hourglass")
+            except Exception as exc:
+                log.warning("live.trade_alert_failed", error=repr(exc)[:200])
+        if self.trade_cap and self.filled >= self.trade_cap:
+            self.executor.risk.halt(f"trade cap reached: {self.filled} {self.mode} trades filled "
+                                    "since start; review them, then remove the HALT file")
 
     async def announce(self, plan: PairPlan, result: TradeResult) -> None:
         """Sends the trade's alert with each venue's cash left, read fresh from the venues, or
@@ -762,6 +769,27 @@ def signed_money(x: Decimal | float) -> str:
 def cents(x: Decimal) -> str:
     """Returns a price as cents, such as 40¢ or 9.5¢."""
     return f"{round(float(x) * 100, 2):g}¢"
+
+
+def no_fill_message(plan: PairPlan, result: TradeResult, label: str = "") -> tuple[str, str]:
+    """Returns the phone alert for a trade whose first leg bought nothing: the order sent,
+    its limit, the venue's round trip and why."""
+    first = result.first or Venue.POLYMARKET_US
+    leg = plan.leg(first)
+    limit = result.leg1_limit if result.leg1_limit is not None else leg.price
+    t = result.timings
+    lines = [market_name(plan),
+             f"{VENUE_NAME[first]} {leg.side.value.upper()} {plan.contracts:g} ct "
+             f"up to {cents(limit)}: none filled"]
+    if "leg1_send" in t and "leg1_ack" in t:
+        lines.append(f"answered in {t['leg1_ack'] - t['leg1_send']:.0f} ms")
+    lines.append(f"expected {signed_money(plan.expected_net)} · no money moved")
+    note = (result.notes or {}).get("leg1")
+    if note and note not in (result.reason or ""):
+        lines.append(str(note)[:200])
+    if result.reason:
+        lines.append(result.reason[:200])
+    return f"MoneyMaker{label or ' live'}: no fill", "\n".join(lines)
 
 
 def trade_message(plan: PairPlan, result: TradeResult,
