@@ -1451,6 +1451,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     table = "trades" if live else "dry_trades"
     journal = TradeJournal(store.db, table)
     risk = RiskManager(limits, halt_path=HALT_PATH if live else Path("data/HALT.dry"))
+    # Send the halt alert the moment a halt is written, not at the next heartbeat (up to 60 s).
+    risk.on_halt = lambda reason: updates.tick(datetime.now(UTC), first_refresh_done=False)
     now = datetime.now(UTC)
     risk.record_loss(journal.loss_since(local_day_bounds(now)[0]), now)
     real = {Venue.KALSHI: kalshi, Venue.POLYMARKET_US: pm}
