@@ -125,8 +125,9 @@ trade left contracts unhedged this session (check both accounts, then restart). 
 ## 5. Alerts
 
 The trader's own alerts (trade, cash and position check) go to `NTFY_TRADES_TOPIC` when it is set, so
-they can be followed or muted apart from the status; otherwise they share `NTFY_TOPIC`. The status and
-halt alerts always use `NTFY_TOPIC`.
+they can be followed or muted apart from the status; otherwise they share `NTFY_TOPIC`. The status
+always uses `NTFY_TOPIC`. The live or dry-run trader's halt alert (with Resume) and the resume alert
+(with Halt) go to both topics, so the buttons are wherever you look.
 
 | Alert | When | Urgent |
 |---|---|---|

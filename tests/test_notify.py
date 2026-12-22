@@ -165,3 +165,29 @@ def test_phone_control_is_off_without_its_topic_and_token(tmp_path):
     s = SimpleNamespace(ntfy_control_topic=None, control_token=None, ntfy_server="x")
     u = PhoneUpdates(FakeNotifier(), tmp_path / "s", 7200, halt_files=())
     assert attach_phone_control(SimpleNamespace(), u, s) is None
+
+
+async def test_trader_halt_alerts_go_to_both_topics(tmp_path):
+    """The live trader's halt alert reaches the trades topic too; paper halts stay on main."""
+    live, paper = tmp_path / "HALT", tmp_path / "HALT.paper"
+    main, trades = FakeNotifier(), FakeNotifier()
+    u = PhoneUpdates(main, tmp_path / "none.txt", 7200, halt_files=(live, paper),
+                     trades_notifier=trades)
+    u.trader_halts.add(live)
+    u.resume_button[live] = "RESUME"
+    live.write_text("halted from the phone\n")
+    paper.write_text("daily loss\n")
+    u.tick(T0, first_refresh_done=False)
+    await asyncio.sleep(0)
+    assert sorted(t for t, _, _ in main.sent) == ["MoneyMaker: Paper trading halted",
+                                                 "MoneyMaker: Trading halted"]
+    assert [(t, kw["actions"]) for t, _, kw in trades.sent] == [
+        ("MoneyMaker: Trading halted", "RESUME")]
+
+
+async def test_send_all_without_a_trades_topic_sends_once(tmp_path):
+    main = FakeNotifier()
+    u = PhoneUpdates(main, tmp_path / "none.txt", 7200, halt_files=())
+    u.send_all("t", "b")
+    await asyncio.sleep(0)
+    assert len(main.sent) == 1

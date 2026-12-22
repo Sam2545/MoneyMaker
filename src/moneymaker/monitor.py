@@ -911,6 +911,8 @@ class PhoneUpdates:
         # Halt on the status update. Empty: no buttons.
         self.resume_button: dict[Path, str] = {}
         self.halt_button = ""
+        # Halt files whose alert also goes to the trades topic (the live or dry-run trader's).
+        self.trader_halts: set[Path] = set()
 
     @classmethod
     def from_settings(cls, settings: Settings, status_path: Path) -> PhoneUpdates:
@@ -946,8 +948,13 @@ class PhoneUpdates:
                 if button:
                     reason += ("\n\nCheck both accounts first; Resume refuses while "
                                "positions differ.")
-                self._send(f"MoneyMaker: {kind} halted", reason, tags="rotating_light",
-                           urgent=True, actions=button)
+                title = f"MoneyMaker: {kind} halted"
+                if path in self.trader_halts:
+                    self.send_all(title, reason, urgent=True, tags="rotating_light",
+                                  actions=button)
+                else:
+                    self._send(title, reason, tags="rotating_light", urgent=True,
+                               actions=button)
             elif not path.exists():
                 self.alerted.discard(path)
         if not first_refresh_done or not self.status_path.exists():
@@ -993,6 +1000,15 @@ class PhoneUpdates:
         """Sends one alert now, without blocking the event loop; does nothing when disabled."""
         if self.notifier is not None:
             self._send(title, body, urgent=urgent, tags=tags)
+
+    def send_all(self, title: str, body: str, *, urgent: bool = False, tags: str = "",
+                 actions: str = "") -> None:
+        """Sends one alert to the main topic and, when it is separate, the trades topic too."""
+        if self.notifier is not None:
+            self._send(title, body, urgent=urgent, tags=tags, actions=actions)
+        if self.trades_notifier is not None:
+            self._send(title, body, notifier=self.trades_notifier, urgent=urgent, tags=tags,
+                       actions=actions)
 
     def send_trade(self, title: str, body: str, *, urgent: bool = False, tags: str = "",
                    actions: str = "") -> None:
@@ -1451,7 +1467,9 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     table = "trades" if live else "dry_trades"
     journal = TradeJournal(store.db, table)
     risk = RiskManager(limits, halt_path=HALT_PATH if live else Path("data/HALT.dry"))
-    # Send the halt alert the moment a halt is written, not at the next heartbeat (up to 60 s).
+    # The trader's halt and resume alerts go to both topics, the halt alert the moment a halt is
+    # written rather than at the next heartbeat (up to 60 s).
+    updates.trader_halts.add(risk.halt_path)
     risk.on_halt = lambda reason: updates.tick(datetime.now(UTC), first_refresh_done=False)
     now = datetime.now(UTC)
     risk.record_loss(journal.loss_since(local_day_bounds(now)[0]), now)
@@ -1502,6 +1520,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
 
     trader.read_cash = read_cash
+    trader.notify_all = updates.send_all
     trader.pause.on_resume = trader.venue_resumed
     if not live:
         since = settings.dry_run_since or now

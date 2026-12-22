@@ -682,6 +682,8 @@ class LiveTrader(AutoTrader):
     stopped_for: str | None = "the monitor (re)started"
     # The phone Halt button (execution/control.py) for the resume alert; empty: none.
     halt_button: str = ""
+    # Sends the resume alert to every alert topic (main and trades); None: notify.
+    notify_all: Notify | None = None
 
     @property
     def label(self) -> str:
@@ -911,8 +913,9 @@ class LiveTrader(AutoTrader):
         was, self.stopped_for = self.stopped_for, None
         log.info("live.resumed", stopped_for=was)
         try:
-            self.notify(f"MoneyMaker{self.label}: trading resumed", f"Was stopped: {was}",
-                        tags="arrow_forward", actions=self.halt_button)
+            (self.notify_all or self.notify)(
+                f"MoneyMaker{self.label}: trading resumed", f"Was stopped: {was}",
+                tags="arrow_forward", actions=self.halt_button)
         except Exception as exc:
             log.warning("live.resume_alert_failed", error=repr(exc)[:200])
 
@@ -920,8 +923,10 @@ class LiveTrader(AutoTrader):
         """Sends the resume alert when a slow-venue pause ends."""
         name = VENUE_NAME.get(venue, "a venue") if venue is not None else "a venue"
         log.info("live.resumed", stopped_for=f"slow venue: {why}")
-        self.notify(f"MoneyMaker{self.label}: trading resumed",
-                    f"{name} answers normally again; it was paused: {why}", tags="arrow_forward")
+        (self.notify_all or self.notify)(
+            f"MoneyMaker{self.label}: trading resumed",
+            f"{name} answers normally again; it was paused: {why}", tags="arrow_forward",
+            actions=self.halt_button)
 
     async def run(self, every_s: float) -> None:
         """Reconciles and checks balances every every_s seconds until cancelled."""
