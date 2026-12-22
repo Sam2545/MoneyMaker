@@ -136,6 +136,10 @@ class Settings(BaseSettings):
     # mismatches); unset sends them to NTFY_TOPIC with the status.
     ntfy_trades_topic: SecretStr | None = None
     ntfy_server: str = "https://ntfy.sh"
+    # Halt and Resume buttons on the alerts (execution/control.py): a private topic the trader
+    # listens to, and the token a button must carry. Both unset: no buttons.
+    ntfy_control_topic: SecretStr | None = None
+    control_token: SecretStr | None = None
     notify_every_hours: float = 2.0
     survival_engine: Literal["off", "on", "alternate"] = "off"
     # Episodes that started earlier are left out of survival fits, calibration and episode

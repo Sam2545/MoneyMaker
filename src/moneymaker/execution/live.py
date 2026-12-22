@@ -680,6 +680,8 @@ class LiveTrader(AutoTrader):
     # Why trading is stopped (halt, or no current position check), or None while it can trade.
     # It starts stopped, so the first good check after a restart sends the resume alert too.
     stopped_for: str | None = "the monitor (re)started"
+    # The phone Halt button (execution/control.py) for the resume alert; empty: none.
+    halt_button: str = ""
 
     @property
     def label(self) -> str:
@@ -910,7 +912,7 @@ class LiveTrader(AutoTrader):
         log.info("live.resumed", stopped_for=was)
         try:
             self.notify(f"MoneyMaker{self.label}: trading resumed", f"Was stopped: {was}",
-                        tags="arrow_forward")
+                        tags="arrow_forward", actions=self.halt_button)
         except Exception as exc:
             log.warning("live.resume_alert_failed", error=repr(exc)[:200])
 

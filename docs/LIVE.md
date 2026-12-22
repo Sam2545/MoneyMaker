@@ -108,8 +108,18 @@ real balances.
   unhedged, the daily loss limit.
 
 Every halt writes the halt file, and the phone gets an urgent alert when it appears. To resume, find
-out why, fix it, delete the file and restart the monitor. The first good position check after that
-sends the resume alert.
+out why, fix it, and tap **Resume** on that alert, or delete the file and restart the monitor. The
+first good position check after a restart sends the resume alert.
+
+**Phone buttons** (`execution/control.py`, on when `NTFY_CONTROL_TOPIC` and `CONTROL_TOKEN` are
+set). The live halt alert has a **Resume** button; the 2-hourly status update and the resume alert
+have **Halt**. A button posts `resume:<token>` or `halt:<token>` to the control topic, which the
+trader streams; only the right token, sent in the last 5 minutes and not seen before, acts. Halt
+writes the halt file ("halted from the phone"). Resume deletes it and clears the halt without a
+restart, and the trade cap counts again from zero, as after a restart. Resume refuses, with an
+alert saying why, while the last position check is missing, stale or shows a difference, or a
+trade left contracts unhedged this session (check both accounts, then restart). Logs:
+`control.halted`, `control.resumed`, `control.resume_refused`, `control.ignored`.
 
 ## 5. Alerts
 
@@ -121,6 +131,7 @@ halt alerts always use `NTFY_TOPIC`.
 |---|---|---|
 | Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the virtual cash. The read runs beside trading and never delays the next trade. A first leg that did not fill sends a short no-fill alert instead (the order, its limit, the venue's answer time), not urgent. Both show when the trade was tried ("at 8:06:03 AM PT") and what paper did on the same signal ("paper: filled 5 ct +$0.30", "paper: no fill", "paper: refused", "paper: no attempt"), as it stands after its PM clock check; they wait up to 4 s for paper, so they arrive about 2 s after the trade | when it did not end hedged |
 | Halted | Any halt file appears | yes |
+| Resume refused | Resume was tapped but a position check is missing, stale or differs, or contracts are unhedged; says which | no |
 | Trading resumed | Trading was stopped and can trade again: the first good position check after a start, a halt file removed, position checks current again after going stale, or a slow-venue pause ending. Says why it was stopped. Not sent for feed-lag holds or a difference being checked again, which last seconds. Log: `live.resumed` | no |
 | Positions do not match | Position check halts | yes |
 | Cash is limiting trades | A trade was cut below the book and limits, or refused, by a venue's cash; at most hourly per venue | yes |

@@ -19,11 +19,15 @@ class Notifier:
         self.url = f"{server.rstrip('/')}/{topic}"
         self._http = http or httpx.AsyncClient(timeout=10)
 
-    async def send(self, title: str, body: str, *, tags: str = "", urgent: bool = False) -> bool:
-        """Posts one notification and returns True when ntfy accepted it."""
+    async def send(self, title: str, body: str, *, tags: str = "", urgent: bool = False,
+                   actions: str = "") -> bool:
+        """Posts one notification and returns True when ntfy accepted it. actions holds ntfy
+        action buttons in its Actions header format (several separated by ";")."""
         headers = {"Title": header_value(title)}
         if tags:
             headers["Tags"] = tags
+        if actions:
+            headers["Actions"] = actions
         if urgent:
             headers["Priority"] = "high"
         try:
