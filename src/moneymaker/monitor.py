@@ -250,11 +250,14 @@ class Monitor:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         session_uid: str | None = None,
         feed_stale_s: float | None = 10.0,
+        record_episodes: bool = True,
     ) -> None:
         """Stores the store, fee model, pricing threshold, summary directory, clock and session.
 
         feed_stale_s is how long a venue may send no book update before all its books are
-        treated as stale; None turns the guard off.
+        treated as stale; None turns the guard off. Without record_episodes closed episodes
+        are not written or logged (the live process, live_process.py, leaves that to the
+        monitor and keeps database writes off its event loop).
         """
         self.store = store
         self.fee_model = fee_model or make_fee_model()
@@ -268,7 +271,8 @@ class Monitor:
         self.venue_seen: dict[str, datetime] = {}
         self.stale: dict[str, datetime] = {}
         self.stale_events = 0
-        self.tracker = EpisodeTracker(self._store_episode, session_uid)
+        self.tracker = EpisodeTracker(
+            self._store_episode if record_episodes else self._drop_episode, session_uid)
         self.updates = 0
         self.evaluations = 0
         self.errors = 0
@@ -328,6 +332,17 @@ class Monitor:
                  label=row["label"], duration_s=round(row["duration_s"], 2),
                  max_net=round(row["max_net"], 2), max_contracts=row["max_contracts"],
                  max_cents=round(row["max_cents_per_contract"], 2))
+
+    def _drop_episode(self, episode: Episode) -> None:
+        """Forgets a closed episode's books' best levels and hands it to the close listeners,
+        without writing or logging it."""
+        self.forget_tops(episode.kalshi_id, episode.pm_id)
+        for listener in self.close_listeners:
+            try:
+                listener(episode)
+            except Exception as exc:
+                log.warning("monitor.on_close_failed", pair=episode.kalshi_id,
+                            error=repr(exc)[:200])
 
     def set_pairs(self, pairs: Sequence[MonitoredPair]) -> tuple[set[str], set[str]]:
         """Replaces the watched pairs, closing episodes of dropped ones; returns needed ids.
@@ -1436,13 +1451,21 @@ def feed_limits(settings: Settings) -> tuple[dict[str, float], dict[str, float]]
 
 
 def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, kalshi, pm,
-                       updates: PhoneUpdates):
+                       updates: PhoneUpdates | None, *, role: str = "both",
+                       trader_cls=None, outbox=None):
     """Connects a live (or dry-run) trader to the monitor's edges, ahead of the paper traders.
 
     It enters on the paper trader's rule and feed gate, under the LIVE_* limits, one trade at a
     time, sizing against the real balances its reconciler reads. Live trades go to the trades
     table and halt with data/HALT; dry-run trades go to dry_trades and halt with
     data/HALT.dry. See execution/live.py and docs/LIVE.md.
+
+    role splits it between two processes (docs/LIVE.md, "Two processes"): "trader" is the live
+    process's trader (live_process.py), which trades and checks positions on its own and posts
+    its alerts to outbox; "desk" is the monitor's, which never trades and reports on the live
+    process from its files: alerts, balance watch, buttons, status; "both" (the default) is one
+    trader doing all of it.
+    trader_cls replaces LiveTrader (the live process's subclass).
     """
     from moneymaker.execution.executor import Executor
     from moneymaker.execution.horizons import HorizonBudgets
@@ -1467,10 +1490,11 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     table = "trades" if live else "dry_trades"
     journal = TradeJournal(store.db, table)
     risk = RiskManager(limits, halt_path=HALT_PATH if live else Path("data/HALT.dry"))
-    # The trader's halt and resume alerts go to both topics, the halt alert the moment a halt is
-    # written rather than at the next heartbeat (up to 60 s).
-    updates.trader_halts.add(risk.halt_path)
-    risk.on_halt = lambda reason: updates.tick(datetime.now(UTC), first_refresh_done=False)
+    if updates is not None:
+        # The trader's halt and resume alerts go to both topics, the halt alert the moment a
+        # halt is written rather than at the next heartbeat (up to 60 s).
+        updates.trader_halts.add(risk.halt_path)
+        risk.on_halt = lambda reason: updates.tick(datetime.now(UTC), first_refresh_done=False)
     now = datetime.now(UTC)
     risk.record_loss(journal.loss_since(local_day_bounds(now)[0]), now)
     real = {Venue.KALSHI: kalshi, Venue.POLYMARKET_US: pm}
@@ -1497,14 +1521,20 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         return {p.kalshi.exchange_index for p in monitor.pairs.values()
                 if p.kalshi.exchange_index is not None}
 
-    trader = LiveTrader(executor, limits, lambda: monitor.fee_model, sim,
+    if role == "trader":
+        from moneymaker.execution.bridge import outbox_notifiers
+
+        notify, notify_all = outbox_notifiers(outbox)
+    else:
+        notify, notify_all = updates.send_trade, updates.send_all
+    trader = (trader_cls or LiveTrader)(executor, limits, lambda: monitor.fee_model, sim,
                         budgets=HorizonBudgets(), books=monitor.book_for,
                         max_in_flight=max(settings.live_max_in_flight, 1),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None,
                         late_age_s=settings.paper_late_min_signal_age_s,
                         late_window_s=settings.paper_late_window_s,
                         mode=mode, trade_cap=settings.live_trade_cap,
-                        notify=updates.send_trade,
+                        notify=notify,
                         record=journal.record,
                         pause=SlowVenuePause(
                             settings.live_max_ack_ms, settings.live_slow_window,
@@ -1519,9 +1549,11 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         p = await pm.get_balance()
         return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
 
-    trader.read_cash = read_cash
-    trader.notify_all = updates.send_all
+    trader.read_cash = read_cash if role != "trader" else None
+    trader.notify_all = notify_all
     trader.pause.on_resume = trader.venue_resumed
+    if role == "trader":
+        trader.halt_button = "halt"  # the desk puts its Halt button on these alerts
     if not live:
         since = settings.dry_run_since or now
         if since.tzinfo is None:
@@ -1530,19 +1562,27 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         monitor.live_since = since
         trader.start_cash = {Venue.KALSHI: settings.dry_run_kalshi_cash,
                              Venue.POLYMARKET_US: settings.dry_run_pm_cash}
-    trader.reconciler = Reconciler(real, risk, scope, shards, busy=lambda: bool(trader.tasks),
-                                   notify=updates.send_trade,
-                                   stale_s=settings.live_reconcile_stale_s,
-                                   label=label)
-    if live:
-        held = trader.reconciler.rebuild(store.db, table, now)
-        log.info("monitor.live_positions_rebuilt", trades=held,
-                 markets=len(trader.reconciler.expected))
-    trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
-                                notify=updates.send_trade,
-                                alert_days=settings.live_balance_alert_days,
-                                drain_days=settings.live_drain_days, label=label,
-                                since=trader.cash_since)
+    if role == "desk":
+        from moneymaker.execution.bridge import CheckFile, LivePeer
+
+        trader.reconciler = CheckFile(stale_s=settings.live_reconcile_stale_s)
+        trader.reconciler.load()
+        trader.peer = LivePeer(store.db, table, mode=mode)
+        trader.peer.load()
+    else:
+        trader.reconciler = Reconciler(real, risk, scope, shards,
+                                       busy=lambda: bool(trader.tasks), notify=notify,
+                                       stale_s=settings.live_reconcile_stale_s, label=label)
+        if live:
+            held = trader.reconciler.rebuild(store.db, table, now)
+            log.info("monitor.live_positions_rebuilt", trades=held,
+                     markets=len(trader.reconciler.expected))
+    if role != "trader":  # the desk watches the balances the live process reads
+        trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
+                                    notify=notify,
+                                    alert_days=settings.live_balance_alert_days,
+                                    drain_days=settings.live_drain_days, label=label,
+                                    since=trader.cash_since)
     executor.journal = trader.journal
     trader.on_sizing = trader.sizing_hook
     lag_limits, silence = feed_limits(settings)
@@ -1558,7 +1598,8 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         if rest is not None:
             rest(pair, edge, started_at, now)
 
-    monitor.on_edge = first_live
+    if role != "desk":
+        monitor.on_edge = first_live
     monitor.live_mode = mode
     log.warning("monitor.live_trading", mode=mode, table=table,
                 max_contracts=str(limits.max_contracts),
@@ -1569,6 +1610,24 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                 max_daily_loss=str(limits.max_daily_loss), trade_cap=settings.live_trade_cap,
                 entry_age_s=limits.min_signal_age_s, late_age_s=trader.late_age_s)
     return trader
+
+
+def attach_live_desk(trader, updates: PhoneUpdates, kalshi, pm, paper=None):
+    """Returns the desk (execution/desk.py) that sends the live process's alerts, with the
+    paper trader's lines and fresh cash reads, and polls its halts every half second."""
+    from moneymaker.execution.desk import LiveDesk
+
+    async def read_cash(shard: int | None) -> dict:
+        """Reads both venues' cash: Kalshi on the trade's shard."""
+        k = await kalshi.get_balance(exchange_index=shard)
+        p = await pm.get_balance()
+        return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
+
+    desk = LiveDesk(trader, trader.peer, updates.send_trade, updates.send_all, paper=paper,
+                    read_cash=read_cash if trader.mode == "live" else None)
+    desk.halt_poll = lambda now: updates.tick(now, first_refresh_done=False)
+    log.info("monitor.live_desk", mode=trader.mode, table=trader.peer.table)
+    return desk
 
 
 def attach_phone_control(trader, updates: PhoneUpdates, settings: Settings):
@@ -1843,10 +1902,13 @@ async def run_monitor(
              if settings.auto_trading in ("paper", "dry-run", "live") else None)
     shadow = (attach_paper_trader(monitor, store, settings, shadow=True)
               if paper is not None and settings.paper_shadow_min_signal_age_s > 0 else None)
-    live = (attach_live_trader(monitor, store, settings, kalshi, pm, updates)
+    live = (attach_live_trader(monitor, store, settings, kalshi, pm, updates,
+                               role="desk" if settings.live_process else "both")
             if settings.auto_trading in ("dry-run", "live") else None)
     if live is not None and paper is not None:
         live.twin = paper.outcome
+    desk = (attach_live_desk(live, updates, kalshi, pm, paper)
+            if live is not None and live.peer is not None else None)
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
@@ -1885,6 +1947,7 @@ async def run_monitor(
                  if live is not None else None)
     control = attach_phone_control(live, updates, settings) if live is not None else None
     control_task = asyncio.create_task(control.listen()) if control is not None else None
+    desk_task = asyncio.create_task(desk.run()) if desk is not None else None
 
     freezer = HeapFreezer()
     rollover = Rollover()
@@ -2080,10 +2143,13 @@ async def run_monitor(
             await probe_task
         await updates.close()
         await streams.stop_all()
-        if control_task is not None:
-            control_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await control_task
+        for task in (control_task, desk_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        if desk is not None:
+            await desk.drain()
         if live_task is not None:
             live_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

@@ -20,6 +20,8 @@ Environment="MONITOR_ARGS=@MONITOR_ARGS@"
 ExecStart=@HOME@/.local/bin/uv run --no-sync moneymaker monitor $MONITOR_ARGS
 Restart=always
 RestartSec=30
+# CPU 1 is the live process's (moneymaker-live.service).
+CPUAffinity=0
 KillSignal=SIGTERM
 TimeoutStopSec=30
 StandardOutput=journal

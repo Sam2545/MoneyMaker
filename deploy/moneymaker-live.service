@@ -1,0 +1,40 @@
+# Rendered by scripts/setup_vps.sh into /etc/systemd/system/moneymaker-live.service.
+# The live trader in its own process (docs/LIVE.md, "Two processes"), on CPU 1 alone. With
+# LIVE_PROCESS unset or AUTO_TRADING not dry-run or live it exits at once and stays stopped,
+# and the monitor trades itself. Give it the monitor's arguments with `sudo systemctl edit
+# moneymaker-live` and [Service] Environment="MONITOR_ARGS=--scope crypto --match btc|eth".
+[Unit]
+Description=MoneyMaker live trader (its own process; the monitor keeps the desk)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@REPO@
+Environment="PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="UV_CACHE_DIR=@HOME@/.cache/uv"
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment="MONITOR_ARGS=@MONITOR_ARGS@"
+ExecStart=@HOME@/.local/bin/uv run --no-sync moneymaker live-trader $MONITOR_ARGS
+Restart=on-failure
+RestartSec=10
+CPUAffinity=1
+Nice=-5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moneymaker-live
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@REPO@/data @HOME@/.cache/uv
+
+[Install]
+WantedBy=multi-user.target

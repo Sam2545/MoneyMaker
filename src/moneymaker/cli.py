@@ -1195,6 +1195,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--log-dir", type=Path, default=Path("data/logs"),
                    help="directory for the daily opportunity summaries")
 
+    p = sub.add_parser("live-trader",
+                       help="run the live (or dry-run) trader in a process of its own")
+    p.add_argument("--scope", choices=sorted(SCOPES), required=True)
+    p.add_argument("--match", dest="include", help="only markets whose id or title matches REGEX")
+    p.add_argument("--mode", choices=("dry-run", "live"),
+                   help="default: AUTO_TRADING, when LIVE_PROCESS is on (otherwise it exits)")
+    p.add_argument("--trade-cap", type=int, help="replaces LIVE_TRADE_CAP (0: no cap)")
+    p.add_argument("--no-position-check", action="store_true",
+                   help="dry-run only: read balances but never compare positions (a dry run "
+                        "beside the live trader, whose positions are real)")
+    p.add_argument("--no-match", action="store_true",
+                   help="only read the pairs the monitor's matcher stores")
+    p.add_argument("--duration-s", type=float, help="stop after this many seconds")
+
+    p = sub.add_parser("live-desk",
+                       help="run the monitor's live desk alone (testing the live process "
+                            "beside a monitor that still trades)")
+    p.add_argument("--scope", choices=sorted(SCOPES), required=True)
+    p.add_argument("--match", dest="include", help="only markets whose id or title matches REGEX")
+    p.add_argument("--mode", choices=("dry-run", "live"), required=True)
+    p.add_argument("--quiet", action="store_true", help="no phone alerts and no phone buttons")
+    p.add_argument("--duration-s", type=float, help="stop after this many seconds")
+
     p = sub.add_parser("survival", help="latest survival fit and prediction calibration")
     p.add_argument("--days", type=float, default=7.0, help="days of predictions to score")
 
@@ -1363,6 +1386,25 @@ def main(argv: Sequence[str] | None = None) -> None:
             uvloop.run(run_monitor(
                 args.scope, include=args.include, refresh_min=args.refresh_min,
                 match_min=args.match_min, duration_s=args.duration_s, log_dir=args.log_dir,
+            ))
+        elif args.cmd == "live-trader":
+            import uvloop
+
+            from moneymaker.live_process import run_live_process
+
+            uvloop.run(run_live_process(
+                args.scope, include=args.include, mode=args.mode, trade_cap=args.trade_cap,
+                duration_s=args.duration_s, position_check=not args.no_position_check,
+                match=not args.no_match,
+            ))
+        elif args.cmd == "live-desk":
+            import uvloop
+
+            from moneymaker.live_process import run_live_desk
+
+            uvloop.run(run_live_desk(
+                args.scope, include=args.include, mode=args.mode, quiet=args.quiet,
+                duration_s=args.duration_s,
             ))
         elif args.cmd == "survival":
             cmd_survival(args.days)
