@@ -30,6 +30,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import structlog
 
 from moneymaker.config import Settings, get_settings
@@ -179,7 +180,13 @@ class MatcherThread:
             self.kalshi = KalshiClient(self.settings)
             self.pm = PolymarketUSClient(self.settings)
             self.matcher = TemplateMatcher(self.store, self.scope, include=self.include)
-        return await self.matcher.run(self.kalshi, self.pm, price=False)
+        try:
+            return await self.matcher.run(self.kalshi, self.pm, price=False)
+        except httpx.TransportError as exc:
+            # The venues close connections idle between runs (up to 15 minutes): the first
+            # request after a pause can find its pooled connection gone. Retry at once.
+            log.info("live_process.match_retry", error=repr(exc)[:200])
+            return await self.matcher.run(self.kalshi, self.pm, price=False)
 
     async def run(self):
         """Runs one matcher pass on the thread; returns its TemplateRun."""

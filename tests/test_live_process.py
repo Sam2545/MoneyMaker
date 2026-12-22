@@ -98,3 +98,22 @@ async def test_a_reconciler_that_does_not_compare_never_halts_on_foreign_positio
     r.compare = True
     await r.check()
     assert await r.check() and r.risk.halted()
+
+
+async def test_the_matcher_thread_retries_once_after_a_dropped_connection(monkeypatch):
+    import httpx
+
+    from moneymaker.live_process import MatcherThread
+
+    calls = []
+
+    class Matcher:
+        async def run(self, kalshi, pm, price):
+            calls.append(price)
+            if len(calls) == 1:
+                raise httpx.RemoteProtocolError("Server disconnected")
+            return "run"
+
+    m = MatcherThread.__new__(MatcherThread)
+    m.matcher, m.kalshi, m.pm = Matcher(), None, None
+    assert await m._run() == "run" and calls == [False, False]
