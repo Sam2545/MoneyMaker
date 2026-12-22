@@ -94,8 +94,13 @@ def miss_note(levels: list[tuple[Decimal, Decimal]], req: OrderRequest, filled: 
 
 @dataclass
 class SimulatedVenue:
-    """A venue that fills IOC orders against the live book as it is a delay after sending: a
-    random draw from latency_samples_s when there are any, otherwise latency_s.
+    """A venue that fills IOC orders against the live book as it is when the order would reach
+    the venue, and answers when the reply would arrive.
+
+    Each order draws one reply delay: a random latency_samples_s entry when there are any,
+    otherwise latency_s. It fills after the matching book_samples_s entry (the live order's
+    send-to-book time) when those are given, otherwise after the reply delay minus return_s
+    (the venue's answer travelling back), and returns at the reply delay.
 
     Each level fills at most depth_fraction of its visible size, fees come from the shared fee
     model, and cash and positions are tracked locally. Nothing is sent to any exchange.
@@ -107,6 +112,8 @@ class SimulatedVenue:
     fees: Callable[[], FeeModel]
     latency_s: float = 0.3
     latency_samples_s: tuple[float, ...] = ()
+    book_samples_s: tuple[float, ...] = ()
+    return_s: float = 0.0
     rng: random.Random = field(default_factory=random.Random)
     depth_fraction: Decimal = Decimal("0.5")
     cash: Decimal = Decimal(1000)
@@ -118,10 +125,20 @@ class SimulatedVenue:
     seq: int = 0
 
     async def place_order(self, req: OrderRequest) -> OrderAck:
-        """Waits one delay, then fills req against the book at that moment."""
+        """Waits until the order would reach the venue, fills req against the book at that
+        moment, then answers when the reply would arrive (delays_s)."""
         if req.tif is TimeInForce.GTC:
             raise OrderRejected("the simulator only fills IOC and FOK orders")
-        await self.sleep(self.delay_s())
+        arrive, reply = self.delays_s()
+        await self.sleep(arrive)
+        try:
+            return self._fill(req)
+        finally:
+            if reply > arrive:
+                await self.sleep(reply - arrive)
+
+    def _fill(self, req: OrderRequest) -> OrderAck:
+        """Fills req against the book as it is now."""
         book = self.books(self.venue, req.market_id)
         market = self.markets(self.venue, req.market_id)
         if book is None or not book.synced or market is None:
@@ -156,10 +173,19 @@ class SimulatedVenue:
                         fee if filled else None, datetime.now(UTC), note=note)
 
     def delay_s(self) -> float:
-        """Returns this order's delay: a random recent probe time, or latency_s without any."""
+        """Returns this order's reply delay: a random sample, or latency_s without any."""
+        return self.delays_s()[1]
+
+    def delays_s(self) -> tuple[float, float]:
+        """Returns this order's (book, reply) delays in seconds, book never above reply."""
         if self.latency_samples_s:
-            return self.rng.choice(self.latency_samples_s)
-        return self.latency_s
+            i = self.rng.randrange(len(self.latency_samples_s))
+            reply = self.latency_samples_s[i]
+            if len(self.book_samples_s) == len(self.latency_samples_s):
+                return min(self.book_samples_s[i], reply), reply
+        else:
+            reply = self.latency_s
+        return max(reply - self.return_s, 0.0), reply
 
     def _book_fill(self, req: OrderRequest, filled: Decimal, notional: Decimal, fee: Decimal,
                    order_id: str) -> None:

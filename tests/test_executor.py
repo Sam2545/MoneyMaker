@@ -331,3 +331,20 @@ async def test_trade_timings_hold_start_delay_and_worst_loop_stall(tmp_path):
     r = await executor(FakeVenue(K, [ack(K, "4", "0.45", "0.07")]),
                        FakeVenue(P, [ack(P, "4", "0.50", "0.10")]), tmp_path).execute(plan())
     assert "start_delay" not in r.timings and "loop_lag_max" not in r.timings
+
+
+async def test_orders_record_the_venue_book_time_when_clocks_agree(tmp_path):
+    """An answer stamped inside the send-to-answer span should be recorded as legN_book; one
+    far outside it (clocks disagree) should not."""
+    import dataclasses
+
+    def stamped(a, offset_s=0.0):
+        return lambda req: dataclasses.replace(
+            a, exchange_ts=datetime.now(UTC) + timedelta(seconds=offset_s))
+
+    pm = FakeVenue(P, [stamped(ack(P, "4", "0.50", "0.10"))])
+    kalshi = FakeVenue(K, [stamped(ack(K, "4", "0.45", "0.07"), offset_s=60)])
+    r = await executor(kalshi, pm, tmp_path).execute(plan())
+    t = r.timings
+    assert t["leg1_send"] <= t["leg1_book"] <= t["leg1_ack"]
+    assert "leg2_0_book" not in t

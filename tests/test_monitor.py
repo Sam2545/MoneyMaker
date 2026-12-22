@@ -787,12 +787,14 @@ def test_paper_orders_draw_delays_from_recent_probes_unless_median_mode():
     apply_probed_latency(mon, trader, store.db, now, sampled=False)
     assert trader.sim[Venue.POLYMARKET_US].latency_samples_s == ()
     apply_probed_latency(mon, trader, store.db, now)
-    # no live orders yet: Polymarket probe times plus the default 40 ms buy gap
-    assert trader.sim[Venue.POLYMARKET_US].latency_samples_s == (0.085,) * 9 + (0.15,)
+    # no live orders yet: probe times (no default gap on v2) and the default return times
+    pm_sim = trader.sim[Venue.POLYMARKET_US]
+    assert pm_sim.latency_samples_s == (0.045,) * 9 + (0.11,)
+    assert pm_sim.book_samples_s == () and pm_sim.return_s == 0.035
     assert trader.sim[Venue.KALSHI].latency_samples_s == (0.017,) * 9 + (0.03,)
     summary = {"episodes": 0, "filtered_episodes": 0, "min_seconds": 2.0,
                "filtered_total_net": 0.0}
-    assert "  delay PM 85 ms · Kalshi 15 ms" in status_lines(mon, summary, now)
+    assert "  delay PM 45 ms · Kalshi 15 ms" in status_lines(mon, summary, now)
 
 
 def _live_trade(db, at, first, timings):
@@ -805,25 +807,28 @@ def _live_trade(db, at, first, timings):
                 json.dumps({"first": first, "timings": timings})))
 
 
-def test_live_round_trips_take_buy_legs_by_venue_and_skip_unwinds_and_old_trades():
-    from moneymaker.latency_probe import live_round_trips_ms
+def test_live_orders_take_buy_legs_with_book_times_and_skip_the_rest():
+    from moneymaker.latency_probe import live_orders_ms
 
     store = MatchStore(":memory:")
     now = datetime.now(UTC)
-    assert live_round_trips_ms(store.db, now) == {}
+    assert live_orders_ms(store.db, now) == {}
     _live_trade(store.db, now - timedelta(days=8), "polymarket_us",
-                {"leg1_send": 0.2, "leg1_ack": 500.0})
+                {"leg1_send": 0.2, "leg1_book": 10.0, "leg1_ack": 500.0})
+    _live_trade(store.db, now - timedelta(minutes=3), "polymarket_us",  # v1 era: no book time
+                {"leg1_send": 0.2, "leg1_ack": 120.0})
     _live_trade(store.db, now - timedelta(minutes=2), "polymarket_us",
-                {"leg1_send": 0.2, "leg1_ack": 90.2, "leg2_0_send": 91.0, "leg2_0_ack": 108.0,
-                 "unwind_send": 200.0, "unwind_ack": 260.0})
+                {"leg1_send": 0.2, "leg1_book": 14.2, "leg1_ack": 50.2, "leg2_0_send": 51.0,
+                 "leg2_0_book": 59.0, "leg2_0_ack": 68.0, "unwind_send": 200.0,
+                 "unwind_book": 210.0, "unwind_ack": 260.0})
     _live_trade(store.db, now - timedelta(minutes=1), "polymarket_us", {"start_delay": 1.0})
-    assert live_round_trips_ms(store.db, now) == {Venue.POLYMARKET_US: [90.0],
-                                                  Venue.KALSHI: [17.0]}
+    assert live_orders_ms(store.db, now) == {Venue.POLYMARKET_US: [(14.0, 50.0)],
+                                             Venue.KALSHI: [(8.0, 17.0)]}
 
 
 def test_paper_delay_follows_live_orders_gap_then_live_times():
-    """A few live orders should set the gap added to probe times; enough of them should
-    replace the probe times entirely."""
+    """A few live orders should set the gap added to probe times and the return time; enough
+    of them should replace the probe times with their (book, reply) pairs."""
     from moneymaker.latency_probe import ProbeSummary, paper_delays, save
 
     store = MatchStore(":memory:")
@@ -832,18 +837,20 @@ def test_paper_delay_follows_live_orders_gap_then_live_times():
     save(store.db, ProbeSummary(Venue.KALSHI, "k", [17.0] * 10), now)
     for i in range(5):
         _live_trade(store.db, now - timedelta(minutes=i + 1), "polymarket_us",
-                    {"leg1_send": 0.0, "leg1_ack": 120.0})
+                    {"leg1_send": 0.0, "leg1_book": 15.0, "leg1_ack": 60.0})
     d = paper_delays(store.db, now)[Venue.POLYMARKET_US]
-    assert (d.source, d.gap_ms, d.live_n) == ("probe + live gap", 70.0, 5)
-    assert d.samples_ms == (120.0,) * 10 and d.median_ms == 120.0
+    assert (d.source, d.gap_ms, d.live_n, d.return_ms) == ("probe + live gap", 10.0, 5, 45.0)
+    assert d.samples_ms == (60.0,) * 10 and d.median_ms == 60.0 and d.book_ms == ()
     k = paper_delays(store.db, now)[Venue.KALSHI]
-    assert (k.source, k.gap_ms, k.samples_ms) == ("probe + default gap", 0.0, (17.0,) * 10)
+    assert (k.source, k.gap_ms, k.samples_ms, k.return_ms) == (
+        "probe + default gap", 0.0, (17.0,) * 10, 8.0)
     for i in range(15):
         _live_trade(store.db, now - timedelta(seconds=i + 1), "polymarket_us",
-                    {"leg1_send": 0.0, "leg1_ack": 100.0 + i})
+                    {"leg1_send": 0.0, "leg1_book": 10.0 + i, "leg1_ack": 40.0 + i})
     d = paper_delays(store.db, now)[Venue.POLYMARKET_US]
     assert d.source == "live" and d.live_n == 20 and len(d.samples_ms) == 20
-    assert d.median_ms == 109.5
+    assert len(d.book_ms) == 20 and all(b < r for b, r in zip(d.book_ms, d.samples_ms, strict=True))
+    assert d.median_ms == 49.5
 
 
 def test_paper_trader_uses_ten_contract_limits_and_leaves_live_defaults(tmp_path):

@@ -1365,13 +1365,15 @@ def apply_probed_latency(monitor: Monitor, trader, db, now: datetime,
         if d is None:
             continue
         drawn = tuple(ms / 1000 for ms in d.samples_ms) if sampled else ()
+        sim.book_samples_s = tuple(ms / 1000 for ms in d.book_ms) if drawn else ()
+        sim.return_s = d.return_ms / 1000
         if drawn != sim.latency_samples_s:
             if drawn:
                 ms = sorted(x * 1000 for x in drawn)
                 log.info("monitor.paper_latency_samples", venue=venue.value, n=len(ms),
                          p50=round(ms[len(ms) // 2], 1), p90=round(ms[len(ms) * 9 // 10], 1),
                          max=round(ms[-1], 1), source=d.source, gap_ms=d.gap_ms,
-                         live_orders=d.live_n)
+                         return_ms=d.return_ms, live_orders=d.live_n)
             sim.latency_samples_s = drawn
         if d.median_ms is not None and sim.latency_s != d.median_ms / 1000:
             log.info("monitor.paper_latency", venue=venue.value,
@@ -1899,6 +1901,8 @@ async def run_monitor(
                     for v, s in live.sim.items():
                         s.latency_s = paper.sim[v].latency_s
                         s.latency_samples_s = paper.sim[v].latency_samples_s
+                        s.book_samples_s = paper.sim[v].book_samples_s
+                        s.return_s = paper.sim[v].return_s
                 monitor.live_lines = live.status_lines(datetime.now(UTC))
                 watch.lap("live_lines_ms")
             except Exception as exc:

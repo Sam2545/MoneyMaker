@@ -87,6 +87,28 @@ async def test_orders_wait_a_drawn_probe_time_or_the_fixed_delay_without_samples
     assert slept == [0.02]
 
 
+async def test_orders_fill_at_the_book_time_and_answer_at_the_reply_time():
+    """With book samples an order should fill after its book time, against the book as it is
+    then, and answer after the rest of its reply time; without them it fills return_s before
+    the reply."""
+    books = {"KX": book(K, "KX", "0.39", "0.40")}
+    slept = []
+
+    async def record(s):
+        slept.append(round(s, 6))
+        if len(slept) == 2:  # the book moves after the fill, before the answer
+            books["KX"].replace([(D("0.44"), D(100))], [(D("0.45"), D(100))])
+
+    v = sim(K, books, sleep=record, latency_samples_s=(0.049,), book_samples_s=(0.014,))
+    ack = await v.place_order(buy(K, "KX", Side.YES, 1, "0.41"))
+    assert ack.filled == 1 and slept == [0.014, 0.035]
+    slept.clear()
+    books["KX"] = book(K, "KX", "0.39", "0.40")
+    v = sim(K, books, sleep=record, latency_s=0.05, return_s=0.035)
+    await v.place_order(buy(K, "KX", Side.YES, 1, "0.41"))
+    assert slept == [0.015, 0.035]
+
+
 async def test_fills_take_half_of_each_level_within_the_limit_and_charge_fees():
     """Each level should fill at most half its size, never past the limit price."""
     b = OrderBook(K, "KX")

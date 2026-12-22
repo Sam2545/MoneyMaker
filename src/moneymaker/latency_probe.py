@@ -196,28 +196,37 @@ def recent_samples_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, list
 LIVE_TABLE = "trades"
 LIVE_MAX_AGE = timedelta(days=7)
 LIVE_KEEP = 200
-"""Newest live order round trips per venue that paper draws from."""
+"""Newest live orders per venue that paper draws from."""
 MIN_LIVE = 20
-"""With this many live round trips in LIVE_MAX_AGE, paper draws its delays from them alone."""
+"""With this many live orders in LIVE_MAX_AGE, paper draws its delays from them alone."""
 MIN_LIVE_GAP = 5
-"""With this many, their median minus the probes' median is the gap added to probe times;
-with fewer, DEFAULT_GAP_MS applies."""
-DEFAULT_GAP_MS = {Venue.POLYMARKET_US: 40.0, Venue.KALSHI: 0.0}
-"""How much slower a real IOC buy answers than a resting probe order, measured 2026-12-22 with
-real 1-contract orders: Polymarket creates a buy about 35-45 ms later than a $0.01 resting
-order; Kalshi showed no gap."""
+"""With this many, their median reply minus the probes' median is the gap added to probe
+times, and their median reply minus book time is the return time; fewer and the defaults
+apply."""
+DEFAULT_GAP_MS = {Venue.POLYMARKET_US: 0.0, Venue.KALSHI: 0.0}
+"""How much slower a real IOC buy replies than a resting probe order. Measured 2026-12-22 with
+real 1-contract orders: none on Kalshi; on Polymarket about 35-45 ms through POST /v1/orders but
+none through /v2/orders (IOC buy reply median 49 ms, like the probe), which the bot now uses."""
+DEFAULT_RETURN_MS = {Venue.POLYMARKET_US: 35.0, Venue.KALSHI: 8.0}
+"""How long a venue's answer takes to come back after it acted on the order. Polymarket v2,
+measured 2026-12-22: reply median 49 ms, order on the book 14 ms after sending. Kalshi: half
+its ~17 ms round trip from Ashburn."""
 LIVE_STAGES = ("leg1", "leg2_0", "leg2_1", "leg2_2")
 """The trade timings' buy orders; unwinds are sells and are left out."""
 
 
-def live_round_trips_ms(db: sqlite3.Connection, now: datetime,
-                        table: str = LIVE_TABLE) -> dict[Venue, list[float]]:
-    """Returns each venue's real IOC buy round trips (send to answer, ms) from table's trades
-    in the last LIVE_MAX_AGE: the newest LIVE_KEEP per venue, oldest first."""
+def live_orders_ms(db: sqlite3.Connection, now: datetime,
+                   table: str = LIVE_TABLE) -> dict[Venue, list[tuple[float, float]]]:
+    """Returns each venue's real IOC buys in table's trades of the last LIVE_MAX_AGE as
+    (book, reply) ms after sending: the newest LIVE_KEEP per venue, oldest first.
+
+    Only orders with a book time ({stage}_book, recorded since 2026-12-22 when orders moved to
+    Polymarket's /v2 endpoint) count, so older, slower v1 orders drop out.
+    """
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                       (table,)).fetchone():
         return {}
-    out: dict[Venue, list[float]] = {}
+    out: dict[Venue, list[tuple[float, float]]] = {}
     since = (now - LIVE_MAX_AGE).isoformat(timespec="milliseconds")
     for (raw,) in db.execute(f"SELECT detail FROM {table} WHERE started_at >= ? "
                              "ORDER BY started_at DESC", (since,)):
@@ -229,13 +238,20 @@ def live_round_trips_ms(db: sqlite3.Connection, now: datetime,
             continue
         second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
         for stage in LIVE_STAGES:
-            send, ack = t.get(f"{stage}_send"), t.get(f"{stage}_ack")
-            if send is None or ack is None:
+            send, ack, book = (t.get(f"{stage}_{k}") for k in ("send", "ack", "book"))
+            if send is None or ack is None or book is None:
                 continue
             xs = out.setdefault(first if stage == "leg1" else second, [])
             if len(xs) < LIVE_KEEP:
-                xs.append(round(float(ack) - float(send), 1))
+                xs.append((round(float(book) - float(send), 1),
+                           round(float(ack) - float(send), 1)))
     return {v: xs[::-1] for v, xs in out.items()}
+
+
+def live_round_trips_ms(db: sqlite3.Connection, now: datetime,
+                        table: str = LIVE_TABLE) -> dict[Venue, list[float]]:
+    """Returns live_orders_ms's reply times only."""
+    return {v: [r for _, r in xs] for v, xs in live_orders_ms(db, now, table).items()}
 
 
 def probe_medians_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, float]:
@@ -254,10 +270,12 @@ def probe_medians_ms(db: sqlite3.Connection, now: datetime) -> dict[Venue, float
 
 @dataclass(frozen=True)
 class PaperDelay:
-    """One venue's simulated order delay: what paper orders draw from and where it came from.
+    """One venue's simulated order delays: what paper orders draw from and where it came from.
 
-    source is "live" (real order round trips), "probe + live gap" (recent probe times plus the
-    gap between live round trips and probes) or "probe + default gap" (too few live orders yet).
+    samples_ms are reply times; book_ms, when given, the matching send-to-book times (live
+    orders only); return_ms is the reply minus book time used without them. source is "live"
+    (real orders), "probe + live gap" (recent probe times plus the gap between live replies and
+    probes) or "probe + default gap" (too few live orders yet).
     """
 
     samples_ms: tuple[float, ...]
@@ -265,37 +283,45 @@ class PaperDelay:
     gap_ms: float
     source: str
     live_n: int
+    book_ms: tuple[float, ...] = ()
+    return_ms: float = 0.0
 
 
 def paper_delays(db: sqlite3.Connection, now: datetime,
-                 default_gap_ms: dict[Venue, float] | None = None) -> dict[Venue, PaperDelay]:
-    """Returns each venue's paper delay, kept in step with the live bot's real orders.
+                 default_gap_ms: dict[Venue, float] | None = None,
+                 default_return_ms: dict[Venue, float] | None = None) -> dict[Venue, PaperDelay]:
+    """Returns each venue's paper delays, kept in step with the live bot's real orders.
 
-    With MIN_LIVE or more live buy round trips in LIVE_MAX_AGE, paper draws from those. Before
-    that it draws from the recent probe times (recent_samples_ms) plus a gap: live median minus
-    probe median once there are MIN_LIVE_GAP live round trips, otherwise default_gap_ms.
-    median_ms is the live median, or the newest probe's paper_ms plus the gap (None without a
-    recent probe). Samples are at least 1 ms.
+    With MIN_LIVE or more live buys in LIVE_MAX_AGE, paper draws (book, reply) pairs from
+    those. Before that it draws replies from the recent probe times (recent_samples_ms) plus a
+    gap, and fills return_ms before each reply. With MIN_LIVE_GAP live orders the gap is the
+    live median reply minus the probe median and return_ms the live median of reply minus
+    book; with fewer, the defaults. median_ms is the live median reply, or the newest probe's
+    paper_ms plus the gap (None without a recent probe). Times are at least 1 ms.
     """
-    defaults = DEFAULT_GAP_MS if default_gap_ms is None else default_gap_ms
-    live = live_round_trips_ms(db, now)
+    gaps = DEFAULT_GAP_MS if default_gap_ms is None else default_gap_ms
+    returns = DEFAULT_RETURN_MS if default_return_ms is None else default_return_ms
+    live = live_orders_ms(db, now)
     probes = recent_samples_ms(db, now)
     newest = latest_paper_ms(db, now)
     medians = probe_medians_ms(db, now)
     out: dict[Venue, PaperDelay] = {}
     for venue in Venue:
         got = live.get(venue, [])
+        replies = [r for _, r in got]
         if len(got) >= MIN_LIVE_GAP and venue in medians:
-            gap, source = round(statistics.median(got) - medians[venue], 1), "probe + live gap"
+            gap, source = round(statistics.median(replies) - medians[venue], 1), "probe + live gap"
         else:
-            gap, source = defaults.get(venue, 0.0), "probe + default gap"
+            gap, source = gaps.get(venue, 0.0), "probe + default gap"
+        back = (round(statistics.median([r - b for b, r in got]), 1)
+                if len(got) >= MIN_LIVE_GAP else returns.get(venue, 0.0))
         if len(got) >= MIN_LIVE:
-            out[venue] = PaperDelay(tuple(got), round(statistics.median(got), 1), gap, "live",
-                                    len(got))
+            out[venue] = PaperDelay(tuple(replies), round(statistics.median(replies), 1), gap,
+                                    "live", len(got), tuple(b for b, _ in got), back)
             continue
         samples = tuple(max(1.0, round(x + gap, 1)) for x in probes.get(venue, ()))
         median = (max(1.0, newest[venue][0] + gap) if venue in newest else None)
-        out[venue] = PaperDelay(samples, median, gap, source, len(got))
+        out[venue] = PaperDelay(samples, median, gap, source, len(got), (), back)
     return out
 
 

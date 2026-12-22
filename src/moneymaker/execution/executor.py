@@ -45,6 +45,10 @@ class OrderVenue(Protocol):
     async def list_orders(self, **filters: Any) -> list[Order]: ...
 
 
+BOOK_SLACK_MS = 5.0
+"""How far a venue's execution time may fall outside our send-to-answer span (clock offsets
+and the venue's millisecond rounding) and still be recorded as the order's book time."""
+
 @dataclass(frozen=True)
 class LegPlan:
     """One leg to buy: market, side, and the worst own-side price the signal allowed."""
@@ -217,8 +221,9 @@ class Executor:
         if queued is not None:
             stamp["start_delay"] = round((loop_t0 - queued) * 1000, 1)
 
-        def mark(name: str) -> None:
-            stamp[name] = round((time.monotonic() - t0) * 1000, 1)
+        def mark(name: str, at_ms: float | None = None) -> float:
+            stamp[name] = round((time.monotonic() - t0) * 1000 if at_ms is None else at_ms, 1)
+            return stamp[name]
 
         key = f"trade-{id(stamp)}"
         try:
@@ -235,7 +240,7 @@ class Executor:
                  f"{plan.pm.market.venue_market_id}", **result.summary())
         return result
 
-    async def _execute(self, plan: PairPlan, mark: Callable[[str], None],
+    async def _execute(self, plan: PairPlan, mark: Callable[..., float],
                        key: str = "trade") -> TradeResult:
         """Runs the trade; execute adds timings and journals the result."""
         now = self.clock()
@@ -319,7 +324,7 @@ class Executor:
         fee = self.fees.unrounded(market, req.price, req.contracts)
         self.treasury.reserve(req.client_order_id, req.venue, req.notional + fee, self.clock())
 
-    async def _send(self, req: OrderRequest, fills: LegFills, mark: Callable[[str], None],
+    async def _send(self, req: OrderRequest, fills: LegFills, mark: Callable[..., float],
                     stage: str, result: TradeResult) -> Decimal | None:
         """Sends req and adds its fill to fills; returns contracts filled or None if unknown.
 
@@ -327,7 +332,8 @@ class Executor:
         unknown outcome is looked up before returning; None means the lookup could not settle it.
         """
         client = self.venues[req.venue]
-        mark(f"{stage}_send")
+        sent = mark(f"{stage}_send")
+        sent_wall = time.time()
         try:
             ack = await client.place_order(req)
         except (OrderNotSent, OrderRejected) as exc:
@@ -345,11 +351,29 @@ class Executor:
             filled, price, fee, order_id = resolved
             fills.add(filled, price, fee, order_id)
             return filled
-        mark(f"{stage}_ack")
+        acked = mark(f"{stage}_ack")
+        self._mark_book(mark, stage, sent, acked, sent_wall, ack.exchange_ts)
         if ack.note:
             result.notes[stage] = ack.note
         fills.add(ack.filled or ZERO, ack.avg_price, ack.fee, ack.order_id)
         return ack.filled or ZERO
+
+    @staticmethod
+    def _mark_book(mark: Callable[..., float], stage: str, sent: float, acked: float,
+                   sent_wall: float, exchange_ts: datetime | None) -> None:
+        """Records {stage}_book: when the venue says it acted on the order (its execution
+        time, about when the order reached the book), on the trade's millisecond clock.
+
+        Skipped when the venue gave no time or it falls outside the send-to-answer span by more
+        than BOOK_SLACK_MS (clocks disagree), and clamped into that span otherwise.
+        """
+        if exchange_ts is None:
+            return
+        after = (exchange_ts.timestamp() - sent_wall) * 1000
+        span = acked - sent
+        if after < -BOOK_SLACK_MS or after > span + BOOK_SLACK_MS:
+            return
+        mark(f"{stage}_book", sent + min(max(after, 0.0), span))
 
     async def _resolve(
         self, req: OrderRequest, exc: OrderUnknown
@@ -398,7 +422,7 @@ class Executor:
         return n, avg, fee, order_id
 
     async def _unwind(self, leg: LegPlan, contracts: Decimal, result: TradeResult,
-                      mark: Callable[[str], None]) -> None:
+                      mark: Callable[..., float]) -> None:
         """Sells back contracts of leg with a reduce-only IOC below the current bid."""
         client = self.venues[leg.market.venue]
         tick = leg.market.tick_size or Decimal("0.01")
