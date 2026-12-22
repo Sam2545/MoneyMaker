@@ -116,8 +116,14 @@ class ShardTransfers:
         raise AssertionError("unreachable")
 
     async def status(self, transfer_id: str) -> dict[str, Any]:
-        """Returns the transfer record, whose status is pending, complete or failed."""
+        """Returns the transfer record, whose status is pending, complete or failed.
+
+        Kalshi answers 404 for about a second after accepting a transfer, before the record
+        is readable; that is returned as pending, so callers poll on.
+        """
         resp = await self._request("GET", STATUS_PREFIX + transfer_id)
+        if resp.status_code == 404:
+            return {"transfer_id": transfer_id, "status": "pending"}
         if resp.status_code >= 400:
             raise TransferError(f"could not read transfer {transfer_id}: {resp.status_code}")
         return resp.json()["transfer"]
