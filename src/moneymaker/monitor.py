@@ -1442,7 +1442,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
                                        max_venue_notional=limits.max_venue_notional))
     executor = Executor(venues, monitor.fee_model, treasury, risk,
-                        first_leg_limit=settings.paper_first_leg_limit)
+                        first_leg_limit=settings.paper_first_leg_limit, books=monitor.book_for)
     label = "" if live else " dry-run"
 
     def scope() -> dict:

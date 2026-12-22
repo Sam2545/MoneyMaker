@@ -144,18 +144,21 @@ def floor_tick(price: Decimal, tick: Decimal) -> Decimal:
     return (price / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
 
 
-def max_buy_price(market: Market, fees: FeeModel, budget: Decimal) -> Decimal | None:
-    """Returns the highest tick price p with p plus its per-contract fee within budget.
+def max_buy_price(market: Market, fees: FeeModel, budget: Decimal,
+                  side: Side = Side.YES) -> Decimal | None:
+    """Returns the highest price p of side the market accepts with p plus its per-contract
+    fee within budget.
 
-    p + fee(p) rises with p, so the search walks down from budget. Returns None when even
-    one tick exceeds budget.
+    p + fee(p) rises with p, so the search walks down from budget through the prices the
+    market allows (Market.floor_price: Kalshi's steps depend on the price). Returns None when
+    even the lowest price exceeds budget.
     """
-    tick = market.tick_size or Decimal("0.01")
-    p = min(floor_tick(budget, tick), ONE - tick)
-    while p >= tick:
+    low = market.min_tick()
+    p = market.floor_price(min(budget, ONE - low), side)
+    while p >= low:
         if p + fees.unrounded(market, p, ONE) <= budget:
             return p
-        p -= tick
+        p = market.floor_price(p - low, side)
     return None
 
 
@@ -189,6 +192,9 @@ class Executor:
     sleep: Callable[[float], Any] = asyncio.sleep
     journal: Callable[[PairPlan, TradeResult], None] | None = None
     first_leg_limit: str = "planned"
+    # The live streamed book for (venue, market id), which unwinds price from; the venue's
+    # REST book is the fallback (Polymarket's public REST book can trail the stream by seconds).
+    books: Callable[[Venue, str], OrderBook | None] | None = None
     # Returns the event loop's worst stall between two loop times (LagProbe.max_between);
     # each trade's timings then record the worst stall while it was queued or running.
     loop_lag: Callable[[float, float], float] | None = None
@@ -205,7 +211,7 @@ class Executor:
             return first.price
         second_cost = second.price + self.fees.unrounded(second.market, second.price, ONE)
         budget = ONE - self.risk.limits.min_edge_per_contract - second_cost
-        price = max_buy_price(first.market, self.fees, budget)
+        price = max_buy_price(first.market, self.fees, budget, first.side)
         return first.price if price is None else max(price, first.price)
 
     async def execute(self, plan: PairPlan, queued: float | None = None) -> TradeResult:
@@ -285,7 +291,8 @@ class Executor:
         budget = ONE - result.leg1.per_contract
         for attempt in range(1 + self.risk.limits.hedge_retries):
             allowance = ZERO if attempt == 0 else self.risk.limits.hedge_max_loss_per_contract
-            price = max_buy_price(second_leg.market, self.fees, budget + allowance)
+            price = max_buy_price(second_leg.market, self.fees, budget + allowance,
+                                  second_leg.side)
             if price is None:
                 break
             req2 = self._order(second_leg, Action.BUY, remaining, price)
@@ -425,16 +432,18 @@ class Executor:
                       mark: Callable[..., float]) -> None:
         """Sells back contracts of leg with a reduce-only IOC below the current bid."""
         client = self.venues[leg.market.venue]
-        tick = leg.market.tick_size or Decimal("0.01")
-        try:
-            book = await client.get_orderbook(leg.market.venue_market_id)
-        except Exception as err:
-            log.warning("executor.unwind_book_failed", error=repr(err))
-            return
+        book = self.books(leg.market.venue, leg.market.venue_market_id) if self.books else None
+        if book is None or not book.synced:
+            try:
+                book = await client.get_orderbook(leg.market.venue_market_id)
+            except Exception as err:
+                log.warning("executor.unwind_book_failed", error=repr(err))
+                return
         bid = own_bid(book, leg.side)
         if bid is None:
             return
-        price = max(floor_tick(bid - self.risk.limits.unwind_slippage, tick), tick)
+        price = max(leg.market.floor_price(bid - self.risk.limits.unwind_slippage, leg.side),
+                    leg.market.min_tick())
         req = self._order(leg, Action.SELL, contracts, price)
         got = await self._send(req, result.unwound, mark, "unwind", result)
         if got is None:

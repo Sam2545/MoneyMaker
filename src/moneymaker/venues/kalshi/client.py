@@ -100,7 +100,9 @@ def parse_market(m: dict[str, Any]) -> Market:
     yes_label = m.get("yes_sub_title") or None
     full_title = f"{title}: {yes_label}" if yes_label and yes_label not in title else title
     rules = "\n\n".join(x for x in (m.get("rules_primary"), m.get("rules_secondary")) if x)
-    steps = [Decimal(r["step"]) for r in m.get("price_ranges") or [] if r.get("step")]
+    ranges = tuple((Decimal(r["start"]), Decimal(r["end"]), Decimal(r["step"]))
+                   for r in m.get("price_ranges") or []
+                   if r.get("step") and r.get("start") is not None and r.get("end") is not None)
     return Market(
         venue=Venue.KALSHI,
         venue_market_id=m["ticker"],
@@ -111,7 +113,9 @@ def parse_market(m: dict[str, Any]) -> Market:
         close_time=_ts(m.get("close_time")),
         expiration_time=_ts(m.get("latest_expiration_time") or m.get("expiration_time")),
         status=_STATUS.get(m.get("status", ""), MarketStatus.UNKNOWN),
-        tick_size=min(steps) if steps else Decimal("0.01"),
+        # The coarsest step is valid at every price; price_ranges give the finer ones.
+        tick_size=max((st for _, _, st in ranges), default=Decimal("0.01")),
+        price_ranges=ranges,
         exchange_index=m.get("exchange_index"),
         url=f"https://kalshi.com/markets/{m.get('event_ticker', m['ticker'])}",
         raw=m,

@@ -288,7 +288,9 @@ async def cmd_fee_check(venue: Venue, market_id: str, side: Side, price: str, co
     try:
         kw: dict = {}
         tick = Decimal("0.01")
+        stored = None
         if venue is Venue.KALSHI:
+            stored = await client.get_market(market_id)
             await require_kalshi_shard_cash(client, market_id, n * limit)
             series = series_ticker(market_id)
             mult = next((Decimal(str(x["fee_multiplier"])) for x in await client.list_series()
@@ -312,7 +314,9 @@ async def cmd_fee_check(venue: Venue, market_id: str, side: Side, price: str, co
             if bid is None:
                 print(f"WARNING: no bid to sell into; you hold {buy.filled} {side.value}")
             else:
-                sell_px = max(floor_tick(bid - Decimal("0.02"), tick), tick)
+                low = bid - Decimal("0.02")
+                sell_px = (max(stored.floor_price(low, side), stored.min_tick())
+                           if stored is not None else max(floor_tick(low, tick), tick))
                 sell = await client.place_order(OrderRequest(
                     venue, market_id, side, Action.SELL, buy.filled, sell_px, TimeInForce.IOC))
                 record["sell"] = print_fee_comparison("sell", venue, sell, **kw)

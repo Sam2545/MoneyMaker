@@ -851,6 +851,44 @@ def cents(x: Decimal) -> str:
     return f"{round(float(x) * 100, 2):g}¢"
 
 
+def order_ms(t: dict, stage: str) -> str | None:
+    """Returns one order's timing for an alert, "49 ms (book 14)", or None if not sent."""
+    send, ack = t.get(f"{stage}_send"), t.get(f"{stage}_ack")
+    if send is None or ack is None:
+        return None
+    book = t.get(f"{stage}_book")
+    return (f"{ack - send:.0f} ms" if book is None
+            else f"{ack - send:.0f} ms (book {book - send:.0f})")
+
+
+def timing_lines(plan: PairPlan, result: TradeResult) -> list[str]:
+    """Returns a trade alert's latency lines: the signal's age and start delay, each order's
+    answer time (and when the venue acted on it), and the whole trade."""
+    t = result.timings or {}
+    first = result.first or Venue.POLYMARKET_US
+    second = Venue.KALSHI if first is Venue.POLYMARKET_US else Venue.POLYMARKET_US
+    head = f"timing: signal {plan.signal_age_s * 1000:.0f} ms old"
+    if t.get("start_delay") is not None:
+        head += f", start +{t['start_delay']:.0f}"
+    lines = [head]
+    one = order_ms(t, "leg1")
+    if one:
+        lines.append(f"  {VENUE_NAME[first]} {one}")
+    tries = [f"leg2_{i}" for i in range(3) if order_ms(t, f"leg2_{i}")]
+    if len(tries) == 1:
+        lines.append(f"  {VENUE_NAME[second]} {order_ms(t, tries[0])}")
+    elif tries:  # answer times only, to fit a phone line
+        each = ", ".join(f"{t[f'{x}_ack'] - t[f'{x}_send']:.0f}" for x in tries)
+        lines.append(f"  {VENUE_NAME[second]} {len(tries)} tries: {each} ms")
+    back = order_ms(t, "unwind")
+    if back:
+        lines.append(f"  unwind {back}")
+    ends = [v for k, v in t.items() if k.endswith("_ack") or k.endswith("_resolved")]
+    if ends:
+        lines.append(f"  total {max(ends):.0f} ms")
+    return lines if len(lines) > 1 else []
+
+
 def no_fill_message(plan: PairPlan, result: TradeResult, label: str = "") -> tuple[str, str]:
     """Returns the phone alert for a trade whose first leg bought nothing: the order sent,
     its limit, the venue's round trip and why."""
@@ -861,8 +899,8 @@ def no_fill_message(plan: PairPlan, result: TradeResult, label: str = "") -> tup
     lines = [market_name(plan),
              f"{VENUE_NAME[first]} {leg.side.value.upper()} {plan.contracts:g} ct "
              f"up to {cents(limit)}: none filled"]
-    if "leg1_send" in t and "leg1_ack" in t:
-        lines.append(f"answered in {t['leg1_ack'] - t['leg1_send']:.0f} ms")
+    if order_ms(t, "leg1"):
+        lines.append(f"answered in {order_ms(t, 'leg1')}")
     lines.append(f"expected {signed_money(plan.expected_net)} · no money moved")
     note = (result.notes or {}).get("leg1")
     if note and note not in (result.reason or ""):
@@ -903,6 +941,7 @@ def trade_message(plan: PairPlan, result: TradeResult,
         lines.append(f"⚠ unwound {result.unwound.contracts:g} ct on {VENUE_NAME[first]}")
     if result.reason:
         lines.append(result.reason[:200])
+    lines += timing_lines(plan, result)
     if cash:
         spent = spend_by_venue(result)
         venues = [v for v in (Venue.KALSHI, Venue.POLYMARKET_US) if v in cash]

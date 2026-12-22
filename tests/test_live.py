@@ -515,11 +515,17 @@ async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(t
     assert t.reconciler.expected == {(K, "KX"): D(5), (P, "pm"): D(-5)}
     [(title, body)] = sent
     assert title == "MoneyMaker live: 5 ct hedged +$0.32"
-    assert body.splitlines()[1:] == [
+    lines = body.splitlines()
+    assert lines[1:5] == [
         "Polymarket NO 5 ct at 50¢", "Kalshi YES 5 ct at 40¢", "planned 5 ct, expected +$0.32",
-        "fees $0.18 · net +$0.32", "", "cash left", "  Kalshi $97.91 (-$2.09)",
-        "  Polymarket $47.41 (-$2.59)", "  total $145.32 (-$4.68)"]
-    assert max(len(line) for line in [title, *body.splitlines()]) <= 40
+        "fees $0.18 · net +$0.32"]
+    # latency: signal age and start delay, each order's answer (and book) time, the total
+    assert lines[5].startswith("timing: signal 1000 ms old, start +")
+    assert lines[6].startswith("  Polymarket ") and lines[6].endswith(")")
+    assert lines[7].startswith("  Kalshi ") and lines[8].startswith("  total ")
+    assert lines[9:] == ["", "cash left", "  Kalshi $97.91 (-$2.09)",
+                         "  Polymarket $47.41 (-$2.59)", "  total $145.32 (-$4.68)"]
+    assert max(len(line) for line in [title, *lines]) <= 40
 
 
 async def test_a_failed_cash_read_falls_back_to_an_estimate(tmp_path):
@@ -575,8 +581,9 @@ async def test_a_first_leg_that_fills_nothing_sends_a_short_no_fill_alert(tmp_pa
     [(title, body)] = sent
     assert title == "MoneyMaker live: no fill"
     lines = body.splitlines()
-    assert lines[1:4] == ["Polymarket NO 5 ct up to 50¢: none filled", "answered in 0 ms",
-                          "expected +$0.32 · no money moved"]
+    assert lines[1] == "Polymarket NO 5 ct up to 50¢: none filled"
+    assert lines[2].startswith("answered in ") and "(book " in lines[2]
+    assert lines[3] == "expected +$0.32 · no money moved"
     assert lines[4] == "first leg did not fill: best 0.70 (100 ct) beyond limit 0.50"
     assert t.filled == 0 and t.executor.risk.halted() is None
 

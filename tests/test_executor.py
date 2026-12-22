@@ -348,3 +348,57 @@ async def test_orders_record_the_venue_book_time_when_clocks_agree(tmp_path):
     t = r.timings
     assert t["leg1_send"] <= t["leg1_book"] <= t["leg1_ack"]
     assert "leg2_0_book" not in t
+
+
+def kalshi_tapered(mid="KX15"):
+    """A Kalshi 15-minute crypto market: 0.1-cent steps near 0 and 1, whole cents between."""
+    from moneymaker.venues.kalshi.client import parse_market
+
+    return parse_market({"ticker": mid, "title": "t", "price_ranges": [
+        {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+        {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+        {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]})
+
+
+def test_tapered_kalshi_ticks_by_price_and_side():
+    """Whole cents between 10 and 90 cents, tenths near 0 and 1, read on the YES price."""
+    m = kalshi_tapered()
+    assert m.tick_size == D("0.01") and m.min_tick() == D("0.001")
+    assert m.tick_at(D("0.565")) == D("0.01") and m.tick_at(D("0.095")) == D("0.001")
+    assert m.tick_at(D("0.095"), Side.NO) == D("0.001")  # YES 0.905
+    assert m.tick_at(D("0.5"), Side.NO) == D("0.01")
+    assert m.floor_price(D("0.5873")) == D("0.58")
+    assert m.floor_price(D("0.0987")) == D("0.098")
+    assert m.floor_price(D("0.9456"), Side.NO) == D("0.945")  # YES 0.0544: tenths
+    assert m.floor_price(D("0.4567"), Side.NO) == D("0.45")
+    old = m.model_copy(update={"price_ranges": (), "tick_size": D("0.001")})
+    assert old.tick_at(D("0.95")) == D("0.01")  # stored without ranges: whole cents
+
+
+def test_hedge_price_on_a_tapered_kalshi_market_is_a_whole_cent_mid_book():
+    """The break-even hedge price must be one Kalshi accepts: 0.584 budget -> whole cents."""
+    m = kalshi_tapered()
+    p = max_buy_price(m, FeeModel(), D("0.584"))
+    assert p is not None and p == p.quantize(D("0.01")) and D("0.1") <= p < D("0.584")
+    tail = max_buy_price(m, FeeModel(), D("0.0985"))
+    assert tail is not None and tail < D("0.0985") and tail == tail.quantize(D("0.001"))
+    no = max_buy_price(m, FeeModel(), D("0.584"), Side.NO)
+    assert no == no.quantize(D("0.01"))
+
+
+async def test_unwind_prices_from_the_streamed_book_over_the_rest_one(tmp_path):
+    """A stale REST book (YES 0.40/0.48) must not set the unwind price when the streamed book
+    has moved (YES 0.88/0.92): the NO sell goes out under the streamed NO bid of 0.08, not
+    the stale 0.52."""
+    stale = OrderBook(P, "pm-slug")
+    stale.replace([(D("0.40"), D(50))], [(D("0.48"), D(50))])
+    live = OrderBook(P, "pm-slug")
+    live.replace([(D("0.88"), D(50))], [(D("0.92"), D(50))])
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.07", "0.01")], book=stale)
+    kalshi = FakeVenue(K, [ack(K, "0", "0"), ack(K, "0", "0"), ack(K, "0", "0")])
+    ex = executor(kalshi, pm, tmp_path)
+    ex.books = lambda v, m: live if v is P else None
+    r = await ex.execute(plan())
+    unwind = pm.sent[1]
+    assert unwind.action is Action.SELL and unwind.price == D("0.03")  # 0.08 bid - 0.05 slip
+    assert r.status == "unwound"
