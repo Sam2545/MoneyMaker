@@ -1002,3 +1002,91 @@ async def test_positions_are_still_compared_right_up_to_close(tmp_path):
     await r.check()
     await r.check()
     assert "venue holds 0, bot expects -1" in r.risk.halted()
+
+
+# --- resume alerts ------------------------------------------------------------------------------
+
+def test_the_first_good_check_after_a_start_sends_the_resume_alert(tmp_path):
+    t, _, sent = live_trader({}, tmp_path)
+    t.watch_resume(datetime.now(UTC))
+    assert sent == [("MoneyMaker: trading resumed", "Was stopped: the monitor (re)started")]
+    t.watch_resume(datetime.now(UTC))
+    assert len(sent) == 1  # only once
+
+
+def test_a_halt_ending_sends_the_resume_alert_with_its_reason(tmp_path):
+    t, _, sent = live_trader({}, tmp_path)
+    t.watch_resume(datetime.now(UTC))
+    (tmp_path / "HALT").write_text("paused by hand\n")
+    t.watch_resume(datetime.now(UTC))
+    assert len(sent) == 1  # halting itself is not a resume
+    (tmp_path / "HALT").unlink()
+    t.watch_resume(datetime.now(UTC))
+    assert sent[-1] == ("MoneyMaker: trading resumed", "Was stopped: halted: paused by hand")
+
+
+def test_stale_position_checks_recovering_send_the_resume_alert(tmp_path):
+    t, _, sent = live_trader({}, tmp_path)
+    t.watch_resume(datetime.now(UTC))
+    t.reconciler.last_ok = datetime.now(UTC) - timedelta(seconds=500)
+    t.watch_resume(datetime.now(UTC))
+    t.reconciler.last_ok = datetime.now(UTC)
+    t.watch_resume(datetime.now(UTC))
+    assert len(sent) == 2 and "positions last reconciled 500 s ago" in sent[-1][1]
+
+
+def test_a_position_difference_being_checked_again_does_not_alert(tmp_path):
+    """A one-check difference holds trades for about 30 s; it is not a stop worth an alert."""
+    t, _, sent = live_trader({}, tmp_path)
+    t.watch_resume(datetime.now(UTC))
+    t.reconciler.strikes = {"pos:x": 1}
+    t.watch_resume(datetime.now(UTC))
+    t.reconciler.strikes = {}
+    t.watch_resume(datetime.now(UTC))
+    assert len(sent) == 1
+
+
+def test_a_slow_venue_pause_ending_calls_on_resume():
+    async def go():
+        clk = FakeClock()
+        reads = iter([50.0, 60.0, 40.0])
+
+        async def check():
+            return next(reads)
+
+        resumed = []
+        pause = SlowVenuePause(health={P: check}, clock=lambda: clk.now, sleep=clk.sleep,
+                               on_resume=lambda v, why: resumed.append((v, why)))
+        pause.note(None, timed(80, 20, "leg1: polymarket_us: rejected: Max Delay Exceeded"), NOW)
+        await _settle(pause)
+        assert resumed == [(P, "Polymarket rejected an order for latency")]
+    asyncio.run(go())
+
+
+def test_a_timed_pause_ending_calls_on_resume_once():
+    resumed = []
+    pause = SlowVenuePause(max_ack_ms=1000, window=5, pause_s=300,
+                           on_resume=lambda v, why: resumed.append(v))
+    for i in range(5):
+        pause.note(None, timed(1500, 20), NOW + timedelta(seconds=i))
+    assert pause.reason(NOW + timedelta(seconds=6)) and not resumed
+    assert pause.reason(NOW + timedelta(seconds=400)) is None
+    assert pause.reason(NOW + timedelta(seconds=401)) is None
+    assert resumed == [P]
+
+
+def test_the_trader_turns_a_venue_resume_into_an_alert(tmp_path):
+    t, _, sent = live_trader({}, tmp_path)
+    t.venue_resumed(P, "Polymarket order round trips p90 1,500 ms (limit 1000 ms)")
+    assert sent[-1][0] == "MoneyMaker: trading resumed" and "Polymarket answers" in sent[-1][1]
+
+
+def test_a_restart_while_halted_names_the_halt_when_trading_resumes(tmp_path):
+    (tmp_path / "HALT").write_text("trade cap reached\n")
+    t, _, sent = live_trader({}, tmp_path)
+    t.watch_resume(datetime.now(UTC))
+    assert sent == []
+    (tmp_path / "HALT").unlink()
+    t.watch_resume(datetime.now(UTC))
+    assert sent == [("MoneyMaker: trading resumed",
+                     "Was stopped: the monitor (re)started; halted: trade cap reached")]

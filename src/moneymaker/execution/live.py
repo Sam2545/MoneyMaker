@@ -424,6 +424,8 @@ class SlowVenuePause:
     resumed_at: datetime | None = None
     task: asyncio.Task | None = None
     pauses: int = 0
+    # Called with the venue and why it was paused when a pause ends (the resume alert).
+    on_resume: Callable[[Venue | None, str], None] = lambda venue, why: None
 
     def note(self, plan: PairPlan, result: TradeResult, now: datetime) -> None:
         """Records the round trips of a trade's orders and any latency rejection."""
@@ -488,6 +490,7 @@ class SlowVenuePause:
                          check_ms=[round(x, 1) for x in times])
                 self.acks.pop(venue, None)  # the slow round trips are no longer current
                 self.until, self.resumed_at = None, now
+                self._resumed(venue)
                 return
             self.wait_s = min(self.wait_s * 2, self.max_pause_s)
             self.until = self.clock() + timedelta(seconds=self.wait_s)
@@ -513,7 +516,16 @@ class SlowVenuePause:
         checking = self.task is not None and not self.task.done()
         if now < self.until or checking:
             return f"paused: {self.why}"
+        # A pause without a health check ends when its wait runs out.
+        self.until = None
+        self._resumed(self.venue)
         return None
+
+    def _resumed(self, venue: Venue | None) -> None:
+        try:
+            self.on_resume(venue, self.why)
+        except Exception as exc:
+            log.warning("live.resume_alert_failed", error=repr(exc)[:200])
 
 
 
@@ -660,6 +672,9 @@ class LiveTrader(AutoTrader):
     first_cash: dict[Venue, Decimal] = field(default_factory=dict)
     # Start time of each trade in flight, so dry-run keeps their cash reservations.
     inflight: dict[int, datetime] = field(default_factory=dict)
+    # Why trading is stopped (halt, or no current position check), or None while it can trade.
+    # It starts stopped, so the first good check after a restart sends the resume alert too.
+    stopped_for: str | None = "the monitor (re)started"
 
     @property
     def label(self) -> str:
@@ -827,6 +842,47 @@ class LiveTrader(AutoTrader):
         if self.watch is not None:
             self.watch.sized(pair, sizing, depth, self.limits.max_contracts, datetime.now(UTC))
 
+    def stop_reason(self, now: datetime) -> str | None:
+        """Returns why trading is stopped for longer than a moment: a halt, or positions not
+        reconciled (yet, or for too long). Feed-lag holds and a position difference being
+        checked again last seconds and are left out; slow-venue pauses alert on their own."""
+        halted = self.executor.risk.halted()
+        if halted:
+            return f"halted: {halted}"
+        if self.reconciler is not None:
+            if self.reconciler.last_ok is None:
+                return "positions not yet reconciled"
+            age = (now - self.reconciler.last_ok).total_seconds()
+            if age > self.reconciler.stale_s:
+                return f"positions last reconciled {age:,.0f} s ago"
+        return None
+
+    def watch_resume(self, now: datetime) -> None:
+        """Sends the resume alert when trading was stopped and no longer is."""
+        reason = self.stop_reason(now)
+        if reason is not None:
+            if self.stopped_for is None:
+                self.stopped_for = reason
+            elif reason.startswith("halted") and reason not in self.stopped_for:
+                self.stopped_for += f"; {reason}"  # a halt is worth naming beside the first
+            return
+        if self.stopped_for is None:
+            return
+        was, self.stopped_for = self.stopped_for, None
+        log.info("live.resumed", stopped_for=was)
+        try:
+            self.notify(f"MoneyMaker{self.label}: trading resumed", f"Was stopped: {was}",
+                        tags="arrow_forward")
+        except Exception as exc:
+            log.warning("live.resume_alert_failed", error=repr(exc)[:200])
+
+    def venue_resumed(self, venue: Venue | None, why: str) -> None:
+        """Sends the resume alert when a slow-venue pause ends."""
+        name = VENUE_NAME.get(venue, "a venue") if venue is not None else "a venue"
+        log.info("live.resumed", stopped_for=f"slow venue: {why}")
+        self.notify(f"MoneyMaker{self.label}: trading resumed",
+                    f"{name} answers normally again; it was paused: {why}", tags="arrow_forward")
+
     async def run(self, every_s: float) -> None:
         """Reconciles and checks balances every every_s seconds until cancelled."""
         while True:
@@ -835,6 +891,10 @@ class LiveTrader(AutoTrader):
                     await self.reconciler.check()
                 except Exception as exc:
                     log.warning("live.reconcile_failed", error=repr(exc)[:300])
+            try:
+                self.watch_resume(datetime.now(UTC))
+            except Exception as exc:
+                log.warning("live.resume_check_failed", error=repr(exc)[:200])
             if self.watch is not None and self.reconciler and self.reconciler.readings:
                 try:
                     self.refresh_treasury(datetime.now(UTC))

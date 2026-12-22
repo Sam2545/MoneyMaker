@@ -81,8 +81,9 @@ real balances.
   bot's own fills say. Any resting order there is wrong, because the bot only sends IOC orders.
   A difference seen on two checks in a row halts trading and sends an urgent alert. Markets
   outside the watched set (your manual sports trades) are ignored. **Do not trade the watched
-  15-minute crypto markets by hand while the bot is live.** Positions are compared until 60 s after
-  a market closes, since settlement can clear them any time after that. On restart the bot reloads
+  15-minute crypto markets by hand while the bot is live.** Positions are compared only until the
+  pair's window ends (its earlier close: a PM 15-minute market lists its close 30 minutes after the
+  window), since both venues may clear a position within seconds of close. On restart the bot reloads
   what it holds from the last 6 hours of its journal. No trades start until the first check has
   passed, or while the last one is older than `LIVE_RECONCILE_STALE_S` (120 s). A check that
   overlaps a trade is thrown away.
@@ -106,7 +107,8 @@ real balances.
   unhedged, the daily loss limit.
 
 Every halt writes the halt file, and the phone gets an urgent alert when it appears. To resume, find
-out why, fix it, delete the file and restart the monitor.
+out why, fix it, delete the file and restart the monitor. The first good position check after that
+sends the resume alert.
 
 ## 5. Alerts
 
@@ -118,6 +120,7 @@ halt alerts always use `NTFY_TOPIC`.
 |---|---|---|
 | Trade | Every trade that bought anything, in live and dry-run, as soon as it ends. It shows what filled at what price, fees and net, and each venue's cash left, read fresh from both venues (Kalshi on the trade's shard). If that read fails, it uses the last position check minus the trade's spend, marked "estimated". In dry-run it shows the virtual cash. The read runs beside trading and never delays the next trade. A first leg that did not fill sends a short no-fill alert instead (the order, its limit, the venue's answer time), not urgent | when it did not end hedged |
 | Halted | Any halt file appears | yes |
+| Trading resumed | Trading was stopped and can trade again: the first good position check after a start, a halt file removed, position checks current again after going stale, or a slow-venue pause ending. Says why it was stopped. Not sent for feed-lag holds or a difference being checked again, which last seconds. Log: `live.resumed` | no |
 | Positions do not match | Position check halts | yes |
 | Cash is limiting trades | A trade was cut below the book and limits, or refused, by a venue's cash; at most hourly per venue | yes |
 | Cash low in ~N days | A venue's free cash, at its drain rate from settled trades over `LIVE_DRAIN_DAYS` (3), funds full-size trades for under `LIVE_BALANCE_ALERT_DAYS` (5) days; at most every 12 h per venue. Says how much to top up and what the other venue could release | no |
