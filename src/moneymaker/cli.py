@@ -619,7 +619,8 @@ def cmd_replay(args) -> None:
                            latency=LatencyModel.parse(args.latency), fill_model=args.fill_model,
                            lag_q=int(args.fill_lag[1:]) / 100, max_age=args.max_age,
                            seed=args.seed, check=not args.no_check,
-                           feed_gate=not args.no_feed_gate)
+                           feed_gate=not args.no_feed_gate,
+                           max_pm_book_ms=args.max_pm_book_ms)
         print("\n".join(summary_lines(rr, strategy)))
         if not args.no_save:
             print(f"stored as replay run {save(db, rr, strategy)}")
@@ -1253,7 +1254,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--until", help="window end (ISO, UTC unless given; default now)")
     p.add_argument("--latency", default="probe",
                    help="probe (draw from the probes), p50/p90/p99, idle (cold), or PM_MS,K_MS")
-    p.add_argument("--fill-model", choices=["lagged", "paper"], default="lagged")
+    p.add_argument("--fill-model", choices=["exchange", "lagged", "paper"], default="exchange",
+                   help="exchange (default): fill the PM leg against PM's book on PM's clock")
+    p.add_argument("--max-pm-book-ms", type=float,
+                   help="refuse entries while the PM book is older than this on PM's clock")
     p.add_argument("--fill-lag", default="p50", help="feed-lag quantile for lagged fills")
     p.add_argument("--max-age", type=float, default=1.0, help="stop looking after this age")
     p.add_argument("--seed", type=int, default=1)

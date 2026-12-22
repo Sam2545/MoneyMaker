@@ -15,7 +15,14 @@ from datetime import UTC, datetime
 
 from moneymaker.research import feedgate
 from moneymaker.research.latency import Latencies, LatencyModel, ProbeRuns, quantile
-from moneymaker.research.replay import EdgeCache, EpisodeResult, ExecParams, RunConfig, run
+from moneymaker.research.replay import (
+    DEFAULT_FILL_MODEL,
+    EdgeCache,
+    EpisodeResult,
+    ExecParams,
+    RunConfig,
+    run,
+)
 from moneymaker.research.runs import LATE_S, TRADED, recorded_hours, tape_lags, totals
 from moneymaker.research.strategies import (
     EntrySpec,
@@ -163,7 +170,8 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, Entry
                 continue
             params = replace(ExecParams(), **dict(sc.exec_changes))
             results = run(eps, entry_strategy(age, params), lat.draw,
-                          RunConfig("lagged", lag_pm, lag_k, max(entry_max_age(age), 1.0), seed,
+                          RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k,
+                                    max(entry_max_age(age), 1.0), seed,
                                     gate if sc.feed_gate else None))
             table[label][sc.name] = scenario_row(results, hours)
             if sc is SCENARIOS[0]:
@@ -175,7 +183,8 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, Entry
         for pm_ms in BREAKEVEN_PM_MS:
             lat = Latencies(LatencyModel.parse(f"{pm_ms},{k_ms}"), probes, ts(since), ts(until))
             results = run(episodes, entry_strategy(age), lat.draw,
-                          RunConfig("lagged", lag_pm, lag_k, max(entry_max_age(age), 1.0), seed,
+                          RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k,
+                                    max(entry_max_age(age), 1.0), seed,
                                     gate), cache)
             if scenario_row(results, hours)["per_day"] > 0:
                 breakeven = pm_ms

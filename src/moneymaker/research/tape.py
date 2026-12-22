@@ -72,6 +72,31 @@ class Tape:
         i = self.index_at(t)
         return self.states[i] if i >= 0 else None
 
+    def pm_at_exchange(self, t: float, horizon: float = 2.0) -> State | str | None:
+        """Returns the latest state whose PM book carries a Polymarket exchange time at or
+        before t: the PM book as it was on Polymarket's clock at t, however late it reached us.
+        Looks through states received up to horizon seconds after t. Returns "beyond" when the
+        tape ends before then, and falls back to the state received at t when no state in reach
+        carries an exchange time."""
+        best = None
+        stamped = False
+        i = max(self.index_at(t - horizon), 0)
+        while i < len(self.states):
+            st = self.states[i]
+            if st.t > t + horizon:
+                break
+            if st.pm_exchange_t is not None:
+                stamped = True
+                if st.pm_exchange_t <= t + 1e-9:
+                    best = st
+            i += 1
+        else:
+            if not self.states or self.states[-1].t < t + horizon:
+                return "beyond"
+        if not stamped:
+            return self.at(t)
+        return best
+
     def first_at_or_after(self, t: float) -> int:
         """Returns the index of the first state at or after t (len(states) if none)."""
         return bisect.bisect_left(self.times, t - 1e-6)

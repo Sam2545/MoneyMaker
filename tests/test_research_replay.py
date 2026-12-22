@@ -263,3 +263,23 @@ def test_probe_latency_uses_the_run_before_the_trade():
         in ((0.05, 0.01), (0.2, 0.01))
     assert Timing(0.06, 0.015, 0.08, 0.007, "lagged").read_after_send("pm") == pytest.approx(0.11)
     assert ExecParams().retries == 2
+def test_exchange_fill_reads_pm_book_on_pm_clock():
+    """A PM move made before our order arrived but published late must count: on PM's clock
+    the ask was gone when the order landed, though our feed still showed it."""
+    from moneymaker.research.tape import State, Tape
+
+    def st(t, ex, ask):
+        return State(t, True, True, [], [], [(0.40, 50.0)], [(ask, 50.0)], t, ex, 0.0, 0.0)
+
+    tape = Tape()
+    for s in (st(10.000, 9.950, 0.45),   # what we saw at the signal
+              st(10.400, 10.010, 0.60)):  # moved on PM at 10.010, reached us 390 ms later
+        tape.times.append(s.t)
+        tape.states.append(s)
+    for _ in range(3):
+        tape.times.append(tape.times[-1] + 1.0)
+        tape.states.append(st(tape.times[-1], tape.times[-1] - 0.03, 0.60))
+    assert tape.pm_at_exchange(10.005).pm_asks[0][0] == 0.45   # before the move
+    assert tape.pm_at_exchange(10.020).pm_asks[0][0] == 0.60   # after it, on PM's clock
+    assert tape.at(10.020).pm_asks[0][0] == 0.45               # our receive-time view
+    assert tape.pm_at_exchange(13.5) == "beyond"

@@ -7,8 +7,11 @@ break-even with retries, then any unhedged PM contracts sold back. Orders fill a
 books, at most depth_fraction of each level, with fees from the pair's recorded fee parameters.
 
 Fill timing: `paper` fills each order against our view of the book when its ack returns, as the
-paper simulator does. `lagged` (the default) fills it against the book the order met at the
-exchange: our view at send + half the round trip + that venue's feed lag.
+paper simulator does. `lagged` fills it against the book the order met at the exchange: our
+view at send + half the round trip + that venue's feed lag. `exchange` (the default) fills the
+PM leg against PM's book as it stood on PM's own clock when the order arrived (send + half the
+round trip), read from the exchange times on the tape, so a move PM made before our order but
+published late still counts; the Kalshi legs fill as `lagged`.
 
 Our orders never take liquidity off the tape, and only the recorded levels can fill.
 """
@@ -24,6 +27,8 @@ from typing import Protocol
 from moneymaker.research.tape import Episode, Levels, State, Tape
 
 EPS = 1e-9
+# The fill model the nightly search and stress runs use (and `moneymaker replay` by default).
+DEFAULT_FILL_MODEL = "exchange"
 CENT = Decimal("0.01")
 DETECT_MIN_EDGE = 0.002
 TOP_LEVELS = 5
@@ -337,7 +342,7 @@ class Timing:
     def read_after_send(self, venue: str) -> float:
         """Returns how long after sending an order the book it fills against is read."""
         rt, lag = (self.pm_s, self.lag_pm_s) if venue == "pm" else (self.k_s, self.lag_k_s)
-        return rt if self.model == "paper" else rt / 2 + lag
+        return rt if self.model == "paper" else rt / 2 + lag  # exchange: Kalshi as lagged
 
 
 @dataclass
@@ -432,7 +437,11 @@ def simulate(ep: Episode, s: State, edge: PairEdge, params: ExecParams, timing: 
         limit = pp if best is None else max(best, pp)
     limit = round(limit + params.leg1_extra, 6)
     out.pm_limit = limit
-    b = book(s.t + timing.read_after_send("pm"))
+    if timing.model == "exchange":
+        arrive = s.t + timing.pm_s / 2
+        b = "beyond" if arrive > ep.until + EPS else tape.pm_at_exchange(arrive)
+    else:
+        b = book(s.t + timing.read_after_send("pm"))
     if b == "beyond":
         return replace(out, outcome="unknown")
     t = s.t + timing.pm_s
@@ -542,12 +551,15 @@ class Strategy(Protocol):
 class RunConfig:
     """How a replay run times its trades."""
 
-    fill_model: str = "lagged"
+    fill_model: str = DEFAULT_FILL_MODEL
     lag_pm_s: float = 0.082
     lag_k_s: float = 0.007
     max_age: float = 1.0
     seed: int = 1
     gate: object | None = None     # research.feedgate.FeedGate: refuse entries while it is behind
+    # Refuse an entry while the PM book is older than this on PM's clock (receive time minus
+    # its exchange time), then try again on the next state; None turns the gate off.
+    max_pm_book_ms: float | None = None
 
 
 @dataclass
@@ -573,13 +585,15 @@ def replay_episode(ep: Episode, strategy: Strategy, draw: Callable[[float], tupl
     first entry. Without an entry the outcome is not_alive (the opportunity ended first),
     skipped (the strategy declined while it was alive), unknown (our view of it ended) or
     feed_behind (the strategy wanted to enter but config.gate held every such state, as the
-    live trader refuses while a feed is behind; it then tries again on the next state)."""
+    live trader refuses while a feed is behind; it then tries again on the next state) or
+    pm_stale (config.max_pm_book_ms held every such state)."""
     tape = ep.tape
     i = tape.first_at_or_after(ep.start + strategy.min_age)
-    held = False
+    held = stale = False
 
     def none(outcome: str) -> EpisodeResult:
-        return EpisodeResult(ep, False, "feed_behind" if held else outcome)
+        return EpisodeResult(ep, False, "feed_behind" if held else
+                             "pm_stale" if stale else outcome)
 
     while i < len(tape.states):
         s = tape.states[i]
@@ -595,6 +609,11 @@ def replay_episode(ep: Episode, strategy: Strategy, draw: Callable[[float], tupl
             params = strategy.decide(state)
             if params is not None and config.gate is not None and config.gate.behind(s.t):
                 held = True
+                params = None
+            if (params is not None and config.max_pm_book_ms is not None
+                    and s.pm_exchange_t is not None
+                    and (s.t - s.pm_exchange_t) * 1000 > config.max_pm_book_ms):
+                stale = True
                 params = None
             if params is not None:
                 pm_s, k_s = draw(s.t)

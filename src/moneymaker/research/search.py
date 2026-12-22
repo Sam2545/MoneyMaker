@@ -25,7 +25,13 @@ import numpy as np
 
 from moneymaker.research import feedgate
 from moneymaker.research.latency import Latencies, LatencyModel, ProbeRuns
-from moneymaker.research.replay import EdgeCache, ExecParams, RunConfig, run
+from moneymaker.research.replay import (
+    DEFAULT_FILL_MODEL,
+    EdgeCache,
+    ExecParams,
+    RunConfig,
+    run,
+)
 from moneymaker.research.runs import LATE_S, TRADED, code_version, recorded_hours, tape_lags
 from moneymaker.research.strategies import FixedAge
 from moneymaker.research.tape import Episode, load_episodes, ts, utc_text
@@ -257,7 +263,7 @@ def search(db: sqlite3.Connection, since: str, until: str, cfg: SearchConfig,
     episodes = load_episodes(db, since, until)
     gate = feedgate.build(episodes, feedgate.GateLimits.from_settings()) if cfg.feed_gate else None
     lag_pm, lag_k = tape_lags(episodes, 0.5, gate)
-    run_config = RunConfig("lagged", lag_pm, lag_k, max(ages), cfg.seed, gate)
+    run_config = RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k, max(ages), cfg.seed, gate)
     lat = Latencies(LatencyModel.parse(cfg.latency), ProbeRuns.load(db), ts(since), ts(until))
     m = profit_matrix(episodes, ages, lat.draw, run_config, exec_params or ExecParams(),
                       cfg.include_late)

@@ -120,7 +120,21 @@ was quiet). Over Dec 17-19: PM median 33 ms, p90 104 ms, p99 1.2 s; Kalshi 7 ms;
 heartbeat median is 44 ms. (Until 2026-12-19 every state was counted, which gave PM 85 ms and made early
 entries look worse.) The paper trader fills at the ack time against the live view, which flatters early
 entries. The replay's `--fill-model paper` reproduces that for the paper-trade check;
-`lagged` (the default) uses the table above.
+`lagged` uses the table above.
+
+`exchange` (the default since 2026-12-22, and what the nightly search and stress use) fills the PM IOC
+against PM's book as it stood on PM's own clock when the order arrived (`td + L_pm/2`): the latest
+taped state whose `pm_exchange_at` is at or before then, however late it was received
+(`Tape.pm_at_exchange`, looking up to 2 s ahead). PM's feed falls ~400 ms behind in sharp moves, so a
+book PM had already repriced looks fillable under `lagged`; on the 14 live orders of 2026-12-22 with a
+tape, `exchange` called fill/no-fill right on 9 and `lagged` on 7, and over Dec 15-22 it cut replay
+profit from $12.14 to $8.24 a day. It still cannot see races lost to other traders in the same few ms,
+so it remains optimistic. Kalshi legs fill as `lagged`.
+
+`--max-pm-book-ms N` refuses entries while the PM book is older than N ms on PM's clock (outcome
+`pm_stale`). Tested 2026-12-22 at 60-200 ms: every setting earned less than no gate (80 ms: $1.56 a day
+against $8.24), because a quiet PM book looks as old as a late one and no-fills cost nothing, so the
+live trader does not use it.
 
 **Feed gate** (`research/feedgate.py`, on by default; `--no-feed-gate` turns it off). Live, the paper
 trader refuses while a feed's newest message was read over its lag limit (PM 400, Kalshi 150 ms), and
@@ -399,7 +413,7 @@ src/moneymaker/research/
 | Command | Does |
 |---|---|
 | `moneymaker research-pull [--check]` | pull and verify; `--check` only compares counts (built) |
-| `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model lagged\|paper]` | one replay run, printed summary, stored in `replay_runs` / `replay_results` (built; see `--help` for the price and size options) |
+| `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model exchange\|lagged\|paper] [--max-pm-book-ms N]` | one replay run, printed summary, stored in `replay_runs` / `replay_results` (built; see `--help` for the price and size options) |
 | `moneymaker research-features [--days N]` | build or extend `feature_rows` |
 | `moneymaker research-survival [--days 7]` | Kaplan-Meier curves per stratum of the 15-minute up/down series (built) |
 | `moneymaker research-search [--days 7]` | grid search and support (built) |
