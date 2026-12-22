@@ -232,6 +232,9 @@ class Reconciler:
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     stale_s: float = 120.0
     label: str = ""
+    # False: read balances only and never compare positions or orders, for a dry run beside
+    # the live trader, whose real positions are not this trader's.
+    compare: bool = True
     expected: dict[tuple[Venue, str], Decimal] = field(default_factory=dict)
     added_at: dict[tuple[Venue, str], datetime] = field(default_factory=dict)
     closes: dict[tuple[Venue, str], datetime | None] = field(default_factory=dict)
@@ -330,7 +333,7 @@ class Reconciler:
         actual = {(p.venue, p.market_id): p.contracts for ps in positions.values() for p in ps}
         problems: dict[str, str] = {}
         compared: set[tuple[Venue, str]] = set()
-        for key in set(scope) | set(self.expected):
+        for key in (set(scope) | set(self.expected)) if self.compare else ():
             close = scope.get(key, self.closes.get(key))
             if close is not None and now >= close + CLOSE_GRACE:
                 continue
@@ -342,7 +345,7 @@ class Reconciler:
                 venue, market = key
                 problems[f"pos:{venue.value}:{market}"] = (
                     f"{VENUE_NAME[venue]} {market}: venue holds {have:g}, bot expects {want:g}")
-        for venue, os_ in orders.items():
+        for venue, os_ in orders.items() if self.compare else ():
             for o in os_:
                 if (venue, o.market_id) in scope:
                     problems[f"ord:{venue.value}:{o.order_id}"] = (

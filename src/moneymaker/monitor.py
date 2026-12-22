@@ -250,11 +250,14 @@ class Monitor:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         session_uid: str | None = None,
         feed_stale_s: float | None = 10.0,
+        record_episodes: bool = True,
     ) -> None:
         """Stores the store, fee model, pricing threshold, summary directory, clock and session.
 
         feed_stale_s is how long a venue may send no book update before all its books are
-        treated as stale; None turns the guard off.
+        treated as stale; None turns the guard off. Without record_episodes closed episodes
+        are not written or logged (the live process, live_process.py, leaves that to the
+        monitor and keeps database writes off its event loop).
         """
         self.store = store
         self.fee_model = fee_model or make_fee_model()
@@ -268,7 +271,8 @@ class Monitor:
         self.venue_seen: dict[str, datetime] = {}
         self.stale: dict[str, datetime] = {}
         self.stale_events = 0
-        self.tracker = EpisodeTracker(self._store_episode, session_uid)
+        self.tracker = EpisodeTracker(
+            self._store_episode if record_episodes else self._drop_episode, session_uid)
         self.updates = 0
         self.evaluations = 0
         self.errors = 0
@@ -328,6 +332,17 @@ class Monitor:
                  label=row["label"], duration_s=round(row["duration_s"], 2),
                  max_net=round(row["max_net"], 2), max_contracts=row["max_contracts"],
                  max_cents=round(row["max_cents_per_contract"], 2))
+
+    def _drop_episode(self, episode: Episode) -> None:
+        """Forgets a closed episode's books' best levels and hands it to the close listeners,
+        without writing or logging it."""
+        self.forget_tops(episode.kalshi_id, episode.pm_id)
+        for listener in self.close_listeners:
+            try:
+                listener(episode)
+            except Exception as exc:
+                log.warning("monitor.on_close_failed", pair=episode.kalshi_id,
+                            error=repr(exc)[:200])
 
     def set_pairs(self, pairs: Sequence[MonitoredPair]) -> tuple[set[str], set[str]]:
         """Replaces the watched pairs, closing episodes of dropped ones; returns needed ids.
