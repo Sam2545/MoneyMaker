@@ -516,7 +516,7 @@ async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(t
     [(title, body)] = sent
     assert title == "MoneyMaker live: 5 ct hedged +$0.32"
     lines = body.splitlines()
-    assert lines[1] == "tried 04:00:01.000 PT (12:00:01 UTC)"
+    assert lines[1] == "at 4:00:01 AM PT"
     del lines[1]
     assert lines[1:5] == [
         "Polymarket NO 5 ct at 50¢", "Kalshi YES 5 ct at 40¢", "planned 5 ct, expected +$0.32",
@@ -583,7 +583,7 @@ async def test_a_first_leg_that_fills_nothing_sends_a_short_no_fill_alert(tmp_pa
     [(title, body)] = sent
     assert title == "MoneyMaker live: no fill"
     lines = body.splitlines()
-    assert lines[1] == "tried 04:00:01.000 PT (12:00:01 UTC)"
+    assert lines[1] == "at 4:00:01 AM PT"
     del lines[1]
     assert lines[1] == "Polymarket NO 5 ct up to 50¢: none filled"
     assert lines[2].startswith("answered in ") and "(book " in lines[2]
@@ -1096,22 +1096,21 @@ def test_a_restart_while_halted_names_the_halt_when_trading_resumes(tmp_path):
                      "Was stopped: the monitor (re)started; halted: trade cap reached")]
 
 
-def test_paper_lines_show_the_twin_and_any_pm_clock_change():
+def test_paper_lines_show_only_paper_after_its_pm_clock_check():
     from moneymaker.execution.live import paper_lines
 
     corrected = {"status": "no_fill", "contracts": D(0), "net": D(0), "reason": "",
                  "clock": {"contracts": "0", "paper_contracts": "5", "late_ms": 412.0,
                            "unseen": True},
                  "was": {"status": "hedged", "contracts": D(5), "net": D("0.32")}}
-    assert paper_lines(corrected) == ["paper: filled 5 ct +$0.32", "  PM clock: no fill",
-                                      "  PM update 412 ms late"]
+    assert paper_lines(corrected) == ["paper: no fill"]
     agrees = {"status": "hedged", "contracts": D(5), "net": D("0.32"), "reason": "",
               "clock": {"contracts": "5", "paper_contracts": "5", "late_ms": 30.0,
                         "unseen": False}}
-    assert paper_lines(agrees) == ["paper: filled 5 ct +$0.32", "  PM clock agrees"]
+    assert paper_lines(agrees) == ["paper: filled 5 ct +$0.32"]
     refused = {"status": "refused", "contracts": D(0), "net": D(0),
                "reason": "edge 0.0084/ct is below 0.01"}
-    assert paper_lines(refused) == ["paper: refused", "  edge 0.0084/ct is below 0.01"]
+    assert paper_lines(refused) == ["paper: refused"]
     assert paper_lines(None, missing="no attempt") == ["paper: no attempt"]
 
 

@@ -984,42 +984,23 @@ PACIFIC = ZoneInfo("America/Los_Angeles")
 
 
 def tried_line(plan: PairPlan) -> str:
-    """Returns when the trade was tried, Pacific to the millisecond with UTC for the logs:
-    "tried 08:06:03.839 PT (16:06:03 UTC)"."""
-    at = plan.detected_at.astimezone(UTC)
-    return (f"tried {at.astimezone(PACIFIC):%H:%M:%S}.{at.microsecond // 1000:03d} PT "
-            f"({at:%H:%M:%S} UTC)")
+    """Returns when the trade was tried, in Pacific time to the second: "at 8:06:03 AM PT"."""
+    at = plan.detected_at.astimezone(PACIFIC)
+    return f"at {at:%I:%M:%S %p}".replace("at 0", "at ", 1) + " PT"
 
 
 def paper_lines(value: dict | None, missing: str = "no attempt") -> list[str]:
-    """Returns the alert's lines for the paper trade on the same signal (paper.outcome()):
-    its result as journaled, and the PM clock check when it changed it or found a fill paper
-    missed. Each line fits a phone."""
+    """Returns the alert's line for the paper trade on the same signal (paper.outcome()), as it
+    stands after paper's PM clock check: "paper: filled 10 ct +$0.55", "paper: no fill",
+    "paper: refused" or "paper: no attempt"."""
     if value is None:
         return [f"paper: {missing}"]
-
-    def said(v: dict) -> str:
-        status = "filled" if v["status"] == "hedged" else v["status"].replace("_", " ")
-        if v["status"] in ("no_fill", "refused") or not v["contracts"]:
-            return status
-        return f"{status} {v['contracts']:g} ct {signed_money(v['net'])}"
-
-    out = []
-    was, clock = value.get("was"), value.get("clock")
-    if was is not None:
-        out.append(f"paper: {said(was)}")
-        out.append(f"  PM clock: {said(value)}"[:40])
-    else:
-        out.append(f"paper: {said(value)}"[:40])
-        if clock is not None and Decimal(clock["contracts"]) > Decimal(clock["paper_contracts"]):
-            out.append(f"  PM clock: {Decimal(clock['contracts']):g} ct fillable")
-        elif clock is not None:
-            out.append("  PM clock agrees")
-    if clock is not None and clock.get("unseen"):
-        out.append(f"  PM update {clock['late_ms']:.0f} ms late")
-    if value["status"] == "refused" and value.get("reason"):
-        out.append(f"  {value['reason']}"[:40])
-    return out
+    if value["status"] == "refused":
+        return ["paper: refused"]
+    if value["status"] == "no_fill" or not value["contracts"]:
+        return ["paper: no fill"]
+    status = "filled" if value["status"] == "hedged" else value["status"].replace("_", " ")
+    return [f"paper: {status} {value['contracts']:g} ct {signed_money(value['net'])}"[:40]]
 
 
 def timing_lines(plan: PairPlan, result: TradeResult) -> list[str]:
