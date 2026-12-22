@@ -236,3 +236,23 @@ def test_refit_stores_one_row_per_stratum_and_reports(tmp_path):
         "0.1-0.2": (1, 0.0), "0.8-0.9": (3, 0.667)}
     assert math.isclose(cal["brier"], (0.15**2 * 2 + 0.85**2 + 0.15**2) / 4)
     assert "Brier" in "\n".join(calibration_lines(store.db, "0", 0.35))
+
+
+def test_refit_in_a_separate_process_gives_the_same_fit(tmp_path):
+    """The monitor's process refit should store the same strata as a thread refit."""
+    _mon, _clock, store, eng = engine_setup(tmp_path, [(1.0, True)] * 40)
+    store.add_opportunity({
+        "kalshi_id": "K", "pm_id": "p", "label": "L", "started_at": iso(T0 - timedelta(hours=1)),
+        "ended_at": iso(T0), "duration_s": 0.7, "max_cents_per_contract": 1.0,
+        "max_contracts": 5.0, "max_net": 0.05, "capital_at_max": 4.9, "updates": 2,
+        "horizon": "15min", "end_reason": "edge_gone", "censored": 0, "episode_uid": "e"})
+    asyncio.run(eng.refit(T0, []))
+    threaded = sorted(eng.current.curves)
+    eng.processes = True
+    try:
+        asyncio.run(eng.refit(T0, []))
+        assert eng.pool is not None and eng.refits == 2
+        assert sorted(eng.current.curves) == threaded
+    finally:
+        eng.close_pool()
+    assert eng.pool is None

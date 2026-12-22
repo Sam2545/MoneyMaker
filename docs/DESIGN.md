@@ -334,8 +334,11 @@ enforces `min_annualized_return` (for example 15%), so it doesn't tie up capital
 
 ### 5.4 Live opportunity monitor (`monitor.py`, `opportunities.py`, `moneymaker monitor`)
 
-Every `--refresh-min` minutes (default 5) the monitor runs the template matcher (§4.8) without
-REST pricing, then watches every `approved_equivalent`, `auto_approved` and
+The monitor runs the template matcher (§4.8) without REST pricing when a watched market closes
+(to find its successor) and otherwise every `--match-min` minutes (default 15); every
+`--refresh-min` minutes (default 5) it settles trades and rewrites the summary. While a live or
+dry-run trade is in flight, each refresh step that runs on the event loop waits for it to end
+(up to 10 s), so no refresh work lands between a trade's orders. It then watches every `approved_equivalent`, `auto_approved` and
 `approved_implication` pair whose markets are both open in that fetch (and match `--match`) and
 whose close times have not passed. Implications are priced only in their safe direction.
 

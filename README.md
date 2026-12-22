@@ -40,7 +40,7 @@ uv run moneymaker opportunities --min-seconds 5 --merge-gap 60   # stricter filt
 uv run moneymaker opportunities --all             # include merged episodes of any length
 ```
 
-The monitor reruns `match-templates` every 5 minutes (`--refresh-min`), streams both legs of every
+The monitor reruns `match-templates` at each 15-minute rollover and every 15 minutes (`--match-min`), streams both legs of every
 approved pair and records each fee-adjusted opportunity episode in the `opportunities` table, with
 daily summaries in `data/logs/opportunities-YYYY-MM-DD.{json,md}`; see DESIGN.md §5.4.
 
@@ -242,9 +242,12 @@ median acknowledgement times.
 Each heartbeat also reports processing cost for the last minute: `loop_lag_ms_max` and
 `loop_lag_ms_p99` (how late a 10 ms probe woke up, which is delay added to any order sent then),
 `cpu_ms` (all CPU used), `book_ms` / `book_us_avg` / `book_ms_max` (time handling book updates,
-pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each 5-minute refresh logs
-`monitor.refresh_timing` with every step in milliseconds and `blocking_ms`, the steps that hold
-the event loop (`fetch_ms` is mostly network waiting and does not).
+pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each refresh logs
+`monitor.refresh_timing` with every step in milliseconds, each step's worst event loop stall
+(`*_lag_ms`), the time it waited for live trades (`wait_*_ms`), and `blocking_ms`, the steps that
+hold the event loop (`fetch_ms` is mostly network waiting). Each trade's journal `timings` hold
+`start_delay` (edge seen to trade start) and `loop_lag_max` (worst stall while it ran). Survival
+refits run in a separate low-priority process, so they no longer stall the loop.
 
 ## Live trading (stages, docs/LIVE.md)
 

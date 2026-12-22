@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -137,6 +137,9 @@ class Rollover:
         """Notes that a refresh started at loop time now."""
         self.last_at = now
 
+
+REFRESH_WAIT_S = 10.0
+"""Longest a refresh step waits for live trades in flight to end before running anyway."""
 
 REFRESH_BLOCKING = ("store_markets_ms", "index_ms", "approve_ms", "set_pairs_ms", "freeze_ms")
 """Refresh steps that still run on the event loop; matching, loading pairs and the summary
@@ -972,9 +975,12 @@ class LagProbe:
     A 10 ms interval catches any stall longer than that, which a slower tick would miss.
     """
 
-    def __init__(self, interval_s: float = 0.01) -> None:
-        """Sets the probe interval."""
+    def __init__(self, interval_s: float = 0.01, keep_s: float = 120.0) -> None:
+        """Sets the probe interval; the last keep_s seconds of wake-ups stay readable by time
+        (max_between)."""
         self.interval_s = interval_s
+        self.recent: deque[tuple[float, float]] = deque(maxlen=int(keep_s / interval_s))
+        self.peak = 0.0
         self.reset()
 
     def reset(self) -> None:
@@ -982,10 +988,30 @@ class LagProbe:
         self.max_ms = 0.0
         self.samples: list[float] = []
 
-    def record(self, lag_ms: float) -> None:
-        """Adds one wake-up delay."""
+    def record(self, lag_ms: float, at: float | None = None) -> None:
+        """Adds one wake-up delay, seen at loop time at."""
         self.max_ms = max(self.max_ms, lag_ms)
+        self.peak = max(self.peak, lag_ms)
         self.samples.append(lag_ms)
+        if at is not None:
+            self.recent.append((at, lag_ms))
+
+    def take_peak(self) -> float:
+        """Returns the worst delay since the last call, and starts a new one."""
+        peak, self.peak = self.peak, 0.0
+        return peak
+
+    def max_between(self, start: float, end: float) -> float:
+        """Returns the worst delay of wake-ups seen between loop times start and end. A
+        wake-up seen up to one interval plus its delay after end still covers the span, so
+        it counts too."""
+        worst = 0.0
+        for at, lag in reversed(self.recent):
+            if at < start:
+                break
+            if at - lag / 1000 - self.interval_s <= end:
+                worst = max(worst, lag)
+        return worst
 
     def p99(self) -> float:
         """Returns the 99th-percentile delay in the interval."""
@@ -1004,7 +1030,8 @@ class LagProbe:
         while True:
             due = loop.time() + self.interval_s
             await asyncio.sleep(self.interval_s)
-            self.record(max(0.0, (loop.time() - due) * 1000))
+            now = loop.time()
+            self.record(max(0.0, (now - due) * 1000), now)
 
 
 @dataclass(frozen=True)
@@ -1556,7 +1583,7 @@ def attach_survival_engine(monitor: Monitor, settings: Settings, session_uid: st
         fit_days=settings.survival_fit_days, min_at_risk=settings.survival_min_at_risk,
         refit_min=settings.survival_refit_min, valid_since=settings.episodes_valid_since)
     engine = SurvivalEngine(session_uid, settings.match_db_path,
-                            TickWriter(settings.match_db_path), config)
+                            TickWriter(settings.match_db_path), config, processes=True)
     monitor.evaluate_listeners.append(engine.on_evaluate)
     monitor.close_listeners.append(engine.on_close)
     log.info("monitor.survival_engine", horizons=config.horizons, fit_days=config.fit_days,
@@ -1624,13 +1651,17 @@ async def run_monitor(
     *,
     include: str | None = None,
     refresh_min: float = 5.0,
+    match_min: float = 15.0,
     duration_s: float | None = None,
     settings: Settings | None = None,
     min_edge_per_contract: Decimal = Decimal("0.002"),
     log_dir: Path = Path("data/logs"),
     heartbeat_path: Path | None = HEARTBEAT_PATH,
 ) -> Monitor:
-    """Runs the template matcher every refresh_min minutes and monitors approved pairs live.
+    """Monitors approved pairs live. Every refresh_min minutes it settles trades and rewrites
+    the summary, and runs the template matcher too when the last run is match_min minutes
+    old; a watched market's close also runs the matcher at once (Rollover), to find its
+    successor.
 
     Stops after duration_s seconds when given, otherwise runs until cancelled or SIGTERM.
     """
@@ -1649,7 +1680,7 @@ async def run_monitor(
     matcher = TemplateMatcher(store, scope, include=include)
     session_uid = uuid.uuid4().hex
     crashed = store.start_session(session_uid, iso(datetime.now(UTC)), code_version(), {
-        "scope": scope, "include": include, "refresh_min": refresh_min,
+        "scope": scope, "include": include, "refresh_min": refresh_min, "match_min": match_min,
         "min_edge_per_contract": min_edge_per_contract, "auto_trading": settings.auto_trading,
         "paper_pm_latency_ms": settings.paper_pm_latency_ms,
         "paper_kalshi_latency_ms": settings.paper_kalshi_latency_ms,
@@ -1684,6 +1715,7 @@ async def run_monitor(
         loop.add_signal_handler(signal.SIGTERM, stop.set)
     started = loop.time()
     next_refresh = next_beat = started
+    last_match = float("-inf")
     last_updates = 0
     probe = LagProbe()
     probe_task = asyncio.create_task(probe.run())
@@ -1713,28 +1745,56 @@ async def run_monitor(
     freezer = HeapFreezer()
     rollover = Rollover()
 
-    async def refresh() -> None:
-        """Runs the template matcher, resubscribes changed streams and rewrites today's summary."""
-        watch = Stopwatch()
-        timings: dict[str, float] = {}
-        try:
-            run = await matcher.run(kalshi, pm, price=False,
-                                    min_edge_per_contract=min_edge_per_contract)
-            watch.lap("matcher_ms")
-            timings.update(run.timings)
-            monitor.fee_model = run.fee_model
-            now_pairs = datetime.now(UTC)
-            pairs = await run_read_only(store.db, lambda db: load_pairs(db, run, now_pairs))
-            watch.lap("load_pairs_ms")
-            k_ids, p_ids = monitor.set_pairs(pairs)
-            watch.lap("set_pairs_ms")
-            restarted = [v for v, ids in (("kalshi", k_ids), ("pm", p_ids))
-                         if await streams.set(v, ids)]
-            watch.lap("resubscribe_ms")
-            log.info("monitor.pairs", pairs=len(pairs), kalshi=len(k_ids), pm=len(p_ids),
-                     resubscribed=restarted, matcher_s=round(run.elapsed_s, 1))
-        except Exception as exc:
-            log.warning("monitor.refresh_failed", error=repr(exc)[:300])
+    for trader in (live, paper, shadow):
+        if trader is not None:
+            trader.executor.loop_lag = probe.max_between
+
+    async def quiet(limit_s: float = REFRESH_WAIT_S) -> None:
+        """Waits until no live or dry-run trade is in flight, at most limit_s, so a
+        refresh's work on the event loop never runs between a trade's orders."""
+        if live is None:
+            return
+        deadline = loop.time() + limit_s
+        while live.tasks and loop.time() < deadline:
+            await asyncio.sleep(0.005)
+
+    matcher.pause = quiet
+    matcher.lag = probe.take_peak
+
+    async def refresh(match: bool) -> None:
+        """Settles trades and rewrites today's summary; with match, first runs the template
+        matcher and resubscribes changed streams.
+
+        Before each step that runs on the event loop it waits for live trades in flight to
+        end (quiet), and each step's timing records the worst loop stall during it.
+        """
+        waited = loop.time()
+        await quiet()
+        watch = Stopwatch(probe.take_peak)
+        timings: dict[str, float] = {"wait_start_ms": round((loop.time() - waited) * 1000, 1)}
+        if match:
+            try:
+                run = await matcher.run(kalshi, pm, price=False,
+                                        min_edge_per_contract=min_edge_per_contract)
+                watch.lap("matcher_ms")
+                timings.update(run.timings)
+                monitor.fee_model = run.fee_model
+                now_pairs = datetime.now(UTC)
+                pairs = await run_read_only(store.db, lambda db: load_pairs(db, run, now_pairs))
+                watch.lap("load_pairs_ms")
+                await quiet()
+                watch.lap("wait_pairs_ms")
+                k_ids, p_ids = monitor.set_pairs(pairs)
+                watch.lap("set_pairs_ms")
+                restarted = [v for v, ids in (("kalshi", k_ids), ("pm", p_ids))
+                             if await streams.set(v, ids)]
+                watch.lap("resubscribe_ms")
+                log.info("monitor.pairs", pairs=len(pairs), kalshi=len(k_ids), pm=len(p_ids),
+                         resubscribed=restarted, matcher_s=round(run.elapsed_s, 1))
+            except Exception as exc:
+                log.warning("monitor.refresh_failed", error=repr(exc)[:300])
+        await quiet()
+        watch.lap("wait_settle_ms")
         if paper is not None:
             for trader in (paper, shadow):
                 if trader is not None:
@@ -1770,7 +1830,9 @@ async def run_monitor(
             await monitor.write_summary_off_loop(datetime.now(UTC))
         except OSError as exc:
             log.warning("monitor.summary_failed", error=repr(exc))
-        watch.lap("summary_ms")
+        watch.lap("settle_summary_ms")
+        await quiet()
+        watch.lap("wait_freeze_ms")
         frozen, swept = freezer.freeze()
         watch.lap("freeze_ms")
         timings.update(watch.laps)
@@ -1783,14 +1845,18 @@ async def run_monitor(
             now = loop.time()
             idle = refreshing is None or refreshing.done()
             if idle and now >= next_refresh:
-                refreshing = asyncio.create_task(refresh())
-                rollover.started(now)
+                match = now - last_match >= match_min * 60
+                refreshing = asyncio.create_task(refresh(match))
+                if match:
+                    rollover.started(now)
+                    last_match = now
                 next_refresh = now + refresh_min * 60
             elif idle and rollover.due(monitor.pairs.values(), datetime.now(UTC), now):
                 log.info("monitor.rollover_refresh",
                          series=sorted("/".join(s) for s in rollover.chasing))
-                refreshing = asyncio.create_task(refresh())
+                refreshing = asyncio.create_task(refresh(True))
                 rollover.started(now)
+                last_match = now
             monitor.sweep()
             updates.feeds(datetime.now(UTC), monitor.stale)
             if recorder is not None and engine is not None:

@@ -10,11 +10,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,8 @@ from moneymaker.survival.strata import ALL, DIMENSIONS, strata
 
 log = structlog.get_logger(__name__)
 
+REFIT_NICE = 10
+"""How much lower the refit process's CPU priority is than the trading process's."""
 SAMPLE_AGES = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0)
 FIT_SQL = (
     "SELECT duration_s, censored, open_cents, seconds_to_close, asset, open_leg "
@@ -173,6 +178,9 @@ class SurvivalEngine:
     writer: TickWriter
     config: EngineConfig = field(default_factory=EngineConfig)
     active: bool = True
+    # Refit in a separate process (the monitor) rather than a worker thread (tests, tools).
+    processes: bool = False
+    pool: ProcessPoolExecutor | None = None
     current: Fit | None = None
     tracks: dict[str, Track] = field(default_factory=dict)
     rows: list[tuple[str, tuple]] = field(default_factory=list)
@@ -286,17 +294,41 @@ class SurvivalEngine:
                 self._finish(p, "unknown", None, now)
         self.tracks.clear()
 
+    def _pool(self) -> ProcessPoolExecutor:
+        """Returns the refit worker process, starting it on first use."""
+        if self.pool is None:
+            self.pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"),
+                                            initializer=os.nice, initargs=(REFIT_NICE,))
+        return self.pool
+
+    def close_pool(self) -> None:
+        """Stops the refit worker process, if one was started."""
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            self.pool = None
+
     async def refit(self, now: datetime, open_episodes: Iterable[Episode]) -> None:
-        """Fits every stratum in a worker thread and makes it the current fit."""
+        """Fits every stratum and makes it the current fit.
+
+        With processes, the fit runs in a separate low-priority process: its Python work
+        then cannot hold the trading process's interpreter lock, which a worker thread does
+        (refits stalled the event loop 50-65 ms). Otherwise in a worker thread.
+        """
         open_now = [((now - e.started_at).total_seconds(),
                      strata(e.open_cents, e.seconds_to_close, e.asset,
                             e.open_leg.venue if e.open_leg else None))
                     for e in open_episodes if e.horizon == HORIZON]
+        args = (self.db_path, now, self.config, open_now, self.session_uid)
         try:
-            new, rows = await asyncio.to_thread(compute_fit, self.db_path, now, self.config,
-                                                open_now, self.session_uid)
+            if self.processes:
+                new, rows = await asyncio.get_running_loop().run_in_executor(
+                    self._pool(), compute_fit, *args)
+            else:
+                new, rows = await asyncio.to_thread(compute_fit, *args)
         except Exception as exc:
             log.warning("survival.refit_failed", error=repr(exc)[:300])
+            if isinstance(exc, BrokenExecutor):
+                self.close_pool()
             return
         self.current = new
         self.refits += 1
@@ -329,6 +361,7 @@ class SurvivalEngine:
     async def stop(self, now: datetime) -> None:
         """Resolves pending predictions as unknown, flushes, and closes the writer."""
         self._abandon(now)
+        self.close_pool()
         await self.flush()
         self.writer.close()
 

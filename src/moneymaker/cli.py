@@ -1183,7 +1183,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--scope", choices=sorted(SCOPES), required=True)
     p.add_argument("--match", dest="include", help="only markets whose id or title matches REGEX")
     p.add_argument("--refresh-min", type=float, default=5.0,
-                   help="minutes between template-matcher refreshes")
+                   help="minutes between refreshes (settlement, summary, status)")
+    p.add_argument("--match-min", type=float, default=15.0,
+                   help="minutes between template-matcher runs outside rollovers")
     p.add_argument("--duration-s", type=float, help="stop after this many seconds")
     p.add_argument("--log-dir", type=Path, default=Path("data/logs"),
                    help="directory for the daily opportunity summaries")
@@ -1352,7 +1354,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
             uvloop.run(run_monitor(
                 args.scope, include=args.include, refresh_min=args.refresh_min,
-                duration_s=args.duration_s, log_dir=args.log_dir,
+                match_min=args.match_min, duration_s=args.duration_s, log_dir=args.log_dir,
             ))
         elif args.cmd == "survival":
             cmd_survival(args.days)

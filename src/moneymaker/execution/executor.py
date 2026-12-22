@@ -185,6 +185,9 @@ class Executor:
     sleep: Callable[[float], Any] = asyncio.sleep
     journal: Callable[[PairPlan, TradeResult], None] | None = None
     first_leg_limit: str = "planned"
+    # Returns the event loop's worst stall between two loop times (LagProbe.max_between);
+    # each trade's timings then record the worst stall while it was queued or running.
+    loop_lag: Callable[[float, float], float] | None = None
 
     def first_leg_price(self, plan: PairPlan, first: LegPlan, second: LegPlan) -> Decimal:
         """Returns the first leg's IOC limit.
@@ -201,10 +204,18 @@ class Executor:
         price = max_buy_price(first.market, self.fees, budget)
         return first.price if price is None else max(price, first.price)
 
-    async def execute(self, plan: PairPlan) -> TradeResult:
-        """Runs one pair trade end to end and returns what happened."""
+    async def execute(self, plan: PairPlan, queued: float | None = None) -> TradeResult:
+        """Runs one pair trade end to end and returns what happened.
+
+        queued is the event loop time the trade's edge was seen; the timings then hold
+        start_delay, the milliseconds from then to this call, and loop_lag_max, the worst
+        event loop stall from then until the trade ended.
+        """
         t0 = time.monotonic()
+        loop_t0 = asyncio.get_running_loop().time()
         stamp: dict[str, float] = {}
+        if queued is not None:
+            stamp["start_delay"] = round((loop_t0 - queued) * 1000, 1)
 
         def mark(name: str) -> None:
             stamp[name] = round((time.monotonic() - t0) * 1000, 1)
@@ -214,6 +225,9 @@ class Executor:
             result = await self._execute(plan, mark, key)
         finally:
             self.risk.end_exposure(key)
+        if self.loop_lag is not None:
+            stamp["loop_lag_max"] = round(self.loop_lag(
+                loop_t0 if queued is None else queued, asyncio.get_running_loop().time()), 1)
         result.timings = stamp
         if self.journal is not None:
             self.journal(plan, result)

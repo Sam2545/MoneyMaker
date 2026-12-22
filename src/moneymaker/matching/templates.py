@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -295,6 +295,10 @@ def price_edge(
 TRADABLE = ("auto_approved", *APPROVED)
 
 
+async def _no_pause() -> None:
+    """Returns at once: a matcher outside the monitor has no trades to wait for."""
+
+
 class TemplateMatcher:
     """Runs deterministic template matching for a scope, remembering which series to fetch."""
 
@@ -315,6 +319,10 @@ class TemplateMatcher:
         self.full_refresh_s = full_refresh_s
         self.series: set[str] | None = None
         self.last_full: float | None = None
+        # pause is awaited before each step that runs on the event loop (the monitor waits
+        # there for live trades to end); lag returns the worst loop stall since its last call.
+        self.pause: Callable[[], Awaitable[None]] = _no_pause
+        self.lag: Callable[[], float] | None = None
 
     async def run(
         self,
@@ -331,7 +339,7 @@ class TemplateMatcher:
         forced, or every full_refresh_s, when all scope series are fetched.
         """
         started = time.monotonic()
-        watch = Stopwatch()
+        watch = Stopwatch(self.lag)
         run_id = "tpl-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         approver = AutoApprover.from_store(self.store, self.thresholds)
         kalshi_fps, _ = usable_fingerprints(approver)
@@ -355,6 +363,8 @@ class TemplateMatcher:
         watch.lap("fetch_ms")
         k_markets = filter_markets(k_markets, self.include)
         p_markets = filter_markets(p_markets, self.include)
+        await self.pause()
+        watch.lap("wait_store_ms")
         self.store.put_markets(k_markets + p_markets)
         watch.lap("store_markets_ms")
         run = TemplateRun(
@@ -371,6 +381,8 @@ class TemplateMatcher:
         matches, run.refused, run.pm_in_templates = await asyncio.to_thread(
             find_matches, k_markets, p_markets, approver)
         watch.lap("match_ms")
+        await self.pause()
+        watch.lap("wait_approve_ms")
         for match in matches:
             pair, reason, new = merge(self.store, approver, match)
             if pair is None:

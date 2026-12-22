@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import time
+from collections.abc import Callable
 
 RESERVOIR_SIZE = 4096
 """Samples kept per interval: enough for a steady 99th percentile, cheap to sort."""
@@ -35,11 +36,19 @@ class Reservoir(list):
 
 
 class Stopwatch:
-    """Records wall-clock milliseconds between successive laps."""
+    """Records wall-clock milliseconds between successive laps.
 
-    def __init__(self) -> None:
+    With lag, a callable returning the event loop's worst wake-up delay since its last call
+    (LagProbe.take_peak), each lap also records that delay, as name with _ms replaced by
+    _lag_ms, so a slow step can be told from one that held the loop.
+    """
+
+    def __init__(self, lag: Callable[[], float] | None = None) -> None:
         """Starts timing now."""
         self.laps: dict[str, float] = {}
+        self.lag = lag
+        if lag is not None:
+            lag()
         self._last = time.perf_counter()
 
     def lap(self, name: str) -> float:
@@ -47,5 +56,7 @@ class Stopwatch:
         now = time.perf_counter()
         ms = round((now - self._last) * 1000, 1)
         self.laps[name] = ms
+        if self.lag is not None:
+            self.laps[name.removesuffix("_ms") + "_lag_ms"] = round(self.lag(), 1)
         self._last = now
         return ms

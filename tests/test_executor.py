@@ -307,3 +307,27 @@ async def test_no_fill_reason_carries_the_venue_note(tmp_path):
     assert r.status == "no_fill"
     assert r.reason == "first leg did not fill: best 0.52 (9 ct) beyond limit 0.50"
     assert r.summary()["notes"] == {"leg1": "best 0.52 (9 ct) beyond limit 0.50"}
+
+
+async def test_trade_timings_hold_start_delay_and_worst_loop_stall(tmp_path):
+    """A trade queued 30 ms before execute should record that delay and the stall it saw."""
+    import asyncio
+
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10")])
+    kalshi = FakeVenue(K, [ack(K, "4", "0.45", "0.07")])
+    ex = executor(kalshi, pm, tmp_path)
+    spans = []
+
+    def lag(start, end):
+        spans.append((start, end))
+        return 12.34
+
+    ex.loop_lag = lag
+    queued = asyncio.get_running_loop().time() - 0.03
+    r = await ex.execute(plan(), queued)
+    assert 29 <= r.timings["start_delay"] < 100
+    assert r.timings["loop_lag_max"] == 12.3
+    assert spans[0][0] == queued and spans[0][1] >= queued
+    r = await executor(FakeVenue(K, [ack(K, "4", "0.45", "0.07")]),
+                       FakeVenue(P, [ack(P, "4", "0.50", "0.10")]), tmp_path).execute(plan())
+    assert "start_delay" not in r.timings and "loop_lag_max" not in r.timings

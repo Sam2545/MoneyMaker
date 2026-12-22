@@ -339,7 +339,7 @@ class AutoTrader:
                 return
             plan = replace(trimmed_plan(ctx, edge, contracts, fees, age, now, horizon.name),
                            available=self.available(ctx, edge, fees, age, now))
-            result = await self.executor.execute(plan)
+            result = await self.executor.execute(plan, queued)
             self.results.append(result)
             if result.leg1.contracts > 0:
                 paired = result.leg2.contracts

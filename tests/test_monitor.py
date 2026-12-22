@@ -1247,3 +1247,30 @@ def test_an_episode_closed_without_a_price_change_reopens_on_the_same_prices():
     mon.tracker.close((ETH_K, ETH_P), clock(), reason="feed_stale")
     mon.on_book("kalshi", kalshi_book("0.40"))
     assert mon.tracker.open
+
+
+def test_lag_probe_finds_the_worst_stall_in_a_span_and_per_step():
+    """max_between should count stalls overlapping the span only; take_peak resets."""
+    from moneymaker.monitor import LagProbe
+
+    probe = LagProbe()
+    probe.record(5.0, 100.0)
+    probe.record(80.0, 101.0)   # stalled from about 100.92 to 101.0
+    probe.record(2.0, 102.0)
+    probe.record(40.0, 103.0)
+    assert probe.max_between(100.95, 101.5) == 80.0
+    assert probe.max_between(101.5, 102.5) == 2.0
+    assert probe.max_between(101.5, 102.96) == 40.0
+    assert probe.max_between(104.0, 105.0) == 0.0
+    assert probe.take_peak() == 80.0 and probe.take_peak() == 0.0
+
+
+def test_stopwatch_records_each_steps_loop_stall():
+    """With a lag source, each lap should add the worst stall during that step."""
+    from moneymaker.timing import Stopwatch
+
+    peaks = iter([99.0, 3.0, 45.0])
+    watch = Stopwatch(lambda: next(peaks))
+    watch.lap("fetch_ms")
+    watch.lap("store_ms")
+    assert watch.laps["fetch_lag_ms"] == 3.0 and watch.laps["store_lag_ms"] == 45.0
