@@ -119,3 +119,30 @@ def test_due_trades_wait_for_close_and_give_up_two_weeks_after_it():
     assert [r[0] for r in due_trades(store.db, NOW, 10)] == [1]
     put(NOW - timedelta(days=15))
     assert due_trades(store.db, NOW, 10) == []
+
+
+async def test_settling_off_the_loop_stores_the_same_outcomes(monkeypatch, tmp_path):
+    """settle_off_loop should settle a file database exactly as settle_paper does, writing
+    through its own connection, and settle again nothing already settled."""
+    import moneymaker.execution.settlement as st
+    from moneymaker.execution.settlement import settle_off_loop
+
+    monkeypatch.setattr(st.asyncio, "sleep", lambda s: _noop())
+    store = MatchStore(tmp_path / "m.db")
+    TradeJournal(store.db, "paper_trades")
+    add_trade(store, "hedged", detail(), NOW - timedelta(hours=2))
+    add_trade(store, "hedged", detail(k_side="no", pm_side="yes"), NOW - timedelta(hours=1))
+    add_trade(store, "refused", detail(), NOW - timedelta(hours=1))
+    store.db.commit()
+    pm = PM()
+    done = await settle_off_loop(store.db, Kalshi(), pm, NOW)
+    assert [s.trade_id for s in done] == [1, 2]
+    assert await settle_off_loop(store.db, Kalshi(), pm, NOW) == [] and pm.calls == 1
+    t = settled_totals(store.db, NOW - timedelta(minutes=90))
+    assert t == {"settled": 1, "settled_net": -4.9016, "reported_net": 0.0984,
+                 "broken_hedges": 1}
+    memory = MatchStore(":memory:")
+    TradeJournal(memory.db, "paper_trades")
+    add_trade(memory, "hedged", detail(), NOW - timedelta(hours=2))
+    assert [s.trade_id for s in await settle_off_loop(memory.db, Kalshi(), PM(), NOW)] == [1]
+    store.close()

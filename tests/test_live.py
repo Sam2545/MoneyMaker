@@ -778,3 +778,33 @@ def test_dry_run_cash_counts_from_dry_run_since_across_restarts(monkeypatch, tmp
                                "filtered_total_net": 0.0}, since + timedelta(hours=3))
     assert "DRY-RUN (since 11:51 AM)" in lines
     assert "  1 trades · +$0.83 (exp +$0.80)" in lines
+
+
+async def test_refresh_recount_off_the_loop_credits_settlements_but_never_overwrites_newer(
+        tmp_path, monkeypatch):
+    """The refresh's recount reads the journal on a worker thread; a recount made on the loop
+    meanwhile (after a trade) saw newer rows, so the worker's older read is dropped."""
+    import moneymaker.matching.store as store_mod
+    from moneymaker.execution.settlement import SETTLE_SCHEMA
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, _ = dry_trader(books, tmp_path, 20, 20)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await t.drain()
+    db.executescript(SETTLE_SCHEMA.format(table="dry_trade_settlements"))
+    db.execute("INSERT INTO dry_trade_settlements VALUES (1, 'no', 'no', 5, 0.32, 'x')")
+    db.commit()
+    await t.recount_off_loop()
+    assert t.cash() == {K: D("17.91"), P: D("22.41")} and t.held == {K: D(0), P: D(0)}
+
+    real = store_mod.run_read_only
+
+    async def racing(conn, work):
+        out = await real(conn, work)
+        t.moved = {K: D(1), P: D(1)}   # a loop recount after a trade lands meanwhile
+        t.recounts += 1
+        return out
+
+    monkeypatch.setattr(store_mod, "run_read_only", racing)
+    await t.recount_off_loop()
+    assert t.moved == {K: D(1), P: D(1)}

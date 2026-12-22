@@ -553,6 +553,7 @@ class LiveTrader(AutoTrader):
     cash_since: datetime | None = None
     moved: dict[Venue, Decimal] = field(default_factory=dict)
     held: dict[Venue, Decimal] = field(default_factory=dict)
+    recounts: int = 0
     # Live: each venue's first cash read since start, for the status's change since start.
     first_cash: dict[Venue, Decimal] = field(default_factory=dict)
     # Start time of each trade in flight, so dry-run keeps their cash reservations.
@@ -576,6 +577,21 @@ class LiveTrader(AutoTrader):
         from moneymaker.execution.settlement import cash_moved
 
         self.moved, self.held = cash_moved(self.cash_db, self.cash_table, self.cash_since)
+        self.recounts += 1
+
+    async def recount_off_loop(self) -> None:
+        """recount with the journal read on a worker thread through its own connection. A
+        recount made meanwhile on the loop (after a trade) saw newer rows, so it wins."""
+        if not self.virtual or self.cash_db is None or self.cash_since is None:
+            return
+        from moneymaker.execution.settlement import cash_moved
+        from moneymaker.matching.store import run_read_only
+
+        before, table, since = self.recounts, self.cash_table, self.cash_since
+        moved, held = await run_read_only(self.cash_db, lambda db: cash_moved(db, table, since))
+        if self.recounts == before:
+            self.moved, self.held = moved, held
+            self.recounts += 1
 
     def cash(self) -> dict[Venue, Decimal]:
         """Returns each venue's cash: the latest real read when live; in dry-run, the starting

@@ -185,11 +185,45 @@ async def settle_paper(db: sqlite3.Connection, kalshi, pm, now: datetime,
 
     Trades whose results are not out yet stay unsettled and are tried again next time.
     """
-    settled = settle_table(trades)
     rows = due_trades(db, now, limit, trades)
     if not rows:
         return []
     k_res, p_res = await fetch_results(kalshi, pm, {r[1] for r in rows}, {r[2] for r in rows})
+    return record_settlements(db, rows, k_res, p_res, now, trades)
+
+
+async def settle_off_loop(db: sqlite3.Connection, kalshi, pm, now: datetime,
+                          limit: int = 60, trades: str = "paper_trades") -> list[Settled]:
+    """settle_paper with its database work (finding due trades, working out and writing their
+    outcomes, and the commit's wait for the disk) on worker threads, each through its own
+    connection to db's file, so only the network reads of results run on the event loop.
+    Runs settle_paper itself when db is in memory."""
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        return await settle_paper(db, kalshi, pm, now, limit, trades)
+
+    def on_own_connection(work):
+        conn = sqlite3.connect(path, timeout=10.0)
+        try:
+            return work(conn)
+        finally:
+            conn.close()
+
+    rows = await asyncio.to_thread(on_own_connection,
+                                   lambda c: due_trades(c, now, limit, trades))
+    if not rows:
+        return []
+    k_res, p_res = await fetch_results(kalshi, pm, {r[1] for r in rows}, {r[2] for r in rows})
+    return await asyncio.to_thread(on_own_connection, lambda c: record_settlements(
+        c, rows, k_res, p_res, now, trades))
+
+
+def record_settlements(db: sqlite3.Connection, rows: list[tuple], k_res: dict[str, str],
+                       p_res: dict[str, str], now: datetime,
+                       trades: str = "paper_trades") -> list[Settled]:
+    """Works out and stores the outcome of each due trade (due_trades rows) whose results
+    are both in, and commits; returns them."""
+    settled = settle_table(trades)
     done: list[Settled] = []
     for trade_id, kid, pid, realized, detail in rows:
         d = json.loads(detail)

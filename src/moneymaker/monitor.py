@@ -6,6 +6,7 @@ import gc
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from collections import defaultdict, deque
@@ -139,6 +140,10 @@ class Rollover:
         """Notes that a refresh started at loop time now."""
         self.last_at = now
 
+
+SWITCH_INTERVAL_S = 0.001
+"""How long a worker thread (summary, journal and survival writers) may hold the interpreter
+lock while the event loop waits for it; Python's default is 5 ms."""
 
 REFRESH_WAIT_S = 10.0
 """Longest a refresh step waits for live trades in flight to end before running anyway."""
@@ -288,6 +293,7 @@ class Monitor:
         self.last_exchange: dict[tuple[str, str], datetime] = {}
         self.status_path = STATUS_PATH
         self.day_episodes = DayEpisodes()
+        self.summary_laps: dict[str, float] = {}
         self.paper_active = False
         self.paper_latency_ms: dict[Venue, float] = {}
         self.paper_latency_probed: datetime | None = None
@@ -565,20 +571,27 @@ class Monitor:
         """Writes the daily JSON and Markdown summary for at's local date and the status file."""
         return self._write_summary(self.store.db, StatusView.of(self), at)
 
-    async def write_summary_off_loop(self, at: datetime) -> tuple[Path, Path]:
+    async def write_summary_off_loop(self, at: datetime,
+                                     lag: Callable[[], float] | None = None
+                                     ) -> tuple[Path, Path]:
         """Writes the same files as write_summary, reading the database on a worker thread.
 
         The monitor's own counts are taken on the event loop first, so the worker only reads
-        the database through its own connection and never the live monitor state.
+        the database through its own connection and never the live monitor state. With lag
+        (LagProbe.take_peak), summary_laps gets the daily summary's and the status file's
+        milliseconds and the worst event loop stall during each.
         """
         view = StatusView.of(self)
         return await run_read_only(
-            self.store.db, lambda db: self._write_summary(db, view, at, self.day_episodes))
+            self.store.db,
+            lambda db: self._write_summary(db, view, at, self.day_episodes, lag))
 
     def _write_summary(self, db: sqlite3.Connection, view: StatusView, at: datetime,
-                       kept: DayEpisodes | None = None) -> tuple[Path, Path]:
+                       kept: DayEpisodes | None = None,
+                       lag: Callable[[], float] | None = None) -> tuple[Path, Path]:
         """Writes the summary files from db and a status view taken earlier; with kept, reads
         only the episodes written since its last read."""
+        watch = Stopwatch(lag)
         start, end = local_day_bounds(at)
         if kept is None:
             rows, parts = opportunities_between(db, iso(start), iso(end)), None
@@ -590,8 +603,11 @@ class Monitor:
             summary["entry_episodes"] = entry_episodes(rows, self.entry_age_s,
                                                        self.episodes_valid_since)
         paths = write_daily(summary, self.log_dir, start.astimezone().date().isoformat())
+        watch.lap("summary_ms")
         with contextlib.suppress(OSError):
             write_status(self.status_path, status_lines(view, summary, at, db))
+        watch.lap("status_ms")
+        self.summary_laps = watch.laps
         return paths
 
 
@@ -1718,6 +1734,8 @@ async def run_monitor(
             raise RuntimeError(f"AUTO_TRADING={settings.auto_trading} cannot start: "
                                + "; ".join(problems))
     store = MatchStore(settings.match_db_path)
+    switch_before = sys.getswitchinterval()
+    sys.setswitchinterval(SWITCH_INTERVAL_S)
     kalshi, pm = KalshiClient(settings), PolymarketUSClient(settings)
     if kalshi.signer is None:
         raise RuntimeError("monitor requires Kalshi keys for the WebSocket book stream")
@@ -1839,42 +1857,47 @@ async def run_monitor(
                 log.warning("monitor.refresh_failed", error=repr(exc)[:300])
         await quiet()
         watch.lap("wait_settle_ms")
+        from moneymaker.execution.settlement import settle_off_loop
+
         if paper is not None:
             for trader in (paper, shadow):
                 if trader is not None:
                     apply_probed_latency(monitor, trader, store.db, datetime.now(UTC),
                                          settings.paper_latency_mode == "sampled")
+            watch.lap("latency_ms")
             try:
-                from moneymaker.execution.settlement import settle_paper
-
-                done = await settle_paper(store.db, kalshi, pm, datetime.now(UTC))
+                done = await settle_off_loop(store.db, kalshi, pm, datetime.now(UTC))
                 if done:
                     log.info("monitor.paper_settled", trades=len(done),
                              net=float(sum(s.settled_net for s in done)))
             except Exception as exc:
                 log.warning("monitor.paper_settle_failed", error=repr(exc)[:300])
+            watch.lap("settle_paper_ms")
         if live is not None:
             try:
-                from moneymaker.execution.settlement import settle_paper
-
                 table = "trades" if live.mode == "live" else "dry_trades"
-                done = await settle_paper(store.db, kalshi, pm, datetime.now(UTC), trades=table)
+                done = await settle_off_loop(store.db, kalshi, pm, datetime.now(UTC),
+                                             trades=table)
                 if done:
                     log.info("monitor.live_settled", table=table, trades=len(done),
                              net=float(sum(s.settled_net for s in done)))
-                live.recount()
+                watch.lap("settle_live_ms")
+                await live.recount_off_loop()
+                watch.lap("recount_ms")
                 if paper is not None:
                     for v, s in live.sim.items():
                         s.latency_s = paper.sim[v].latency_s
                         s.latency_samples_s = paper.sim[v].latency_samples_s
                 monitor.live_lines = live.status_lines(datetime.now(UTC))
+                watch.lap("live_lines_ms")
             except Exception as exc:
                 log.warning("monitor.live_refresh_failed", error=repr(exc)[:300])
         try:
-            await monitor.write_summary_off_loop(datetime.now(UTC))
+            await monitor.write_summary_off_loop(datetime.now(UTC), probe.take_peak)
+            timings.update(monitor.summary_laps)
         except OSError as exc:
             log.warning("monitor.summary_failed", error=repr(exc))
-        watch.lap("settle_summary_ms")
+        watch.lap("summary_status_ms")
         await quiet()
         watch.lap("wait_freeze_ms")
         frozen, swept = freezer.freeze()
@@ -2001,6 +2024,7 @@ async def run_monitor(
         await kalshi.aclose()
         await pm.aclose()
         store.close()
+        sys.setswitchinterval(switch_before)
     return monitor
 
 

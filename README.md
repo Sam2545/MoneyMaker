@@ -247,7 +247,11 @@ pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each refr
 (`*_lag_ms`), the time it waited for live trades (`wait_*_ms`), and `blocking_ms`, the steps that
 hold the event loop (`fetch_ms` is mostly network waiting). Each trade's journal `timings` hold
 `start_delay` (edge seen to trade start) and `loop_lag_max` (worst stall while it ran). Survival
-refits run in a separate low-priority process, so they no longer stall the loop.
+refits run in a separate low-priority process, so they no longer stall the loop. Settlement's
+database work and the dry-run cash recount run on worker threads (`settle_paper_ms`,
+`settle_live_ms`, `recount_ms`), the daily summary and phone status file are timed apart
+(`summary_ms`, `status_ms`), and the monitor lowers Python's thread switch interval to 1 ms so
+a worker thread hands the interpreter back to the event loop within about a millisecond.
 
 ## Live trading (stages, docs/LIVE.md)
 
