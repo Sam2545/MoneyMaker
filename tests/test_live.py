@@ -1144,3 +1144,12 @@ async def test_live_alerts_wait_for_the_paper_twin_and_show_it(tmp_path):
     await t2.drain()
     [(title, body)] = sent2
     assert title == "MoneyMaker live: no fill" and body.endswith("paper: no attempt")
+
+
+def test_the_resume_alert_goes_to_every_topic_when_notify_all_is_set(tmp_path):
+    t, _, sent = live_trader({}, tmp_path)
+    both = []
+    t.notify_all = lambda *a, **k: both.append(a)
+    t.watch_resume(datetime.now(UTC))
+    t.venue_resumed(P, "slow")
+    assert [a[0] for a in both] == ["MoneyMaker: trading resumed"] * 2 and sent == []
