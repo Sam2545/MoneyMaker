@@ -89,9 +89,17 @@ real balances.
 - **Balances.** In live, sizing uses the position check's balance reads (in dry-run, the virtual cash): Kalshi cash on the shard the
   watched markets trade on (the least-funded one if several), PM buying power, minus reservations
   and the 10% buffer.
-- **Slow-venue pause.** No entries for `LIVE_SLOW_PAUSE_S` (300 s) after a venue's last
-  `LIVE_SLOW_WINDOW` (5) order round trips within 5 minutes have a p90 above `LIVE_MAX_ACK_MS`
-  (1000 ms), or after it rejects an order for latency.
+- **Slow-venue pause.** Entries stop after a venue's last `LIVE_SLOW_WINDOW` (5) order round
+  trips within 5 minutes have a p90 above `LIVE_MAX_ACK_MS` (1000 ms), or after it rejects an
+  order for latency (including Polymarket's "Order Processing Max Delay Exceeded"). After
+  `LIVE_SLOW_PAUSE_S` (30 s) the bot times three signed reads on that venue's order host (the
+  keep-alive read: about 18 ms on Kalshi and 28 ms on Polymarket when healthy). If all three are
+  under `LIVE_HEALTH_CHECK_MS` (300 ms), entries resume; otherwise it waits twice as long, up to
+  `LIVE_SLOW_PAUSE_MAX_S` (300 s), and checks again. For 5 minutes after resuming, one order
+  slower than `LIVE_MAX_ACK_MS` pauses again at once, starting at double the last wait. A read
+  is not an order, so a slow matching engine behind a fast gateway shows only on the next real
+  order, which is what probation catches. Logs: `live.slow_venue_pause`,
+  `live.slow_venue_still_slow`, `live.slow_venue_resume`.
 - **Existing gates** from the paper trader: the feed lag and silence gate with its cooldown, the event
   loop start delay, book age.
 - **Executor halts** (DESIGN.md §7.1): an order whose outcome cannot be resolved, contracts left

@@ -1463,8 +1463,13 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                         mode=mode, trade_cap=settings.live_trade_cap,
                         notify=updates.send_trade,
                         record=journal.record,
-                        pause=SlowVenuePause(settings.live_max_ack_ms, settings.live_slow_window,
-                                             settings.live_slow_pause_s))
+                        pause=SlowVenuePause(
+                            settings.live_max_ack_ms, settings.live_slow_window,
+                            settings.live_slow_pause_s, settings.live_slow_pause_max_s,
+                            settings.live_health_check_ms,
+                            health={v: c.health_check_ms for v, c in
+                                    ((Venue.KALSHI, kalshi), (Venue.POLYMARKET_US, pm))
+                                    if hasattr(c, "health_check_ms")}))
     async def read_cash(plan) -> dict:
         """Reads both venues' cash after a trade: Kalshi on the shard its market trades on."""
         k = await kalshi.get_balance(exchange_index=plan.kalshi.market.exchange_index)

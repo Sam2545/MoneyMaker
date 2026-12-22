@@ -64,12 +64,16 @@ class Settings(BaseSettings):
     # trades are refused while the last good comparison is older than live_reconcile_stale_s.
     live_reconcile_s: float = 30.0
     live_reconcile_stale_s: float = 120.0
-    # Slow-venue pause: no live entries on either venue for live_slow_pause_s after a venue's
-    # order round trips (the last live_slow_window orders within 5 minutes) reach a p90 above
-    # live_max_ack_ms, or it rejects an order for latency.
+    # Slow-venue pause: no live entries on either venue after a venue's order round trips (the
+    # last live_slow_window orders within 5 minutes) reach a p90 above live_max_ack_ms, or it
+    # rejects an order for latency. After live_slow_pause_s, three signed reads on that venue's
+    # order host each under live_health_check_ms resume entries; otherwise the wait doubles,
+    # up to live_slow_pause_max_s, before the next check.
     live_max_ack_ms: float = 1000.0
     live_slow_window: int = 5
-    live_slow_pause_s: float = 300.0
+    live_slow_pause_s: float = 30.0
+    live_slow_pause_max_s: float = 300.0
+    live_health_check_ms: float = 300.0
     # Balance alerts: warn when a venue's cash at its recent drain rate (from settled live
     # trades over live_drain_days) lasts fewer than live_balance_alert_days.
     live_balance_alert_days: float = 5.0

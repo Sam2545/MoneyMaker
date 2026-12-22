@@ -9,8 +9,8 @@ fill it in the simulator instead (dry-run). Around it:
   difference seen on two checks in a row, or any resting order there (the bot only sends IOC),
   halts trading. Trades are refused until the first good check and whenever the last one is
   older than LIVE_RECONCILE_STALE_S. Its balance reads are what the treasury sizes against.
-- SlowVenuePause: refuses entries for a while after a venue's order round trips turn slow or
-  it rejects an order for latency.
+- SlowVenuePause: refuses entries after a venue's order round trips turn slow or it rejects an
+  order for latency, for 30 s and then until cheap signed reads answer normally again.
 - BalanceWatch: phone alerts when a venue's cash limits trade size, and when its cash at the
   recent drain rate runs out within LIVE_BALANCE_ALERT_DAYS.
 
@@ -54,7 +54,7 @@ SLOW_LOOKBACK = timedelta(minutes=5)
 WARN_EVERY = timedelta(hours=12)
 BLOCKED_EVERY = timedelta(hours=1)
 MIN_DRAIN_SPAN_DAYS = 1.0
-LATENCY_REJECTION = ("latency", "stopgap", "too long to process")
+LATENCY_REJECTION = ("latency", "stopgap", "too long to process", "max delay")
 VENUE_NAME = {Venue.KALSHI: "Kalshi", Venue.POLYMARKET_US: "Polymarket"}
 
 Notify = Callable[..., None]
@@ -370,16 +370,41 @@ class Reconciler:
 
 # --- slow venue pause --------------------------------------------------------------------------
 
+HealthCheck = Callable[[], Awaitable[float]]
+"""Times one cheap signed read on a venue's order host and returns its round trip in ms."""
+
+
 @dataclass
 class SlowVenuePause:
-    """Pauses entries after a venue's order round trips turn slow or it rejects for latency."""
+    """Pauses entries after a venue's order round trips turn slow or it rejects for latency,
+    and resumes as soon as the venue answers normally again.
+
+    A pause first lasts pause_s. Then, if the venue has a health check, it is read `checks`
+    times in a row; all under check_ms resumes entries, otherwise the wait doubles (up to
+    max_pause_s) before the next check. After a resume the venue is on probation for
+    probation_s: one order slower than max_ack_ms pauses again at once, and a pause in that
+    time starts at double the previous wait. Without a health check a pause simply ends after
+    its wait (as in tests and dry-run tools).
+    """
 
     max_ack_ms: float = 1000.0
     window: int = 5
-    pause_s: float = 300.0
+    pause_s: float = 30.0
+    max_pause_s: float = 300.0
+    check_ms: float = 300.0
+    checks: int = 3
+    probation_s: float = 300.0
+    health: dict[Venue, HealthCheck] = field(default_factory=dict)
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
     acks: dict[Venue, deque] = field(default_factory=dict)
     until: datetime | None = None
     why: str = ""
+    venue: Venue | None = None
+    wait_s: float = 0.0
+    resumed_at: datetime | None = None
+    task: asyncio.Task | None = None
+    pauses: int = 0
 
     def note(self, plan: PairPlan, result: TradeResult, now: datetime) -> None:
         """Records the round trips of a trade's orders and any latency rejection."""
@@ -393,27 +418,84 @@ class SlowVenuePause:
         reason = (result.reason or "").lower()
         if any(word in reason for word in LATENCY_REJECTION):
             venue = first if reason.startswith("leg1") else second
-            self._pause(f"{VENUE_NAME[venue]} rejected an order for latency", now)
+            self._pause(venue, f"{VENUE_NAME[venue]} rejected an order for latency", now)
 
     def _add(self, venue: Venue, ms: float, now: datetime) -> None:
         q = self.acks.setdefault(venue, deque(maxlen=self.window))
         q.append((now, ms))
+        if self._on_probation(now) and ms > self.max_ack_ms:
+            self._pause(venue, f"{VENUE_NAME[venue]} order round trip {ms:,.0f} ms right after "
+                        f"resuming (limit {self.max_ack_ms:g} ms)", now)
+            return
         recent = sorted(m for at, m in q if now - at <= SLOW_LOOKBACK)
         if len(recent) >= self.window:
             p90 = recent[min(len(recent) - 1, int(len(recent) * 0.9))]
             if p90 > self.max_ack_ms:
-                self._pause(f"{VENUE_NAME[venue]} order round trips p90 {p90:,.0f} ms "
+                self._pause(venue, f"{VENUE_NAME[venue]} order round trips p90 {p90:,.0f} ms "
                             f"(limit {self.max_ack_ms:g} ms)", now)
 
-    def _pause(self, why: str, now: datetime) -> None:
-        self.until, self.why = now + timedelta(seconds=self.pause_s), why
-        log.warning("live.slow_venue_pause", reason=why, pause_s=self.pause_s)
+    def _on_probation(self, now: datetime) -> bool:
+        return (self.resumed_at is not None
+                and (now - self.resumed_at).total_seconds() <= self.probation_s)
+
+    def _pause(self, venue: Venue, why: str, now: datetime) -> None:
+        if self.task is not None and not self.task.done():
+            self.why = why  # already paused and checking: keep its schedule
+            return
+        if self.until is not None and now < self.until:
+            self.why = why
+            return
+        self.wait_s = (min(self.wait_s * 2, self.max_pause_s)
+                       if self._on_probation(now) and self.wait_s else self.pause_s)
+        self.until, self.why, self.venue = now + timedelta(seconds=self.wait_s), why, venue
+        self.pauses += 1
+        log.warning("live.slow_venue_pause", reason=why, pause_s=self.wait_s,
+                    health_check=venue in self.health)
+        check = self.health.get(venue)
+        if check is not None:
+            try:
+                self.task = asyncio.get_running_loop().create_task(self._recover(venue, check))
+            except RuntimeError:  # no running loop (sync tests): the pause just times out
+                self.task = None
+
+    async def _recover(self, venue: Venue, check: HealthCheck) -> None:
+        """Waits, checks the venue, and either resumes entries or waits twice as long."""
+        while True:
+            await self.sleep(self.wait_s)
+            times = await self._check(check)
+            if times is not None and max(times) < self.check_ms:
+                now = self.clock()
+                log.info("live.slow_venue_resume", venue=venue.value, paused_for=self.why,
+                         check_ms=[round(x, 1) for x in times])
+                self.acks.pop(venue, None)  # the slow round trips are no longer current
+                self.until, self.resumed_at = None, now
+                return
+            self.wait_s = min(self.wait_s * 2, self.max_pause_s)
+            self.until = self.clock() + timedelta(seconds=self.wait_s)
+            log.warning("live.slow_venue_still_slow", venue=venue.value,
+                        check_ms=None if times is None else [round(x, 1) for x in times],
+                        next_check_s=self.wait_s)
+
+    async def _check(self, check: HealthCheck) -> list[float] | None:
+        """Returns `checks` round trips in a row, or None if any read failed."""
+        times = []
+        for _ in range(self.checks):
+            try:
+                times.append(await check())
+            except Exception as exc:
+                log.warning("live.slow_venue_check_failed", error=repr(exc)[:200])
+                return None
+        return times
 
     def reason(self, now: datetime) -> str | None:
         """Returns why entries are paused, or None."""
-        if self.until is not None and now < self.until:
+        if self.until is None:
+            return None
+        checking = self.task is not None and not self.task.done()
+        if now < self.until or checking:
             return f"paused: {self.why}"
         return None
+
 
 
 # --- balances ----------------------------------------------------------------------------------

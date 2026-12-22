@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime
@@ -452,6 +453,14 @@ class PolymarketUSClient:
         """Starts the background keep-alive read; it needs keys, so without them it does nothing."""
         if self.signer is not None:
             self.keepalive.start()
+
+    async def health_check_ms(self) -> float:
+        """Times one keep-alive read (a cheap signed GET on the host orders go to) and returns
+        its round trip in ms; raises if it fails or no rate-limit token is free."""
+        t0 = time.perf_counter()
+        if not await self._keepalive_read():
+            raise RuntimeError("no rate-limit token free for a health check")
+        return (time.perf_counter() - t0) * 1000
 
     async def _keepalive_read(self) -> bool:
         """Sends one signed balance GET to the order host, without retries.

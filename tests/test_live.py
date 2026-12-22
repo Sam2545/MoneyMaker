@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -249,6 +250,108 @@ def test_slow_round_trips_pause_entries():
     pause.note(None, timed(1500, 20), NOW + timedelta(seconds=5))
     assert "Polymarket order round trips p90 1,500 ms" in pause.reason(NOW + timedelta(seconds=6))
     assert pause.reason(NOW + timedelta(seconds=400)) is None
+
+
+def test_polymarket_max_delay_rejection_pauses_entries():
+    pause = SlowVenuePause()
+    pause.note(None, timed(80, 20, "leg1: polymarket_us: 400 Order Processing Max Delay "
+                                   "Exceeded"), NOW)
+    assert "Polymarket rejected an order for latency" in pause.reason(NOW)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = NOW
+        self.slept: list[float] = []
+
+    async def sleep(self, s):
+        self.slept.append(s)
+        self.now += timedelta(seconds=s)
+
+
+async def _settle(pause):
+    for _ in range(50):
+        if pause.task is None or pause.task.done():
+            return
+        await asyncio.sleep(0)
+
+
+def test_pause_checks_after_30s_and_resumes_when_reads_are_fast():
+    async def go():
+        clk = FakeClock()
+        reads = iter([50.0, 60.0, 40.0])
+
+        async def check():
+            return next(reads)
+
+        pause = SlowVenuePause(health={P: check}, clock=lambda: clk.now, sleep=clk.sleep)
+        pause.note(None, timed(80, 20, "leg1: polymarket_us: rejected: Max Delay Exceeded"), NOW)
+        assert pause.reason(NOW) is not None
+        await _settle(pause)
+        assert clk.slept == [30.0]
+        assert pause.reason(clk.now) is None and pause.resumed_at == clk.now
+    asyncio.run(go())
+
+
+def test_pause_doubles_its_wait_while_reads_stay_slow_and_caps_it():
+    async def go():
+        clk = FakeClock()
+        slow = [900.0] * 3 * 4  # four failed checks
+        fast = [20.0] * 3
+        reads = iter(slow + fast)
+
+        async def check():
+            return next(reads)
+
+        pause = SlowVenuePause(health={P: check}, clock=lambda: clk.now, sleep=clk.sleep,
+                               max_pause_s=200)
+        pause.note(None, timed(80, 20, "leg1: polymarket_us: high latency"), NOW)
+        await _settle(pause)
+        assert clk.slept == [30.0, 60.0, 120.0, 200.0, 200.0]
+        assert pause.reason(clk.now) is None
+    asyncio.run(go())
+
+
+def test_failed_health_read_counts_as_slow():
+    async def go():
+        clk = FakeClock()
+        calls = []
+
+        async def check():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return 10.0
+
+        pause = SlowVenuePause(health={P: check}, clock=lambda: clk.now, sleep=clk.sleep)
+        pause.note(None, timed(80, 20, "leg1: polymarket_us: high latency"), NOW)
+        await _settle(pause)
+        assert clk.slept == [30.0, 60.0] and pause.reason(clk.now) is None
+    asyncio.run(go())
+
+
+def test_one_slow_order_on_probation_pauses_again_at_double_wait():
+    async def go():
+        clk = FakeClock()
+
+        async def check():
+            return 10.0
+
+        pause = SlowVenuePause(health={P: check}, clock=lambda: clk.now, sleep=clk.sleep)
+        pause.note(None, timed(80, 20, "leg1: polymarket_us: high latency"), NOW)
+        await _settle(pause)
+        assert pause.reason(clk.now) is None
+        later = clk.now + timedelta(seconds=10)
+        pause.note(None, timed(1500, 20), later)  # one slow order, not five
+        assert "right after resuming" in pause.reason(later)
+        assert pause.wait_s == 60.0
+        await _settle(pause)
+        # well after probation, a new pause starts from 30 s again
+        far = clk.now + timedelta(minutes=10)
+        pause.note(None, timed(80, 20, "leg1: polymarket_us: high latency"), far)
+        assert pause.wait_s == 30.0
+        await _settle(pause)
+    asyncio.run(go())
 
 
 def test_fast_round_trips_and_old_slow_ones_do_not_pause():
