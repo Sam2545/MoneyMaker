@@ -107,7 +107,8 @@ real balances.
 - **Executor halts** (DESIGN.md §7.1): an order whose outcome cannot be resolved, contracts left
   unhedged, the daily loss limit.
 
-Every halt writes the halt file, and the phone gets an urgent alert when it appears. To resume, find
+Every halt writes the halt file, and the phone gets an urgent alert at once (live and dry-run halts
+send it as they are written; other halt files are noticed within a minute). To resume, find
 out why, fix it, and tap **Resume** on that alert, or delete the file and restart the monitor. The
 first good position check after a restart sends the resume alert.
 

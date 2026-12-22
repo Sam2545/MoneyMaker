@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -51,6 +53,8 @@ class RiskManager:
     open: dict[str, Decimal] = field(default_factory=dict)
     halted_reason: str | None = None
     day: str | None = None
+    # Called with the reason after each halt is written, so its alert goes out at once.
+    on_halt: Callable[[str], None] | None = None
 
     @property
     def unhedged(self) -> Decimal:
@@ -68,6 +72,9 @@ class RiskManager:
         self.halted_reason = reason
         self.halt_path.parent.mkdir(parents=True, exist_ok=True)
         self.halt_path.write_text(reason + "\n")
+        if self.on_halt is not None:
+            with contextlib.suppress(Exception):  # an alert must never stop the halt
+                self.on_halt(reason)
 
     def halted(self) -> str | None:
         """Returns why trading is halted, or None; a HALT file present on disk also halts."""

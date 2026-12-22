@@ -123,3 +123,31 @@ async def test_listen_reads_the_topic_stream(tmp_path):
     assert t.executor.risk.halted() == "halted from the phone"
     assert str(calls[0]).endswith("/ctl-topic/json")
     assert "since=q1" in str(calls[1])  # a reconnect asks for what it missed
+
+
+async def test_a_halt_alert_goes_out_at_once_through_on_halt(tmp_path):
+    """RiskManager.on_halt lets the monitor send the halt alert without waiting a minute."""
+    from test_notify import FakeNotifier
+
+    from moneymaker.monitor import PhoneUpdates
+
+    t, c, _ = control(tmp_path)
+    fake = FakeNotifier()
+    u = PhoneUpdates(fake, tmp_path / "none.txt", 7200, halt_files=(tmp_path / "HALT",))
+    u.resume_button[tmp_path / "HALT"] = c.button("resume")
+    t.executor.risk.on_halt = lambda reason: u.tick(datetime.now(UTC), first_refresh_done=False)
+    c.handle(f"halt:{TOKEN}")
+    await asyncio.sleep(0)
+    assert [x[0] for x in fake.sent] == ["MoneyMaker: Trading halted"]
+    assert fake.sent[0][2]["actions"].startswith("http, Resume,")
+
+
+def test_a_failing_halt_alert_never_stops_the_halt(tmp_path):
+    from moneymaker.execution.risk import RiskManager
+
+    def boom(reason):
+        raise RuntimeError("no loop")
+
+    r = RiskManager(halt_path=tmp_path / "HALT", on_halt=boom)
+    r.halt("x")
+    assert r.halted() == "x" and (tmp_path / "HALT").exists()
