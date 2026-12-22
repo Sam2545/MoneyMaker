@@ -126,3 +126,42 @@ async def test_trade_alerts_go_to_their_own_topic_when_set(tmp_path):
     await asyncio.sleep(0)
     assert main.sent[-1] == ("trade", "body", {"urgent": True, "tags": ""})
     await u.close()
+
+
+@respx.mock
+async def test_notifier_sends_action_buttons():
+    route = respx.post("https://ntfy.sh/mm-secret").mock(return_value=httpx.Response(200))
+    n = Notifier("https://ntfy.sh", "mm-secret")
+    button = "http, Resume, https://ntfy.sh/ctl, method=POST, body=resume:t, clear=true"
+    assert await n.send("Halted", "why", actions=button)
+    assert route.calls[0].request.headers["Actions"] == button
+    await n.aclose()
+
+
+async def test_live_halt_alert_has_resume_and_status_update_has_halt(tmp_path):
+    """Only the halt file the buttons control gets Resume; the status update gets Halt."""
+    halt, paper = tmp_path / "HALT", tmp_path / "HALT.paper"
+    status = tmp_path / "status.txt"
+    status.write_text("ok\n")
+    fake = FakeNotifier()
+    u = PhoneUpdates(fake, status, 7200, halt_files=(halt, paper))
+    u.resume_button[halt], u.halt_button = "RESUME", "HALT"
+    halt.write_text("position check: x\n")
+    paper.write_text("daily loss\n")
+    u.tick(T0, first_refresh_done=True)
+    await asyncio.sleep(0)
+    by_title = {t: (b, kw) for t, b, kw in fake.sent}
+    body, kw = by_title["MoneyMaker: Trading halted"]
+    assert kw["actions"] == "RESUME" and "Resume refuses while positions differ" in body
+    assert "actions" not in by_title["MoneyMaker: Paper trading halted"][1]
+    assert by_title["MoneyMaker started"][1]["actions"] == "HALT"
+
+
+def test_phone_control_is_off_without_its_topic_and_token(tmp_path):
+    from types import SimpleNamespace
+
+    from moneymaker.monitor import attach_phone_control
+
+    s = SimpleNamespace(ntfy_control_topic=None, control_token=None, ntfy_server="x")
+    u = PhoneUpdates(FakeNotifier(), tmp_path / "s", 7200, halt_files=())
+    assert attach_phone_control(SimpleNamespace(), u, s) is None

@@ -907,6 +907,10 @@ class PhoneUpdates:
         self.tasks: set[asyncio.Task] = set()
         self.down: dict[str, datetime] = {}
         self.down_alerted_at: dict[str, datetime] = {}
+        # Phone control buttons (execution/control.py): Resume on that halt file's alert, and
+        # Halt on the status update. Empty: no buttons.
+        self.resume_button: dict[Path, str] = {}
+        self.halt_button = ""
 
     @classmethod
     def from_settings(cls, settings: Settings, status_path: Path) -> PhoneUpdates:
@@ -938,8 +942,12 @@ class PhoneUpdates:
                 kind = {".paper": "Paper trading", ".shadow": "Shadow paper trading",
                         ".dry": "Dry-run trading"}.get(
                     path.suffix, "Trading")
+                button = self.resume_button.get(path, "")
+                if button:
+                    reason += ("\n\nCheck both accounts first; Resume refuses while "
+                               "positions differ.")
                 self._send(f"MoneyMaker: {kind} halted", reason, tags="rotating_light",
-                           urgent=True)
+                           urgent=True, actions=button)
             elif not path.exists():
                 self.alerted.discard(path)
         if not first_refresh_done or not self.status_path.exists():
@@ -948,7 +956,7 @@ class PhoneUpdates:
             body = self.status_path.read_text().strip()
             body += f"\n\nworst loop delay: {self.max_lag_ms:,.0f} ms"
             title = "MoneyMaker started" if self.next_at is None else "MoneyMaker update"
-            self._send(title, body, tags="chart_with_upwards_trend")
+            self._send(title, body, tags="chart_with_upwards_trend", actions=self.halt_button)
             self.next_at = now + timedelta(seconds=self.every_s)
             self.max_lag_ms = 0.0
 
@@ -986,15 +994,19 @@ class PhoneUpdates:
         if self.notifier is not None:
             self._send(title, body, urgent=urgent, tags=tags)
 
-    def send_trade(self, title: str, body: str, *, urgent: bool = False, tags: str = "") -> None:
+    def send_trade(self, title: str, body: str, *, urgent: bool = False, tags: str = "",
+                   actions: str = "") -> None:
         """Sends one of the trader's alerts to the trades topic, or the main one without it."""
         if self.trades_notifier is not None:
-            self._send(title, body, notifier=self.trades_notifier, urgent=urgent, tags=tags)
-        else:
-            self.send(title, body, urgent=urgent, tags=tags)
+            self._send(title, body, notifier=self.trades_notifier, urgent=urgent, tags=tags,
+                       actions=actions)
+        elif self.notifier is not None:
+            self._send(title, body, urgent=urgent, tags=tags, actions=actions)
 
     def _send(self, title: str, body: str, notifier=None, **kw) -> None:
         """Sends without blocking the event loop."""
+        if not kw.get("actions"):
+            kw.pop("actions", None)  # most alerts have no buttons
         task = asyncio.create_task((notifier or self.notifier).send(title, body, **kw))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -1538,6 +1550,23 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     return trader
 
 
+def attach_phone_control(trader, updates: PhoneUpdates, settings: Settings):
+    """Returns the Halt and Resume buttons' listener (execution/control.py) and puts the
+    buttons on the alerts, or None when NTFY_CONTROL_TOPIC, CONTROL_TOKEN or alerts are off."""
+    if (settings.ntfy_control_topic is None or settings.control_token is None
+            or updates.notifier is None):
+        return None
+    from moneymaker.execution.control import PhoneControl
+
+    control = PhoneControl(trader, settings.ntfy_server,
+                           settings.ntfy_control_topic.get_secret_value(),
+                           settings.control_token.get_secret_value(), notify=updates.send_trade)
+    updates.resume_button[trader.executor.risk.halt_path] = control.button("resume")
+    updates.halt_button = trader.halt_button = control.button("halt")
+    log.info("monitor.phone_control", halt_file=str(trader.executor.risk.halt_path))
+    return control
+
+
 def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings, *,
                         shadow: bool = False):
     """Connects a paper AutoTrader to the monitor's live edges and books.
@@ -1833,6 +1862,8 @@ async def run_monitor(
     pm.start_keepalive()
     live_task = (asyncio.create_task(live.run(settings.live_reconcile_s))
                  if live is not None else None)
+    control = attach_phone_control(live, updates, settings) if live is not None else None
+    control_task = asyncio.create_task(control.listen()) if control is not None else None
 
     freezer = HeapFreezer()
     rollover = Rollover()
@@ -2028,6 +2059,10 @@ async def run_monitor(
             await probe_task
         await updates.close()
         await streams.stop_all()
+        if control_task is not None:
+            control_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await control_task
         if live_task is not None:
             live_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
