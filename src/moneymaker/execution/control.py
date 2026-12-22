@@ -58,8 +58,9 @@ class PhoneControl:
         risk = self.trader.executor.risk
         if not risk.halted():
             return "trading is not halted"
-        if risk.left > 0:
-            return (f"a trade left ${risk.left:.2f} unhedged this session; check both accounts, "
+        left = self.trader.unhedged_left()
+        if left > 0:
+            return (f"a trade left ${left:.2f} unhedged this session; check both accounts, "
                     "then restart the monitor")
         rec = self.trader.reconciler
         if rec is not None:
@@ -108,6 +109,8 @@ class PhoneControl:
         risk.halt_path.unlink(missing_ok=True)
         risk.resume()
         self.trader.filled = 0  # the trade cap counts again from here, as after a restart
+        if self.trader.peer is not None:  # the live process clears its own halt and count
+            self.trader.peer.resume(now)
         log.warning("control.resumed")
         self.trader.watch_resume(now)
         return "resumed"

@@ -68,6 +68,32 @@ restarts: each start replays every dry-run trade and settlement since that time 
 amounts. Without it, a monitor restart starts the virtual cash again from the start amounts or the
 real balances.
 
+### Two processes
+
+With `LIVE_PROCESS=true` the trader runs on its own (`moneymaker live-trader --mode live`) and
+the monitor keeps only its live desk. The monitor's other work (episode writes, paper traders,
+the survival engine, the matcher, status files) stalled its event loop past 100 ms about 40
+times a day, and any trade in a stall waited for it.
+
+| Live process (`live-trader`) | Monitor's desk |
+|---|---|
+| order books, edges, entry rule, feed gate | position check and balance reads every 30 s |
+| orders, hedge retries, unwinds | every phone alert, with paper and cash lines |
+| risk limits, trade cap, slow-venue pause, HALT on a breach | Halt and Resume buttons |
+| writes its own trades | settlement, balance watch, status lines |
+
+They share no memory, only files under `data/` and the database (`execution/bridge.py`): the
+live process writes `live.state.json` twice a second and posts its alerts to `live_events`;
+the desk writes `live.check.json` after each position check, whose balances size the trades,
+and `live.resume` on a phone Resume. Any `HALT` stops every trade at once, whichever side wrote
+it. The live process trades only while the desk's check is current and newer than its own start,
+so it stops if the monitor stops. A position check counts only when no trade started while it
+read the venues. Removing `HALT` by hand does not resume a halt the live process set itself
+(as before, when it needed a restart); the phone Resume does.
+
+`moneymaker live-desk` runs the desk alone, for testing a dry-run live process beside a monitor
+that still trades (`--quiet --no-position-check`).
+
 ## 4. Safety
 
 - **Up to three trades at once** (`LIVE_MAX_IN_FLIGHT`), each on its own markets; each trade's legs

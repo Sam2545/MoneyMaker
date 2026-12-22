@@ -235,6 +235,9 @@ class Reconciler:
     # False: read balances only and never compare positions or orders, for a dry run beside
     # the live trader, whose real positions are not this trader's.
     compare: bool = True
+    # The live process (bridge.LivePeer) when it trades and this checks for it: a check then
+    # counts only when no trade ran during its reads, and adds the journaled trades first.
+    peer: Any = None
     expected: dict[tuple[Venue, str], Decimal] = field(default_factory=dict)
     added_at: dict[tuple[Venue, str], datetime] = field(default_factory=dict)
     closes: dict[tuple[Venue, str], datetime | None] = field(default_factory=dict)
@@ -265,18 +268,20 @@ class Reconciler:
         rows = db.execute(f"SELECT started_at, kalshi_id, pm_id, detail FROM {table} "
                           "WHERE started_at >= ? AND status != 'refused'",
                           ((now - REBUILD_WINDOW).isoformat(timespec="milliseconds"),)).fetchall()
-        n = 0
-        for started, kid, pid, detail in rows:
-            ids = {Venue.KALSHI: kid, Venue.POLYMARKET_US: pid}
-            changes = trade_positions(json.loads(detail))
-            for venue, change in changes.items():
-                if change == 0:
-                    continue
-                key = (venue, ids[venue])
-                self.expected[key] = self.expected.get(key, ZERO) + change
-                self.added_at[key] = datetime.fromisoformat(started)
-            n += any(changes.values())
-        return n
+        return sum(self.add_row(*row) for row in rows)
+
+    def add_row(self, started: str, kalshi_id: str, pm_id: str, detail: str) -> bool:
+        """Adds one journaled trade's fills to the expected positions; True when it held any.
+        Its markets' close comes from the watched scope at the next check."""
+        ids = {Venue.KALSHI: kalshi_id, Venue.POLYMARKET_US: pm_id}
+        changes = trade_positions(json.loads(detail))
+        for venue, change in changes.items():
+            if change == 0:
+                continue
+            key = (venue, ids[venue])
+            self.expected[key] = self.expected.get(key, ZERO) + change
+            self.added_at[key] = datetime.fromisoformat(started)
+        return any(changes.values())
 
     def stale_reason(self, now: datetime) -> str | None:
         """Returns why trades must wait for reconciliation, or None."""
@@ -319,11 +324,20 @@ class Reconciler:
 
         A check that overlaps a trade in flight is thrown away: its reads may straddle a fill.
         """
-        if self.busy():
-            return []
-        got = await self.read()
-        if got is None or self.busy():
-            return []
+        if self.peer is not None:
+            token = self.peer.before()
+            if token is None:
+                return []
+            await self.peer.sync(self)
+            got = await self.read()
+            if got is None or not await self.peer.after(token, self.clock()):
+                return []
+        else:
+            if self.busy():
+                return []
+            got = await self.read()
+            if got is None or self.busy():
+                return []
         meta, positions, orders = got
         now = self.clock()
         scope = self.scope()
@@ -687,6 +701,9 @@ class LiveTrader(AutoTrader):
     halt_button: str = ""
     # Sends the resume alert to every alert topic (main and trades); None: notify.
     notify_all: Notify | None = None
+    # In the monitor while the live process trades (bridge.LivePeer): this trader never trades
+    # and only checks, alerts and answers the phone; it is stopped while the live process is.
+    peer: Any = None
 
     @property
     def label(self) -> str:
@@ -894,6 +911,10 @@ class LiveTrader(AutoTrader):
         halted = self.executor.risk.halted()
         if halted:
             return f"halted: {halted}"
+        if self.peer is not None:
+            why = self.peer.stop_reason(now)
+            if why:
+                return why
         if self.reconciler is not None:
             if self.reconciler.last_ok is None:
                 return "positions not yet reconciled"
@@ -921,6 +942,13 @@ class LiveTrader(AutoTrader):
                 tags="arrow_forward", actions=self.halt_button)
         except Exception as exc:
             log.warning("live.resume_alert_failed", error=repr(exc)[:200])
+
+    def unhedged_left(self) -> Decimal:
+        """Returns the dollars a trade left unhedged this session: the live process's when it
+        trades, otherwise this trader's own."""
+        if self.peer is not None:
+            return self.peer.left()
+        return self.executor.risk.left
 
     def venue_resumed(self, venue: Venue | None, why: str) -> None:
         """Sends the resume alert when a slow-venue pause ends."""
@@ -1068,6 +1096,14 @@ def trade_message(plan: PairPlan, result: TradeResult,
     """Returns the phone alert for one trade: what filled at what price, net, and each venue's
     cash left and their total, each with this trade's change (cost and fees out; payouts come
     in only at settlement)."""
+    title, lines = trade_lines(plan, result, label)
+    lines += paper or []
+    lines += cash_lines(cash, cash_note, spend_by_venue(result))
+    return title, "\n".join(lines)
+
+
+def trade_lines(plan: PairPlan, result: TradeResult, label: str = "") -> tuple[str, list[str]]:
+    """Returns a trade alert's title and its lines before the paper and cash lines."""
     net = result.locked_net - result.realized_loss
     money = f"{'+' if net >= 0 else '-'}${abs(net):.2f}"
     name = f"MoneyMaker{label or ' live'}"
@@ -1094,13 +1130,18 @@ def trade_message(plan: PairPlan, result: TradeResult,
     if result.reason:
         lines.append(result.reason[:200])
     lines += timing_lines(plan, result)
-    lines += paper or []
-    if cash:
-        spent = spend_by_venue(result)
-        venues = [v for v in (Venue.KALSHI, Venue.POLYMARKET_US) if v in cash]
-        lines += ["", "cash left" + cash_note] + [
-            f"  {VENUE_NAME[v]} ${cash[v]:,.2f} ({signed_money(-spent.get(v, ZERO))})"
-            for v in venues]
-        lines.append(f"  total ${sum((cash[v] for v in venues), ZERO):,.2f} "
-                     f"({signed_money(-sum((spent.get(v, ZERO) for v in venues), ZERO))})")
-    return title, "\n".join(lines)
+    return title, lines
+
+
+def cash_lines(cash: dict[Venue, Decimal] | None, cash_note: str,
+               spent: dict[Venue, Decimal]) -> list[str]:
+    """Returns a trade alert's cash lines: each venue's cash left and the total, each with the
+    trade's change; empty without cash."""
+    if not cash:
+        return []
+    venues = [v for v in (Venue.KALSHI, Venue.POLYMARKET_US) if v in cash]
+    return ["", "cash left" + cash_note] + [
+        f"  {VENUE_NAME[v]} ${cash[v]:,.2f} ({signed_money(-spent.get(v, ZERO))})"
+        for v in venues] + [
+        f"  total ${sum((cash[v] for v in venues), ZERO):,.2f} "
+        f"({signed_money(-sum((spent.get(v, ZERO) for v in venues), ZERO))})"]

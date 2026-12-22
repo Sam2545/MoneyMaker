@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # monitor started; 0 means no cap. A first live session should use a small number and be
     # reviewed.
     live_trade_cap: int = 0
+    # True: the live (or dry-run) trader runs in its own process (moneymaker live-trader) and
+    # the monitor keeps only its desk: position checks, alerts and the phone buttons
+    # (docs/LIVE.md, "Two processes"). False: the monitor trades itself, as before.
+    live_process: bool = False
     # Venue positions and resting orders are compared with the bot's own fills this often;
     # trades are refused while the last good comparison is older than live_reconcile_stale_s.
     live_reconcile_s: float = 30.0
