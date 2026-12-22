@@ -1420,6 +1420,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         Reconciler,
         SlowVenuePause,
         live_limits,
+        watched_closes,
     )
     from moneymaker.execution.paper import SimulatedVenue
     from moneymaker.execution.risk import HALT_PATH, RiskManager
@@ -1452,11 +1453,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     label = "" if live else " dry-run"
 
     def scope() -> dict:
-        out = {}
-        for p in monitor.pairs.values():
-            out[(Venue.KALSHI, p.kalshi.venue_market_id)] = p.kalshi.close_time
-            out[(Venue.POLYMARKET_US, p.pm.venue_market_id)] = p.pm.close_time
-        return out
+        return watched_closes(monitor.pairs.values())
 
     def shards() -> set[int]:
         return {p.kalshi.exchange_index for p in monitor.pairs.values()
