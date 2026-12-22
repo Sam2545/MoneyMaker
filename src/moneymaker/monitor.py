@@ -694,19 +694,22 @@ class FeedCooldown:
     last: dict[str, datetime] = field(default_factory=dict)
     until: dict[str, datetime] = field(default_factory=dict)
     breaches: int = 0
+    log_breaches: bool = False  # the live monitor's cooldown logs each breach; replays do not
 
     def observe(self, venue: str, now: datetime, lag_ms: float | None = None,
                 gap_ms: float | None = None) -> None:
         """Records a breach when a new message's lag or the gap before it is past its limit."""
         limit = self.lag_ms.get(venue)
         if lag_ms is not None and limit and lag_ms > limit:
-            self.breach(venue, now, lag_ms, f"{lag_ms:,.0f} ms behind")
+            self.breach(venue, now, lag_ms, f"{lag_ms:,.0f} ms behind", kind="late", limit=limit)
         limit = self.silence_ms.get(venue)
         if gap_ms is not None and limit and gap_ms > limit:
-            self.breach(venue, now, gap_ms, f"{gap_ms:,.0f} ms silent")
+            self.breach(venue, now, gap_ms, f"{gap_ms:,.0f} ms silent", kind="silent",
+                        limit=limit)
 
-    def breach(self, venue: str, now: datetime, size_ms: float, what: str) -> None:
-        """Adds a breach of size_ms to the venue's run and extends its hold."""
+    def breach(self, venue: str, now: datetime, size_ms: float, what: str,
+               kind: str = "late", limit: float | None = None) -> None:
+        """Adds a breach of size_ms to the venue's run, extends its hold and logs it."""
         last = self.last.get(venue)
         if last is None or (now - last).total_seconds() > COOLDOWN_RUN_GAP_S:
             self.peak.pop(venue, None)
@@ -717,6 +720,9 @@ class FeedCooldown:
         hold = min(self.max_s, max(self.min_s, self.factor * self.peak[venue][0] / 1000))
         until = now + timedelta(seconds=hold)
         self.until[venue] = max(self.until.get(venue, until), until)
+        if self.log_breaches:
+            log.info("monitor.feed_breach", venue=venue, kind=kind, ms=round(size_ms),
+                     limit_ms=limit, hold_ms=round(hold * 1000), total=self.breaches)
 
     def holding(self, now: datetime) -> str | None:
         """Returns why a venue's feed is still cooling down after a breach, or None."""
@@ -1574,7 +1580,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
         monitor.feed_cooldown = FeedCooldown(
             lag_limits, silence, factor=settings.paper_feed_cooldown_factor,
             min_s=settings.paper_feed_cooldown_min_ms / 1000,
-            max_s=settings.paper_feed_cooldown_max_ms / 1000)
+            max_s=settings.paper_feed_cooldown_max_ms / 1000, log_breaches=True)
     trader = AutoTrader(executor, limits, lambda: monitor.fee_model, sim, budgets=budgets,
                         behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)

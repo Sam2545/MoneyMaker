@@ -1387,3 +1387,24 @@ def test_kept_day_episodes_give_the_same_summary_as_reading_the_whole_day(tmp_pa
     same(day + timedelta(days=1))                               # a new day reads whole again
     assert len(kept.rows) == 1
     store.close()
+
+
+def test_the_live_feed_cooldown_logs_each_breach_with_its_kind():
+    """Each breach is logged with venue, late or silent, its size and the hold it set; a
+    replay's cooldown (log_breaches off) stays quiet."""
+    from datetime import UTC, datetime
+
+    import structlog
+
+    from moneymaker.monitor import FeedCooldown
+
+    now = datetime(2026, 12, 22, 9, 12, tzinfo=UTC)
+    with structlog.testing.capture_logs() as logs:
+        cd = FeedCooldown({"pm": 250.0}, {"pm": 500.0}, log_breaches=True)
+        cd.observe("pm", now, lag_ms=395.0)
+        cd.observe("pm", now, gap_ms=612.0)
+        FeedCooldown({"pm": 250.0}, {"pm": 500.0}).observe("pm", now, lag_ms=900.0)
+    rows = [e for e in logs if e["event"] == "monitor.feed_breach"]
+    assert [(e["venue"], e["kind"], e["ms"], e["limit_ms"]) for e in rows] == [
+        ("pm", "late", 395, 250.0), ("pm", "silent", 612, 500.0)]
+    assert rows[0]["hold_ms"] == 1185 and rows[1]["total"] == 2
