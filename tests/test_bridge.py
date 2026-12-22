@@ -1,15 +1,17 @@
-"""The live process and the monitor's desk, split, behave as the monitor's one live trader."""
+"""The live process and the monitor's desk, split, behave as the monitor's one live trader:
+the live process trades and checks its own positions; the desk reports on it."""
 import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
 
-from test_live import NOW, FakeClient, P, live_trader, pos, reconciler
+from test_live import FakeClient, P, live_trader, pos, reconciler
 from test_paper import T0, book, live_edge, pair, sim
 
 from moneymaker.execution.bridge import (
     CheckFile,
+    DeskWatch,
     LivePeer,
     Outbox,
     ResumeWatch,
@@ -48,8 +50,17 @@ def process_trader(books, tmp_path, db=None):
                       state_path=tmp_path / "live.state.json",
                       resumes=ResumeWatch(tmp_path / "live.resume"), notify=notify,
                       notify_all=notify_all, halt_button="halt")
-    t.reconciler = CheckFile(tmp_path / "live.check.json")
+    t.check_path = tmp_path / "live.check.json"
+    t.desk = DeskWatch(tmp_path / "live.desk.json", began=t.began)
     now = datetime.now(UTC)
+    k = FakeClient(K, positions=[pos(K, "KX", 5)])
+    p = FakeClient(P, positions=[pos(P, "pm", -5)])
+    t.reconciler, _ = reconciler(tmp_path, k=k, p=p,
+                                 scope={(K, "KX"): now + timedelta(minutes=5),
+                                        (P, "pm"): now + timedelta(minutes=5)},
+                                 clock=lambda: datetime.now(UTC),
+                                 busy=lambda: bool(t.tasks))
+    t.reconciler.notify = notify
     t.reconciler.last_ok = now
     t.reconciler.readings = {v: Reading(D(100), D(0), now) for v in (K, P)}
     ex.journal = t.journal
@@ -72,7 +83,8 @@ def desk_for(db, tmp_path, paper_started):
     t.stopped_for = None  # no resume alert due: only the alerts under test are sent
     desk = LiveDesk(t, peer, lambda *a, **k: sent.append(a), lambda *a, **k: sent.append(a),
                     paper=SimpleNamespace(outcomes={(pair().key, paper_started): fut}),
-                    read_cash=read_cash, check_path=tmp_path / "live.check.json")
+                    read_cash=read_cash, desk_path=tmp_path / "live.desk.json")
+    t.reconciler = CheckFile(tmp_path / "live.check.json")
     desk.last_id = 0
     return desk, sent
 
@@ -155,16 +167,16 @@ def test_twins_match_the_nearest_episode_of_the_same_pair_within_a_second():
     assert find_twin(outcomes, ("KX", "pm"), T0 + timedelta(seconds=3)) is None
 
 
-def test_the_check_file_carries_the_desks_check_and_counts_only_after_start(tmp_path):
+def test_the_check_file_carries_the_live_process_check_to_the_desk(tmp_path):
     rec, _ = reconciler(tmp_path)
     now = datetime.now(UTC)
-    rec.last_ok, rec.strikes = now, {"pos:x": 1}
+    rec.last_ok, rec.strikes, rec.checks = now, {"pos:x": 1}, 4
     rec.readings = {K: Reading(D("12.5"), D("3"), now), P: Reading(D("7"), D("0"), now)}
     path = tmp_path / "check.json"
     write_check(path, rec)
-    f = CheckFile(path, stale_s=120, not_before=now - timedelta(seconds=1))
+    f = CheckFile(path, stale_s=120)
     assert f.load() and not f.load()  # rereads only on change
-    assert f.last_ok == now and f.readings[K].spendable == D("12.5")
+    assert f.last_ok == now and f.readings[K].spendable == D("12.5") and f.checks == 4
     assert f.stale_reason(now) == "position check found a difference; checking again"
     rec.strikes = {}
     write_check(path, rec)
@@ -172,9 +184,6 @@ def test_the_check_file_carries_the_desks_check_and_counts_only_after_start(tmp_
     f.load()
     assert f.stale_reason(now) is None
     assert f.stale_reason(now + timedelta(seconds=200)).startswith("positions last reconciled")
-    late = CheckFile(path, not_before=now + timedelta(seconds=1))
-    late.load()
-    assert late.stale_reason(now) == "positions not yet reconciled"
 
 
 def state(tmp_path, *, at, started=0, in_flight=0, stop=None, began=T0, left="0"):
@@ -183,41 +192,37 @@ def state(tmp_path, *, at, started=0, in_flight=0, stop=None, began=T0, left="0"
         "in_flight": in_flight, "stop": stop, "left": left, "pid": 1})
 
 
-async def test_position_checks_count_journaled_trades_and_skip_checks_a_trade_overlapped(
-        tmp_path):
-    db = sqlite3.connect(":memory:")
-    TradeJournal(db, "trades")
-    k = FakeClient(K, positions=[pos(K, "KX", 5)])
-    p = FakeClient(P, positions=[pos(P, "pm", -5)])
-    now = NOW  # the reconciler fixture's markets close 5 minutes after NOW
-    rec, _ = reconciler(tmp_path, k=k, p=p, clock=lambda: now)
-    peer = LivePeer(db, "trades", tmp_path / "live.state.json", clock=lambda: now)
-    rec.peer = peer
-    peer.start(rec, now)
-    state(tmp_path, at=now + timedelta(seconds=1))
-    # The venues hold a pair the journal does not show: a difference (one strike).
-    assert await rec.check() and rec.strikes
-    # The live process's trade lands in the journal: the next check adds it and agrees.
+async def test_the_live_process_checks_its_own_trades_and_writes_the_check(tmp_path):
     books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
-    t, _, _ = process_trader(books, tmp_path, db=db)
+    t, _, _ = process_trader(books, tmp_path)
+    rec = t.reconciler
+    # Its own trade: the venues hold its pair, the check agrees, and the desk can read it.
     t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
     await t.drain()
-    assert await rec.check() == [] and not rec.strikes and not rec.risk.halted()
     assert rec.expected == {(K, "KX"): D(5), (P, "pm"): D(-5)}
+    task = asyncio.create_task(t.check_loop(30))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    assert not rec.strikes and not rec.risk.halted()
+    f = CheckFile(tmp_path / "live.check.json")
+    assert f.load() and f.last_ok == rec.last_ok and f.stale_reason(datetime.now(UTC)) is None
+    # A trade in flight: the check waits.
+    t.tasks.add(object())
     checks = rec.checks
-
-    # A trade starting while the venues are read: the check is thrown away.
-    async def racing():
-        state(tmp_path, at=now + timedelta(seconds=2), started=1)
-        return [pos(K, "KX", 10)]
-
-    k.list_positions = racing
     assert await rec.check() == [] and rec.checks == checks
-    # Busy or silent live process: no check at all.
-    state(tmp_path, at=now + timedelta(seconds=3), started=1, in_flight=1)
-    assert peer.before() is None
-    state(tmp_path, at=now - timedelta(seconds=60), started=1)
-    assert peer.before() is None
+
+
+async def test_the_live_process_pauses_after_the_monitor_is_down_for_ten_minutes(tmp_path):
+    t, _, _ = process_trader({}, tmp_path)
+    t.reconciler.stale_s = 3600.0  # only the desk's silence matters here
+    now = t.began
+    assert t.stop_reason(now + timedelta(minutes=9)) is None  # no desk yet: counts from start
+    why = t.stop_reason(now + timedelta(minutes=10, seconds=1))
+    assert why.startswith("the monitor has been down for 10 min")
+    desk, _ = desk_for(sqlite3.connect(":memory:"), tmp_path, T0)
+    await desk.tick(datetime.now(UTC))  # the desk's heartbeat
+    assert t.stop_reason(datetime.now(UTC) + timedelta(minutes=9)) is None
+    assert t.stop_reason(datetime.now(UTC) + timedelta(minutes=11)) is not None
 
 
 async def test_resume_from_the_desk_clears_the_live_process_halt_and_trade_count(tmp_path):
@@ -260,26 +265,24 @@ async def test_the_live_process_state_tells_the_desk_about_trades_and_halts(tmp_
     t, _, _ = process_trader({}, tmp_path)
     now = datetime.now(UTC)
     t.write_state(now)
-    peer = LivePeer(sqlite3.connect(":memory:"), "trades", tmp_path / "live.state.json",
-                    clock=lambda: now)
+    peer = LivePeer(sqlite3.connect(":memory:"), "trades", tmp_path / "live.state.json")
     s = peer.load()
     assert (s.started, s.in_flight, s.stop) == (0, 0, None)
-    assert peer.before() == 0
     t.executor.risk.halt("halted from the phone")
     t.started = 2
     t.write_state(now + timedelta(seconds=1))
     peer.load()
     assert peer.stop_reason(now) == "halted: halted from the phone"
-    assert not await peer.after(0, now)
+    assert peer.state.started == 2
 
 
 def test_the_two_roles_split_one_live_trader(tmp_path, monkeypatch):
-    """The live process's trader takes the edges, checks nothing and posts its alerts; the
-    monitor's desk takes no edges and keeps the position check, linked to the live process."""
+    """The live process's trader takes the edges, checks its own positions and posts its
+    alerts; the monitor's desk takes no edges and reads the live process's files."""
     from test_live import settings
     from test_monitor import Clock
 
-    from moneymaker.execution.bridge import LivePeer
+    from moneymaker.execution.live import Reconciler
     from moneymaker.execution.paper import AutoTrader
     from moneymaker.matching.store import MatchStore
     from moneymaker.monitor import Monitor, PhoneUpdates, attach_live_trader
@@ -295,9 +298,9 @@ def test_the_two_roles_split_one_live_trader(tmp_path, monkeypatch):
     trader = attach_live_trader(mon, store, s, FakeClient(K), FakeClient(P), None,
                                 role="trader", trader_cls=ProcessTrader, outbox=outbox)
     mon.on_edge("pair", "edge", "start", "now")
-    assert seen == [trader] and isinstance(trader.reconciler, CheckFile)
-    assert trader.read_cash is None and trader.peer is None
-    trader.notify("t", "b")
+    assert seen == [trader] and isinstance(trader.reconciler, Reconciler)
+    assert trader.read_cash is None and trader.peer is None and trader.watch is None
+    trader.reconciler.notify("t", "b")
     assert [k for _, k, _ in read_events(store.db, 0)] == ["alert"]
 
     mon2 = Monitor(store, clock=Clock())
@@ -305,8 +308,8 @@ def test_the_two_roles_split_one_live_trader(tmp_path, monkeypatch):
     desk = attach_live_trader(mon2, store, s, FakeClient(K), FakeClient(P), updates,
                               role="desk")
     assert mon2.on_edge is None
-    assert isinstance(desk.peer, LivePeer) and desk.reconciler.peer is desk.peer
-    assert desk.reconciler.compare and desk.peer.table == "trades"
+    assert isinstance(desk.peer, LivePeer) and isinstance(desk.reconciler, CheckFile)
+    assert desk.watch is not None and desk.peer.table == "trades"
 
 
 async def test_the_live_process_never_trades_live_unless_the_monitor_has_stopped_trading():

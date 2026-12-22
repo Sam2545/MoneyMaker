@@ -1,16 +1,16 @@
-"""The live (or dry-run) trader in a process of its own (docs/LIVE.md, "The live process").
+"""The live (or dry-run) trader in a process of its own (docs/LIVE.md, "Two processes").
 
-The monitor process also records episodes, runs the paper traders, the survival engine, the
-matcher and the status files; their work stalled its event loop by over 100 ms about 40 times
-a day, which delays any live trade that falls in a stall. This process holds only what a live
-trade needs: both venues' book streams for the watched pairs, the edge and episode logic (the
+The monitor process also records episodes, runs the paper traders, the survival engine and the
+status files; their work stalled its event loop by over 100 ms about 40 times a day, which
+delays any live trade that falls in a stall. This process holds what live trading needs and
+nothing else: both venues' book streams for the watched pairs, the edge and episode logic (the
 monitor's own code, so it decides as the monitor did), the live trader with its executor, risk
-limits, position checks, balance watch and phone alerts, and its journal.
+limits and journal, its own position checks and balance reads, and its own template matcher,
+which finds each new 15-minute pair on a thread of its own.
 
-It never runs the matcher. The monitor's matcher stores the open markets and approved pairs in
-the match database, and this process reads them from there on a worker thread every few
-seconds (every second while a watched market has closed and its successor is awaited). It
-writes only its own trades, and settles them off the event loop when no trade is in flight.
+It runs without the monitor: the monitor's desk only reports on it (alerts, phone buttons,
+settlement, status). When the desk has been silent for 10 minutes it pauses until it is back,
+so it never trades for long without alerts or a working Halt button.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import re
 import signal
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -34,11 +35,14 @@ import structlog
 from moneymaker.config import Settings, get_settings
 from moneymaker.execution.bridge import (
     CHECK_PATH,
+    DESK_PATH,
     RESUME_PATH,
     STATE_EVERY_S,
     STATE_PATH,
+    DeskWatch,
     Outbox,
     ResumeWatch,
+    write_check,
     write_json,
 )
 from moneymaker.execution.live import (
@@ -65,6 +69,7 @@ from moneymaker.monitor import (
     LagProbe,
     Monitor,
     MonitoredPair,
+    Rollover,
     Streams,
     attach_live_trader,
     cost_fields,
@@ -82,13 +87,14 @@ TICK_S = 0.25
 HEARTBEAT_S = 60.0
 PAIRS_EVERY_S = 5.0
 PAIRS_FAST_S = 1.0
-FEES_EVERY_S = 1800.0
+MATCH_EVERY_S = 900.0
 CHORES_EVERY_S = 300.0
 STALL_LOG_MS = 10.0
 QUIET_WAIT_S = 10.0
 MARKETS_FRESH_S = 3600.0
-"""A stored market snapshot older than this is not trusted as open: the monitor's matcher
-rewrites the snapshots of open markets on every run (every 15 minutes at most)."""
+"""A stored market snapshot older than this is not trusted as open: the matchers (this
+process's and the monitor's) rewrite the snapshots of open markets on every run (every 15
+minutes at most)."""
 
 PAIRS_SQL = f"""
 SELECT m.kalshi_id, m.pm_id, m.status, m.relation, m.polarity, m.direction,
@@ -136,9 +142,9 @@ async def read_fee_model(kalshi: KalshiClient, scope: str) -> FeeModel:
 
 @dataclass
 class PairWatch:
-    """Decides when to reread the pairs: every PAIRS_EVERY_S, or PAIRS_FAST_S while no pair is
-    watched or a watched pair has closed, as at a 15-minute rollover before the monitor has
-    stored the successor."""
+    """Decides when to reread the pairs from the database: every PAIRS_EVERY_S, or PAIRS_FAST_S
+    while no pair is watched or a watched pair has closed, as at a 15-minute rollover before a
+    matcher has stored the successor."""
 
     every_s: float = PAIRS_EVERY_S
     fast_s: float = PAIRS_FAST_S
@@ -149,6 +155,52 @@ class PairWatch:
         """Returns True when a reread should start at loop time now."""
         waiting = not pairs or any(p.closes_by(wall) for p in pairs)
         return now - self.last_at >= (self.fast_s if waiting else self.every_s)
+
+
+class MatcherThread:
+    """The template matcher (matching/templates.py) on a thread of its own, with its own event
+    loop, venue clients and database connection, so fetching and matching markets never holds
+    the trading loop. It stores the open markets and approved pairs as the monitor's matcher
+    does; the trading loop reads them back with read_pairs."""
+
+    def __init__(self, settings: Settings, scope: str, include: str | None) -> None:
+        self.settings, self.scope, self.include = settings, scope, include
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name="live-matcher",
+                                       daemon=True)
+        self.thread.start()
+        self.matcher = self.store = self.kalshi = self.pm = None
+
+    async def _run(self):
+        from moneymaker.matching.templates import TemplateMatcher
+
+        if self.matcher is None:
+            self.store = MatchStore(self.settings.match_db_path)
+            self.kalshi = KalshiClient(self.settings)
+            self.pm = PolymarketUSClient(self.settings)
+            self.matcher = TemplateMatcher(self.store, self.scope, include=self.include)
+        return await self.matcher.run(self.kalshi, self.pm, price=False)
+
+    async def run(self):
+        """Runs one matcher pass on the thread; returns its TemplateRun."""
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(self._run(), self.loop))
+
+    async def _close(self) -> None:
+        for client in (self.kalshi, self.pm):
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+        if self.store is not None:
+            self.store.close()
+
+    async def close(self) -> None:
+        """Closes the clients and the connection, then stops the thread."""
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(self._close(), self.loop)), 10)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        await asyncio.to_thread(self.thread.join, 10)
 
 
 def process_settings(settings: Settings, mode: str, trade_cap: int | None) -> Settings:
@@ -164,13 +216,16 @@ def process_settings(settings: Settings, mode: str, trade_cap: int | None) -> Se
 
 @dataclass
 class ProcessTrader(LiveTrader):
-    """The live process's trader: LiveTrader, with its alerts posted to the desk (bridge.Outbox)
-    instead of sent, its state written for the desk, and a phone Resume read from the desk's
-    resume file. It never reads the venues itself except to trade."""
+    """The live process's trader: LiveTrader, checking its own positions, with its alerts posted
+    to the desk (bridge.Outbox) instead of sent, its state and position checks written for the
+    desk, a phone Resume read from the desk's resume file, and a pause while the desk is down
+    (bridge.DeskWatch)."""
 
     outbox: Any = None
     state_path: Path = STATE_PATH
+    check_path: Path = CHECK_PATH
     resumes: ResumeWatch = field(default_factory=ResumeWatch)
+    desk: DeskWatch | None = None
     began: datetime = field(default_factory=lambda: datetime.now(UTC))
     started: int = 0
 
@@ -207,6 +262,13 @@ class ProcessTrader(LiveTrader):
     def watch_resume(self, now: datetime) -> None:
         """The desk sends the resume alerts."""
 
+    def stop_reason(self, now: datetime) -> str | None:
+        """LiveTrader.stop_reason, then a pause while the monitor's desk is down."""
+        why = super().stop_reason(now)
+        if why is None and self.desk is not None:
+            why = self.desk.stop_reason(now)
+        return why
+
     def state(self, now: datetime) -> dict:
         """Returns what the desk reads from the state file."""
         return {"at": now.isoformat(), "began": self.began.isoformat(), "mode": self.mode,
@@ -233,23 +295,49 @@ class ProcessTrader(LiveTrader):
         log.warning("live_process.resumed")
         return True
 
-    async def run(self, every_s: float = TICK_S) -> None:
-        """Rereads the desk's position check and the Resume file, reloads the balances, and
-        writes the state, every every_s until cancelled."""
+    async def run(self, every_s: float = TICK_S, check_s: float = 30.0) -> None:
+        """Checks positions and reads balances every check_s (LiveTrader.run, without the alerts
+        the desk sends), and every every_s reads the Resume file and writes the state, until
+        cancelled."""
         self.resumes.start()
-        last_state = 0.0
+        checks = asyncio.create_task(self.check_loop(check_s))
         loop = asyncio.get_running_loop()
+        last_state = 0.0
+        try:
+            while True:
+                now = datetime.now(UTC)
+                try:
+                    self.poll_resume()
+                    if loop.time() - last_state >= STATE_EVERY_S:
+                        self.write_state(now)
+                        last_state = loop.time()
+                except Exception as exc:
+                    log.warning("live_process.tick_failed", error=repr(exc)[:300])
+                await asyncio.sleep(every_s)
+        finally:
+            checks.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await checks
+
+    async def check_loop(self, every_s: float) -> None:
+        """Checks positions, reloads the balances and writes the check for the desk, every
+        every_s until cancelled. A check skipped for a trade in flight runs again 1 s later."""
         while True:
-            now = datetime.now(UTC)
+            rec = self.reconciler
+            before = (rec.checks, rec.failures)
             try:
-                if self.reconciler.load():
-                    self.refresh_treasury(now)
-                self.poll_resume()
-                if loop.time() - last_state >= STATE_EVERY_S:
-                    self.write_state(now)
-                    last_state = loop.time()
+                await rec.check()
             except Exception as exc:
-                log.warning("live_process.tick_failed", error=repr(exc)[:300])
+                rec.failures += 1
+                log.warning("live.reconcile_failed", error=repr(exc)[:300])
+            if (rec.checks, rec.failures) == before:  # skipped: a trade was in flight
+                await asyncio.sleep(1.0)
+                continue
+            try:
+                self.refresh_treasury(datetime.now(UTC))
+                write_check(self.check_path, rec)
+            except Exception as exc:
+                log.warning("live_process.check_write_failed", error=repr(exc)[:300])
             await asyncio.sleep(every_s)
 
 
@@ -324,13 +412,18 @@ async def run_live_process(
     state_path: Path = STATE_PATH,
     check_path: Path = CHECK_PATH,
     resume_path: Path = RESUME_PATH,
+    desk_path: Path = DESK_PATH,
+    match: bool = True,
+    position_check: bool = True,
 ) -> Monitor | None:
     """Runs the live (or dry-run) trader alone until cancelled, SIGTERM or duration_s. mode
     None takes AUTO_TRADING, and returns at once unless LIVE_PROCESS is on; live always needs
-    LIVE_PROCESS, so the monitor (which then keeps only its desk) never trades too. It only
-    trades: the monitor's desk (execution/desk.py) checks positions, reads balances, sends every
-    alert and answers the phone buttons. It does not trade until the desk has checked positions
-    since it started. trade_cap replaces LIVE_TRADE_CAP.
+    LIVE_PROCESS, so the monitor (which then keeps only its desk) never trades too. It trades,
+    checks its positions and finds its pairs on its own; the monitor's desk (execution/desk.py)
+    sends every alert and answers the phone buttons. It trades once its first position check
+    passes, and pauses while the desk has been silent for 10 minutes. trade_cap replaces
+    LIVE_TRADE_CAP; without match it only reads the pairs the monitor's matcher stores; without
+    position_check (dry-run only) its checks read balances but compare no positions.
     """
     settings = settings or get_settings()
     if mode is None:
@@ -343,6 +436,8 @@ async def run_live_process(
             return None
     if mode not in ("dry-run", "live"):
         raise ValueError(f"mode must be dry-run or live, not {mode}")
+    if mode == "live" and not position_check:
+        raise ValueError("live trading always checks positions")
     if mode == "live" and not settings.live_process:
         raise RuntimeError("live trading in its own process needs LIVE_PROCESS=true, so the "
                            "monitor never trades too")
@@ -370,9 +465,10 @@ async def run_live_process(
     outbox = Outbox(store.db)
     trader = attach_live_trader(monitor, store, settings, kalshi, pm, None, role="trader",
                                 trader_cls=ProcessTrader, outbox=outbox)
-    trader.outbox, trader.state_path = outbox, state_path
+    trader.outbox, trader.state_path, trader.check_path = outbox, state_path, check_path
     trader.resumes = ResumeWatch(resume_path)
-    trader.reconciler.path = check_path
+    trader.desk = DeskWatch(desk_path, began=trader.began)
+    trader.reconciler.compare = position_check
     log.warning("live_process.start", mode=mode, include=include,
                 trade_cap=settings.live_trade_cap, halt_file=str(trader.executor.risk.halt_path))
 
@@ -400,8 +496,9 @@ async def run_live_process(
         monitor.fee_model = await read_fee_model(kalshi, scope)
     except Exception as exc:
         log.warning("live_process.fees_failed", error=repr(exc)[:300])
-    fees_at = loop.time()
     watch = PairWatch()
+    matcher = MatcherThread(settings, scope, include) if match else None
+    rollover = Rollover()
 
     async def refresh_pairs() -> None:
         """Rereads the pairs on a worker thread and resubscribes the streams if they changed."""
@@ -425,10 +522,21 @@ async def run_live_process(
         await quiet_moment()
         freezer.freeze()
 
-    async def chores(now: float) -> None:
-        """Rereads dry-run's virtual cash and order delays and the fee model, off the event
-        loop or at a quiet moment."""
-        nonlocal fees_at
+    async def run_matcher() -> None:
+        """Runs the matcher on its thread, then takes its fee model and rereads the pairs."""
+        try:
+            run = await matcher.run()
+        except Exception as exc:
+            log.warning("live_process.match_failed", error=repr(exc)[:300])
+            return
+        if run.fee_model is not None:
+            monitor.fee_model = run.fee_model
+        log.info("live_process.matched", pairs=len(run.pairs), new=run.new_auto,
+                 elapsed_s=round(run.elapsed_s, 1), full=run.full_fetch)
+        await refresh_pairs()
+
+    async def chores() -> None:
+        """Rereads dry-run's virtual cash and order delays, off the event loop."""
         if trader.virtual:
             try:
                 await trader.recount_off_loop()
@@ -436,33 +544,34 @@ async def run_live_process(
                 log.warning("live_process.recount_failed", error=repr(exc)[:300])
         if trader.sim:
             await apply_delays_off_loop(store.db, trader, settings)
-        if now - fees_at >= FEES_EVERY_S:
-            await quiet_moment()
-            try:
-                monitor.fee_model = await read_fee_model(kalshi, scope)
-                fees_at = now
-            except Exception as exc:
-                log.warning("live_process.fees_failed", error=repr(exc)[:300])
 
     await refresh_pairs()
     monitor.expect_feeds(("kalshi", "pm"), datetime.now(UTC), FEED_START_GRACE_S)
     kalshi.start_keepalive()
     pm.start_keepalive()
-    trader_task = asyncio.create_task(trader.run())
+    trader_task = asyncio.create_task(trader.run(check_s=settings.live_reconcile_s))
     started = next_beat = loop.time()
     next_chores = started + 5.0
+    next_match = started if matcher is not None else float("inf")
     last_cpu, last_updates = time.process_time(), 0
     pairs_task: asyncio.Task | None = None
     housekeeping: asyncio.Task | None = None
+    matching: asyncio.Task | None = None
     try:
         while not stop.is_set() and (duration_s is None or loop.time() - started < duration_s):
             now = loop.time()
             wall = datetime.now(UTC)
-            if ((pairs_task is None or pairs_task.done())
-                    and watch.due(list(monitor.pairs.values()), wall, now)):
+            pairs = list(monitor.pairs.values())
+            if (pairs_task is None or pairs_task.done()) and watch.due(pairs, wall, now):
                 pairs_task = asyncio.create_task(refresh_pairs())
+            if matcher is not None and (matching is None or matching.done()):
+                chasing = rollover.due(pairs, wall, now)
+                if now >= next_match or chasing:
+                    matching = asyncio.create_task(run_matcher())
+                    rollover.started(now)
+                    next_match = now + MATCH_EVERY_S
             if (housekeeping is None or housekeeping.done()) and now >= next_chores:
-                housekeeping = asyncio.create_task(chores(now))
+                housekeeping = asyncio.create_task(chores())
                 next_chores = now + CHORES_EVERY_S
             monitor.sweep()
             if now >= next_beat:
@@ -474,6 +583,9 @@ async def run_live_process(
                          stop=trader.stop_reason(wall), in_flight=len(trader.tasks),
                          loop_lag_ms_max=round(probe.max_ms, 1),
                          loop_lag_ms_p99=probe.p99(), loop_lag_ms_p999=probe.quantile(0.999),
+                         desk_silent_s=round((wall - trader.desk.seen()).total_seconds()),
+                         checks=trader.reconciler.checks,
+                         check_failures=trader.reconciler.failures,
                          stalls=probe.stalls, gc_ms=round(gc_probe.total_s * 1000, 1),
                          gc_runs=gc_probe.runs, outbox_failed=outbox.failed,
                          **cost_fields(monitor, monitor.updates - last_updates,
@@ -491,7 +603,7 @@ async def run_live_process(
             await asyncio.sleep(TICK_S)
     finally:
         log.info("live_process.stopping", in_flight=len(trader.tasks))
-        for task in (pairs_task, housekeeping, trader_task, probe_task):
+        for task in (pairs_task, housekeeping, matching, trader_task, probe_task):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -501,6 +613,8 @@ async def run_live_process(
         await streams.stop_all()
         monitor.tracker.close_all(datetime.now(UTC))
         await asyncio.to_thread(outbox.close)
+        if matcher is not None:
+            await matcher.close()
         await kalshi.aclose()
         await pm.aclose()
         store.close()
@@ -514,19 +628,16 @@ async def run_live_desk(
     include: str | None = None,
     mode: str = "dry-run",
     quiet: bool = False,
-    position_check: bool = True,
     duration_s: float | None = None,
     settings: Settings | None = None,
 ) -> None:
     """Runs the monitor's live desk (execution/desk.py) alone, for a live process tested beside
-    a monitor that still trades itself: position checks, balance reads, settlement and the live
-    process's alerts, without the monitor's paper trader (so no paper lines). quiet sends no
-    alerts and answers no phone buttons; without position_check the check only reads balances.
+    a monitor that still trades itself: settlement and the live process's alerts, without the
+    monitor's paper trader (so no paper lines). quiet sends no alerts and answers no phone
+    buttons.
     """
     if mode not in ("dry-run", "live"):
         raise ValueError(f"mode must be dry-run or live, not {mode}")
-    if not position_check and mode == "live":
-        raise ValueError("the live desk always checks positions")
     from moneymaker.execution.settlement import settle_off_loop
     from moneymaker.monitor import PhoneUpdates, attach_live_desk, attach_phone_control
 
@@ -540,13 +651,10 @@ async def run_live_desk(
         updates = PhoneUpdates.from_settings(settings, Path("/nonexistent"))
     trader = attach_live_trader(monitor, store, settings, kalshi, pm, updates, role="desk")
     updates.halt_files = (trader.executor.risk.halt_path,)
-    if not position_check:
-        trader.reconciler.compare = False
     control = None if quiet else attach_phone_control(trader, updates, settings)
     desk = attach_live_desk(trader, updates, kalshi, pm)
     table = trader.peer.table
-    log.warning("live_desk.start", mode=mode, quiet=quiet, position_check=position_check,
-                table=table)
+    log.warning("live_desk.start", mode=mode, quiet=quiet, table=table)
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     with contextlib.suppress(NotImplementedError, RuntimeError):
@@ -567,7 +675,7 @@ async def run_live_desk(
         except Exception as exc:
             log.warning("live_desk.settle_failed", error=repr(exc)[:300])
 
-    tasks = [asyncio.create_task(trader.run(settings.live_reconcile_s)),
+    tasks = [asyncio.create_task(trader.run(5.0)),
              asyncio.create_task(desk.run())]
     if control is not None:
         tasks.append(asyncio.create_task(control.listen()))

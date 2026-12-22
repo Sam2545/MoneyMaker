@@ -1,12 +1,12 @@
-"""The monitor's live desk: the live trading work the live process (live_process.py) leaves to
-the monitor, so it only trades (docs/LIVE.md, "Two processes").
+"""The monitor's live desk: it reports on the live process (live_process.py), which trades and
+checks its positions on its own (docs/LIVE.md, "Two processes").
 
-The desk is a LiveTrader that never gets an edge. It keeps its position check, balance reads
-and watch, settlement and status lines, the halt and resume alerts and the phone buttons, as
-the monitor's live trader did, and adds the LivePeer link: its check writes the check file the
-live process sizes and gates trades on, and it sends the alerts the live process posts in
-live_events, adding each trade's cash left and the paper trade on the same signal, as the
-monitor's live trader did itself.
+The desk is a LiveTrader that never gets an edge. It reads the live process's state and
+position check from their files, and sends every alert the live process posts in live_events,
+adding each trade's cash left and the paper trade on the same signal, as the monitor's live
+trader did itself. It keeps the balance watch, settlement, status lines, the halt and resume
+alerts and the phone buttons, and writes a heartbeat the live process checks: without it for
+10 minutes the live process pauses.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from typing import Any
 
 import structlog
 
-from moneymaker.execution.bridge import CHECK_PATH, LivePeer, last_event, read_events, write_check
+from moneymaker.execution.bridge import DESK_PATH, LivePeer, last_event, read_events, write_desk
 from moneymaker.execution.live import ZERO, cash_lines
 from moneymaker.matching.store import run_read_only
 from moneymaker.models import Venue
@@ -58,11 +58,10 @@ class LiveDesk:
     send_all: Callable[..., None]
     paper: Any = None  # the monitor's paper trader, for the paper lines
     read_cash: Callable[[int | None], Awaitable[dict[Venue, Decimal]]] | None = None
-    check_path: Any = CHECK_PATH
+    desk_path: Any = DESK_PATH
     poll_s: float = POLL_S
     last_id: int | None = None
     tasks: set[asyncio.Task] = field(default_factory=set)
-    checks_written: int = 0
     # Sends any new halt alert (PhoneUpdates.tick): the live process's halts are files only.
     halt_poll: Callable[[datetime], None] | None = None
     down_since: datetime | None = None
@@ -80,13 +79,12 @@ class LiveDesk:
             await asyncio.sleep(self.poll_s)
 
     async def tick(self, now: datetime) -> None:
-        """Writes a new position check, notes a live process restart, sends the resume alert
-        when due and the new alerts."""
-        rec = self.trader.reconciler
-        if rec is not None and rec.checks != self.checks_written:
-            self.checks_written = rec.checks
-            with contextlib.suppress(OSError):
-                write_check(self.check_path, rec)
+        """Writes the heartbeat, rereads the live process's position check, notes a restart of
+        the live process, sends the resume alert when due and the new alerts."""
+        with contextlib.suppress(OSError):
+            write_desk(self.desk_path, now)
+        if self.trader.reconciler is not None:
+            self.trader.reconciler.load()
         if self.halt_poll is not None:
             self.halt_poll(now)
         self.peer.load()

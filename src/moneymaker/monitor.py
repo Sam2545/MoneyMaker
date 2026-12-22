@@ -1461,10 +1461,10 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     data/HALT.dry. See execution/live.py and docs/LIVE.md.
 
     role splits it between two processes (docs/LIVE.md, "Two processes"): "trader" is the live
-    process's trader (live_process.py), which takes the edges but checks nothing itself: its
-    position check is the desk's check file, and its alerts go to outbox; "desk" is the
-    monitor's, which never trades and does the rest, its position checks counting the live
-    process's journaled trades; "both" (the default) is one trader doing all of it.
+    process's trader (live_process.py), which trades and checks positions on its own and posts
+    its alerts to outbox; "desk" is the monitor's, which never trades and reports on the live
+    process from its files: alerts, balance watch, buttons, status; "both" (the default) is one
+    trader doing all of it.
     trader_cls replaces LiveTrader (the live process's subclass).
     """
     from moneymaker.execution.executor import Executor
@@ -1562,30 +1562,27 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         monitor.live_since = since
         trader.start_cash = {Venue.KALSHI: settings.dry_run_kalshi_cash,
                              Venue.POLYMARKET_US: settings.dry_run_pm_cash}
-    if role == "trader":
-        from moneymaker.execution.bridge import CheckFile
+    if role == "desk":
+        from moneymaker.execution.bridge import CheckFile, LivePeer
 
-        trader.reconciler = CheckFile(stale_s=settings.live_reconcile_stale_s, not_before=now)
+        trader.reconciler = CheckFile(stale_s=settings.live_reconcile_stale_s)
+        trader.reconciler.load()
+        trader.peer = LivePeer(store.db, table, mode=mode)
+        trader.peer.load()
     else:
         trader.reconciler = Reconciler(real, risk, scope, shards,
                                        busy=lambda: bool(trader.tasks), notify=notify,
                                        stale_s=settings.live_reconcile_stale_s, label=label)
-    if role == "desk":
-        from moneymaker.execution.bridge import LivePeer
-
-        trader.peer = trader.reconciler.peer = LivePeer(store.db, table, mode=mode)
-        held = trader.peer.start(trader.reconciler, now)
-        log.info("monitor.live_positions_rebuilt", trades=held,
-                 markets=len(trader.reconciler.expected), peer=True)
-    elif live and role == "both":
-        held = trader.reconciler.rebuild(store.db, table, now)
-        log.info("monitor.live_positions_rebuilt", trades=held,
-                 markets=len(trader.reconciler.expected))
-    trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
-                                notify=notify,
-                                alert_days=settings.live_balance_alert_days,
-                                drain_days=settings.live_drain_days, label=label,
-                                since=trader.cash_since)
+        if live:
+            held = trader.reconciler.rebuild(store.db, table, now)
+            log.info("monitor.live_positions_rebuilt", trades=held,
+                     markets=len(trader.reconciler.expected))
+    if role != "trader":  # the desk watches the balances the live process reads
+        trader.watch = BalanceWatch(store.db, table, treasury, limits.max_pair_notional,
+                                    notify=notify,
+                                    alert_days=settings.live_balance_alert_days,
+                                    drain_days=settings.live_drain_days, label=label,
+                                    since=trader.cash_since)
     executor.journal = trader.journal
     trader.on_sizing = trader.sizing_hook
     lag_limits, silence = feed_limits(settings)

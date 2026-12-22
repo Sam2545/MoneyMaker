@@ -70,29 +70,33 @@ real balances.
 
 ### Two processes
 
-With `LIVE_PROCESS=true` the trader runs on its own (`moneymaker live-trader --mode live`) and
-the monitor keeps only its live desk. The monitor's other work (episode writes, paper traders,
-the survival engine, the matcher, status files) stalled its event loop past 100 ms about 40
-times a day, and any trade in a stall waited for it.
+With `LIVE_PROCESS=true` the trader runs on its own (`moneymaker-live`, `moneymaker live-trader`)
+and the monitor keeps paper trading, research and a live desk that reports on it. The monitor's
+other work (episode writes, paper traders, the survival engine, status files) stalled its event
+loop past 100 ms about 40 times a day, and any trade in a stall waited for it.
 
-| Live process (`live-trader`) | Monitor's desk |
+| Live process (`live-trader`, CPU 1) | Monitor's desk (CPU 0) |
 |---|---|
-| order books, edges, entry rule, feed gate | position check and balance reads every 30 s |
-| orders, hedge retries, unwinds | every phone alert, with paper and cash lines |
-| risk limits, trade cap, slow-venue pause, HALT on a breach | Halt and Resume buttons |
-| writes its own trades | settlement, balance watch, status lines |
+| order books, edges, entry rule, feed gate | every phone alert, with paper and cash lines |
+| orders, hedge retries, unwinds | Halt and Resume buttons |
+| risk limits, trade cap, slow-venue pause, HALT on a breach | balance watch, settlement, status lines |
+| position check and balance reads every 30 s | "live process down" alert after 60 s of silence |
+| its own template matcher (on a thread), finding each new pair | |
+| writes its own trades | |
 
 They share no memory, only files under `data/` and the database (`execution/bridge.py`): the
-live process writes `live.state.json` twice a second and posts its alerts to `live_events`;
-the desk writes `live.check.json` after each position check, whose balances size the trades,
+live process writes `live.state.json` twice a second and `live.check.json` after each position
+check, and posts its alerts to `live_events`; the desk writes `live.desk.json` (its heartbeat)
 and `live.resume` on a phone Resume. Any `HALT` stops every trade at once, whichever side wrote
-it. The live process trades only while the desk's check is current and newer than its own start,
-so it stops if the monitor stops. A position check counts only when no trade started while it
-read the venues. Removing `HALT` by hand does not resume a halt the live process set itself
-(as before, when it needed a restart); the phone Resume does.
+it. Removing `HALT` by hand does not resume a halt the live process set itself (as before, when
+it needed a restart); the phone Resume does.
 
-`moneymaker live-desk` runs the desk alone, for testing a dry-run live process beside a monitor
-that still trades (`--quiet --no-position-check`).
+The live process needs the monitor only to be alive. If the desk's heartbeat stops, it keeps
+trading for 10 minutes (a monitor restart or crash), then pauses until the monitor is back, so it
+never trades for long without alerts or a working Halt button.
+
+`moneymaker live-desk` runs the desk alone, and `live-trader --mode dry-run
+--no-position-check` a dry run, for testing beside a monitor that still trades.
 
 ## 4. Safety
 

@@ -1,25 +1,26 @@
-"""Links the live process (live_process.py), which only trades, with the monitor's live desk,
-which does everything else about live trading: position checks, balance reads, every phone
-alert and the Halt and Resume buttons (docs/LIVE.md, "Two processes").
+"""Links the live process (live_process.py), which trades on its own, with the monitor's live
+desk, which reports on it: every phone alert, the Halt and Resume buttons, settlement and the
+status lines (docs/LIVE.md, "Two processes").
 
 They share no memory, only these, all under data/:
 
   live.state.json  the live process's state every STATE_EVERY_S: trades started and in flight,
-                   why it is not trading (halted, positions unchecked), unhedged dollars left
-  live.check.json  the desk's latest position check: when it passed, differences being
-                   rechecked, and each venue's balances, which size the live process's trades
+                   why it is not trading, unhedged dollars left
+  live.check.json  the live process's latest position check and balance reads, for the desk's
+                   status lines, balance watch and alerts
+  live.desk.json   the desk's heartbeat: the live process keeps trading while the monitor is
+                   down for up to DESK_DOWN_S, then pauses until it is back
   live.resume      a phone Resume: the time it was pressed; the live process then clears its
                    halt and restarts the trade cap's count
   HALT             as before: either side writes it, and any HALT stops every trade at once
-  live_events      a table of the live process's alerts (trades, no-fills, venue pauses), which
-                   the desk completes with cash and paper lines and sends
+  live_events      a table of the live process's alerts (trades, no-fills, position checks,
+                   venue pauses), which the desk completes with cash and paper lines and sends
 
-The live process writes its alerts and state on a thread or between trades, never while a trade
-is being sent, and reads the check file only when it changed.
+The live process needs nothing from the desk to trade except that it is alive (and a phone
+Resume after a halt). It writes its alerts on a thread and its files between trades.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import queue
@@ -41,9 +42,13 @@ log = structlog.get_logger(__name__)
 STATE_PATH = Path("data/live.state.json")
 CHECK_PATH = Path("data/live.check.json")
 RESUME_PATH = Path("data/live.resume")
+DESK_PATH = Path("data/live.desk.json")
 STATE_EVERY_S = 0.5
 STATE_STALE_S = 5.0
-AFTER_WAIT_S = 3.0
+DESK_DOWN_S = 600.0
+"""The live process trades this long without the monitor's desk, then pauses until it is back:
+long enough to ride out a monitor restart or crash, short enough that it never trades for long
+without alerts or a working Halt button."""
 EVENTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS live_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,63 +150,29 @@ def outbox_notifiers(outbox: Outbox) -> tuple[Callable[..., None], Callable[...,
 
 
 @dataclass
-class CheckFile:
-    """Stands in for the Reconciler in the live process: the desk's latest position check and
-    balance reads, from CHECK_PATH. A check older than not_before (the process's start) does not
-    count, so after a restart the live process waits for a new check, as the monitor did."""
+class DeskWatch:
+    """Tells the live process how long the monitor's desk has been silent: its heartbeat file's
+    age, counted from the process's start when the file is older or missing."""
 
-    path: Path = CHECK_PATH
-    stale_s: float = 120.0
-    not_before: datetime | None = None
-    last_ok: datetime | None = None
-    strikes: dict[str, int] = field(default_factory=dict)
-    readings: dict = field(default_factory=dict)
-    expected: dict = field(default_factory=dict)
-    mtime: float | None = None
+    path: Path = DESK_PATH
+    down_after_s: float = DESK_DOWN_S
+    began: datetime = field(default_factory=lambda: datetime.now(UTC))
 
-    def load(self) -> bool:
-        """Rereads the file when it changed; returns True when it did."""
+    def seen(self) -> datetime:
+        """Returns when the desk was last seen alive (at the latest, the process's start)."""
         try:
-            mtime = self.path.stat().st_mtime
+            at = datetime.fromtimestamp(self.path.stat().st_mtime, UTC)
         except OSError:
-            return False
-        if mtime == self.mtime:
-            return False
-        value = read_json(self.path)
-        if value is None:
-            return False
-        from moneymaker.execution.live import Reading
+            return self.began
+        return max(at, self.began)
 
-        self.mtime = mtime
-        last = when(value.get("last_ok"))
-        if last is not None and self.not_before is not None and last < self.not_before:
-            last = None
-        self.last_ok = last
-        self.strikes = dict(value.get("strikes") or {})
-        self.readings = {
-            Venue(v): Reading(Decimal(r["spendable"]), Decimal(r["positions_value"]),
-                              datetime.fromisoformat(r["started_at"]))
-            for v, r in (value.get("readings") or {}).items()}
-        return True
-
-    async def check(self) -> list[str]:
-        """Rereads the file (the Reconciler's check)."""
-        self.load()
-        return []
-
-    def stale_reason(self, now: datetime) -> str | None:
-        """Returns why trades must wait for the position check, or None (Reconciler's text)."""
-        if self.last_ok is None:
-            return "positions not yet reconciled"
-        age = (now - self.last_ok).total_seconds()
-        if age > self.stale_s:
-            return f"positions last reconciled {age:,.0f} s ago (limit {self.stale_s:g} s)"
-        if self.strikes:
-            return "position check found a difference; checking again"
-        return None
-
-    def add(self, *args, **kwargs) -> None:
-        """The desk reads trades from the journal; nothing to add here."""
+    def stop_reason(self, now: datetime) -> str | None:
+        """Returns why trading pauses for the monitor being down, or None."""
+        silent = (now - self.seen()).total_seconds()
+        if silent < self.down_after_s:
+            return None
+        return (f"the monitor has been down for {silent / 60:,.0f} min (no alerts or phone "
+                "buttons); paused until it is back")
 
 
 @dataclass
@@ -233,15 +204,85 @@ class ResumeWatch:
 # --- monitor (desk) side -------------------------------------------------------------------
 
 def write_check(path: Path, rec) -> None:
-    """Writes the Reconciler's latest result for the live process."""
+    """Writes the live process's latest position check for the desk."""
     write_json(path, {
         "last_ok": rec.last_ok.isoformat() if rec.last_ok else None,
         "strikes": rec.strikes,
+        "checks": rec.checks,
+        "failures": rec.failures,
+        "stale_s": rec.stale_s,
         "readings": {v.value: {"spendable": str(r.spendable),
                                "positions_value": str(r.positions_value),
                                "started_at": r.started_at.isoformat()}
                      for v, r in rec.readings.items()},
         "written_at": datetime.now(UTC).isoformat()})
+
+
+# --- monitor (desk) side -------------------------------------------------------------------
+
+@dataclass
+class CheckFile:
+    """The desk's copy of the live process's position check (CHECK_PATH), in place of a
+    Reconciler: its time, differences being rechecked and balance reads, which the desk's
+    status lines, balance watch and cash estimates use."""
+
+    path: Path = CHECK_PATH
+    stale_s: float = 120.0
+    last_ok: datetime | None = None
+    strikes: dict[str, int] = field(default_factory=dict)
+    readings: dict = field(default_factory=dict)
+    expected: dict = field(default_factory=dict)
+    checks: int = 0
+    failures: int = 0
+    mtime: float | None = None
+
+    def load(self) -> bool:
+        """Rereads the file when it changed; returns True when it did."""
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return False
+        if mtime == self.mtime:
+            return False
+        value = read_json(self.path)
+        if value is None:
+            return False
+        from moneymaker.execution.live import Reading
+
+        self.mtime = mtime
+        self.last_ok = when(value.get("last_ok"))
+        self.strikes = dict(value.get("strikes") or {})
+        self.checks = int(value.get("checks") or 0)
+        self.failures = int(value.get("failures") or 0)
+        self.readings = {
+            Venue(v): Reading(Decimal(r["spendable"]), Decimal(r["positions_value"]),
+                              datetime.fromisoformat(r["started_at"]))
+            for v, r in (value.get("readings") or {}).items()}
+        return True
+
+    async def check(self) -> list[str]:
+        """Rereads the file (the Reconciler's check, done by the live process)."""
+        self.load()
+        return []
+
+    def stale_reason(self, now: datetime) -> str | None:
+        """Returns why trades wait for the position check, or None (Reconciler's text)."""
+        if self.last_ok is None:
+            return "positions not yet reconciled"
+        age = (now - self.last_ok).total_seconds()
+        if age > self.stale_s:
+            return f"positions last reconciled {age:,.0f} s ago (limit {self.stale_s:g} s)"
+        if self.strikes:
+            return "position check found a difference; checking again"
+        return None
+
+    def add(self, *args, **kwargs) -> None:
+        """The desk never trades; nothing to add."""
+
+
+def write_desk(path: Path, now: datetime) -> None:
+    """Writes the desk's heartbeat for the live process."""
+    write_json(path, {"at": now.isoformat(), "pid": os.getpid()})
 
 
 def read_events(db: sqlite3.Connection, after: int) -> list[tuple[int, str, dict]]:
@@ -285,17 +326,14 @@ class PeerState:
 
 @dataclass
 class LivePeer:
-    """The desk's view of the live process: its state file, its trades in the journal and the
-    Resume file it reads."""
+    """The desk's view of the live process: its state file and the Resume file it reads."""
 
     db: sqlite3.Connection
     table: str
     state_path: Path = STATE_PATH
     resume_path: Path = RESUME_PATH
     stale_s: float = STATE_STALE_S
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     state: PeerState | None = None
-    last_row: int = 0
     began: datetime | None = None
     restarted: bool = False
     mode: str = "live"
@@ -335,55 +373,6 @@ class LivePeer:
         """Returns the dollars a trade left unhedged in the live process this session."""
         return self.state.left if self.state is not None else Decimal(0)
 
-    def start(self, rec, now: datetime) -> int:
-        """Loads the expected positions from the journal's recent trades (Reconciler.rebuild)
-        and remembers the newest trade, so later syncs add only new ones. Returns how many
-        trades held a position."""
-        held = rec.rebuild(self.db, self.table, now)
-        self.last_row = self.db.execute(
-            f"SELECT COALESCE(MAX(id), 0) FROM {self.table}").fetchone()[0]
-        self.load()
-        return held
-
     def resume(self, now: datetime) -> None:
         """Tells the live process a phone Resume was pressed."""
         self.resume_path.write_text(now.isoformat() + "\n")
-
-    # Reconciler hooks: a check counts only when no trade ran while it read the venues.
-
-    def before(self) -> int | None:
-        """Returns the live process's trade count when it is idle with a current state, else
-        None (the check waits)."""
-        s = self.load()
-        if s is None or self.fresh(self.clock()) is None or s.in_flight:
-            return None
-        return s.started
-
-    async def sync(self, rec) -> None:
-        """Adds the live process's trades journaled since the last sync to the expected
-        positions."""
-        from moneymaker.matching.store import run_read_only
-
-        after, table = self.last_row, self.table
-        rows = await run_read_only(self.db, lambda db: new_trades(db, table, after))
-        for row_id, started, kid, pid, detail in rows:
-            rec.add_row(started, kid, pid, detail)
-            self.last_row = max(self.last_row, row_id)
-
-    async def after(self, token: int, read_end: datetime) -> bool:
-        """Waits for a state written after read_end; True when no trade started meanwhile."""
-        deadline = asyncio.get_running_loop().time() + AFTER_WAIT_S
-        while True:
-            s = self.load()
-            if s is not None and s.at >= read_end:
-                return not s.in_flight and s.started == token
-            if asyncio.get_running_loop().time() >= deadline:
-                return False
-            await asyncio.sleep(0.1)
-
-
-def new_trades(db: sqlite3.Connection, table: str, after: int) -> list[tuple]:
-    """Returns (id, started_at, kalshi_id, pm_id, detail) of table's trades after id after
-    that are not refusals."""
-    return db.execute(f"SELECT id, started_at, kalshi_id, pm_id, detail FROM {table} "
-                      "WHERE id > ? AND status != 'refused' ORDER BY id", (after,)).fetchall()

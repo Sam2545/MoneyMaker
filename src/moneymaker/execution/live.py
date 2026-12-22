@@ -235,9 +235,6 @@ class Reconciler:
     # False: read balances only and never compare positions or orders, for a dry run beside
     # the live trader, whose real positions are not this trader's.
     compare: bool = True
-    # The live process (bridge.LivePeer) when it trades and this checks for it: a check then
-    # counts only when no trade ran during its reads, and adds the journaled trades first.
-    peer: Any = None
     expected: dict[tuple[Venue, str], Decimal] = field(default_factory=dict)
     added_at: dict[tuple[Venue, str], datetime] = field(default_factory=dict)
     closes: dict[tuple[Venue, str], datetime | None] = field(default_factory=dict)
@@ -324,20 +321,11 @@ class Reconciler:
 
         A check that overlaps a trade in flight is thrown away: its reads may straddle a fill.
         """
-        if self.peer is not None:
-            token = self.peer.before()
-            if token is None:
-                return []
-            await self.peer.sync(self)
-            got = await self.read()
-            if got is None or not await self.peer.after(token, self.clock()):
-                return []
-        else:
-            if self.busy():
-                return []
-            got = await self.read()
-            if got is None or self.busy():
-                return []
+        if self.busy():
+            return []
+        got = await self.read()
+        if got is None or self.busy():
+            return []
         meta, positions, orders = got
         now = self.clock()
         scope = self.scope()
@@ -911,10 +899,8 @@ class LiveTrader(AutoTrader):
         halted = self.executor.risk.halted()
         if halted:
             return f"halted: {halted}"
-        if self.peer is not None:
-            why = self.peer.stop_reason(now)
-            if why:
-                return why
+        if self.peer is not None:  # the live process trades, and checks its own positions
+            return self.peer.stop_reason(now)
         if self.reconciler is not None:
             if self.reconciler.last_ok is None:
                 return "positions not yet reconciled"
