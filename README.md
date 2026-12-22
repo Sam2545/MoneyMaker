@@ -109,6 +109,12 @@ Paper delays follow the live bot's own orders, recomputed on every refresh
 acted on it (`legN_book`, from the execution time in the venue's reply) and when the reply
 arrived, in the `trades` table's `detail.timings`. A paper order fills against the book at its
 book moment and answers at its reply moment, so the second leg starts when it really would.
+Polymarket can publish a move a few hundred milliseconds after it happened, so the book paper
+has at its book moment may already be out of date on Polymarket's side. For
+`PAPER_PM_CLOCK_CHECK_S` (2 s) after each Polymarket buy, paper keeps the latest book state
+Polymarket stamped at or before the order arrived, including updates that reach us late, then
+refills the order against it. A trade that check would not have filled is rewritten as a no fill
+(a partial one is scaled down), with the check and what paper first recorded in `detail.pm_clock`.
 The live buys of the last 7 days that carry a book time count (unwinds are sells and are left
 out; orders before 2026-12-22's move to Polymarket's /v2 endpoint have none and drop out). With
 20 or more for a venue, paper draws (book, reply) pairs from the newest 200. With fewer, it

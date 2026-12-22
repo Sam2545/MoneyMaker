@@ -109,6 +109,10 @@ class Settings(BaseSettings):
     paper_late_window_s: float = 300.0
     paper_max_book_age_s: float = 10.0
     paper_first_leg_limit: Literal["planned", "edge"] = "planned"
+    # Seconds paper waits after each Polymarket buy to refill it against PM's book as PM itself
+    # had it when the order arrived (by PM's timestamps, counting updates published late); a
+    # trade the check would not have filled is journaled as a no fill. 0 turns it off.
+    paper_pm_clock_check_s: float = 2.0
     # Paper trades are refused while a venue's newest message was read more than this long
     # after the exchange stamped it (0 turns a check off). Typical p95: Kalshi 60-75 ms;
     # Polymarket 120 ms on the server, about 310 ms on the mini.

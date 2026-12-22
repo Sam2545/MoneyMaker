@@ -62,6 +62,17 @@ class TradeJournal:
                 float(result.locked_net), float(result.realized_loss), float(result.unhedged),
                 json.dumps(detail))
 
+    def amend(self, plan: PairPlan, result: TradeResult, extra: dict | None = None) -> None:
+        """Rewrites the row record() wrote for plan with result, adding extra to its detail."""
+        update(self.db, self.table, self.amended(plan, result, extra))
+
+    def amended(self, plan: PairPlan, result: TradeResult, extra: dict | None) -> tuple:
+        """Returns amend()'s UPDATE values: the new columns, then the row's key."""
+        row = self.row(plan, result)
+        detail = json.loads(row[11]) | (extra or {})
+        return (row[4], row[5], row[8], row[9], row[10], json.dumps(detail),
+                row[0], row[1], row[2])
+
     def loss_since(self, start: datetime) -> Decimal:
         """Returns realized losses plus negative locked nets of trades started at or after start."""
         row = self.db.execute(
@@ -81,6 +92,17 @@ def insert(db: sqlite3.Connection, table: str, row: tuple) -> None:
     db.commit()
 
 
+def update(db: sqlite3.Connection, table: str, values: tuple) -> None:
+    """Rewrites one journal row's outcome from TradeJournal.amended() values and commits.
+
+    A row is keyed by its start time and pair, as paper twins are.
+    """
+    db.execute(
+        f"UPDATE {table} SET status = ?, reason = ?, locked_net = ?, realized_loss = ?, "
+        "unhedged = ?, detail = ? WHERE started_at = ? AND kalshi_id = ? AND pm_id = ?", values)
+    db.commit()
+
+
 class BackgroundJournal(TradeJournal):
     """A trade journal whose inserts and commits run on a writer thread with its own
     connection, so a slow disk write never holds the event loop. For paper journals only: a
@@ -96,6 +118,7 @@ class BackgroundJournal(TradeJournal):
 
         super().__init__(db, table)
         self.path = db.execute("PRAGMA database_list").fetchone()[2]
+        # A row to insert, or ("amend", values) to update one already queued or written.
         self.queue: queue.Queue[tuple | None] = queue.Queue()
         self.failed = 0
         self.thread = None
@@ -111,6 +134,14 @@ class BackgroundJournal(TradeJournal):
         else:
             self.queue.put(row)
 
+    def amend(self, plan: PairPlan, result: TradeResult, extra: dict | None = None) -> None:
+        """Queues a rewrite of plan's row behind its insert, or rewrites it in place."""
+        values = self.amended(plan, result, extra)
+        if self.thread is None:
+            update(self.db, self.table, values)
+        else:
+            self.queue.put(("amend", values))
+
     def _run(self) -> None:
         """Writes queued rows until close() sends None; a failed write is logged and dropped."""
         import structlog
@@ -120,7 +151,10 @@ class BackgroundJournal(TradeJournal):
         try:
             while (row := self.queue.get()) is not None:
                 try:
-                    insert(conn, self.table, row)
+                    if row[0] == "amend":
+                        update(conn, self.table, row[1])
+                    else:
+                        insert(conn, self.table, row)
                 except sqlite3.Error as exc:
                     self.failed += 1
                     log.warning("journal.write_failed", table=self.table, error=repr(exc)[:200])

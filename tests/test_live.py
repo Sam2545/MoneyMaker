@@ -516,6 +516,8 @@ async def test_a_live_trade_is_journaled_tracked_and_announced_with_fresh_cash(t
     [(title, body)] = sent
     assert title == "MoneyMaker live: 5 ct hedged +$0.32"
     lines = body.splitlines()
+    assert lines[1] == "tried 04:00:01.000 PT (12:00:01 UTC)"
+    del lines[1]
     assert lines[1:5] == [
         "Polymarket NO 5 ct at 50¢", "Kalshi YES 5 ct at 40¢", "planned 5 ct, expected +$0.32",
         "fees $0.18 · net +$0.32"]
@@ -581,6 +583,8 @@ async def test_a_first_leg_that_fills_nothing_sends_a_short_no_fill_alert(tmp_pa
     [(title, body)] = sent
     assert title == "MoneyMaker live: no fill"
     lines = body.splitlines()
+    assert lines[1] == "tried 04:00:01.000 PT (12:00:01 UTC)"
+    del lines[1]
     assert lines[1] == "Polymarket NO 5 ct up to 50¢: none filled"
     assert lines[2].startswith("answered in ") and "(book " in lines[2]
     assert lines[3] == "expected +$0.32 · no money moved"
@@ -1090,3 +1094,54 @@ def test_a_restart_while_halted_names_the_halt_when_trading_resumes(tmp_path):
     t.watch_resume(datetime.now(UTC))
     assert sent == [("MoneyMaker: trading resumed",
                      "Was stopped: the monitor (re)started; halted: trade cap reached")]
+
+
+def test_paper_lines_show_the_twin_and_any_pm_clock_change():
+    from moneymaker.execution.live import paper_lines
+
+    corrected = {"status": "no_fill", "contracts": D(0), "net": D(0), "reason": "",
+                 "clock": {"contracts": "0", "paper_contracts": "5", "late_ms": 412.0,
+                           "unseen": True},
+                 "was": {"status": "hedged", "contracts": D(5), "net": D("0.32")}}
+    assert paper_lines(corrected) == ["paper: filled 5 ct +$0.32", "  PM clock: no fill",
+                                      "  PM update 412 ms late"]
+    agrees = {"status": "hedged", "contracts": D(5), "net": D("0.32"), "reason": "",
+              "clock": {"contracts": "5", "paper_contracts": "5", "late_ms": 30.0,
+                        "unseen": False}}
+    assert paper_lines(agrees) == ["paper: filled 5 ct +$0.32", "  PM clock agrees"]
+    refused = {"status": "refused", "contracts": D(0), "net": D(0),
+               "reason": "edge 0.0084/ct is below 0.01"}
+    assert paper_lines(refused) == ["paper: refused", "  edge 0.0084/ct is below 0.01"]
+    assert paper_lines(None, missing="no attempt") == ["paper: no attempt"]
+
+
+async def test_live_alerts_wait_for_the_paper_twin_and_show_it(tmp_path):
+    """Both the trade alert and the no-fill alert carry the paper trade on the same signal,
+    found by the episode, once paper has it."""
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, sent = live_trader(books, tmp_path)
+    loop = asyncio.get_running_loop()
+    futures = {}
+
+    def twin(episode):
+        return futures.setdefault(episode, loop.create_future())
+
+    t.twin = twin
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    await asyncio.gather(*list(t.tasks))
+    assert not sent  # the alert waits for paper
+    [fut] = futures.values()
+    assert list(futures) == [(pair().key, T0)]
+    fut.set_result({"status": "hedged", "contracts": D(5), "net": D("0.30"), "reason": ""})
+    await t.drain()
+    [(_, body)] = sent
+    assert "paper: filled 5 ct +$0.30" in body.splitlines()
+
+    t2, _, sent2 = live_trader(books, tmp_path)
+    t2.twin, t2.twin_wait_s = (lambda ep: None), 0.01
+    edge = live_edge(books)
+    books["pm"].replace([(D("0.30"), D(100))], [(D("0.31"), D(100))])
+    t2.on_edge(pair(), edge, T0, T0 + timedelta(seconds=1))
+    await t2.drain()
+    [(title, body)] = sent2
+    assert title == "MoneyMaker live: no fill" and body.endswith("paper: no attempt")

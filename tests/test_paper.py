@@ -452,3 +452,93 @@ async def test_a_trade_that_starts_late_is_refused(tmp_path):
     [(status, reason)] = db.execute("SELECT status, reason FROM paper_trades").fetchall()
     assert status == "refused" and reason.startswith("event loop ")
     assert reason.endswith(" ms behind (limit 100 ms)")
+
+
+def clocked(books, tmp_path):
+    """Returns a paper trader whose PM venue checks each buy on PM's clock, and the check."""
+    from moneymaker.execution.paper import VenueClock
+
+    t, db = trader(books, tmp_path)
+    clock = VenueClock(horizon_s=0.01)
+    t.sim[P].clock = clock
+    t.writer = TradeJournal(db, "paper_trades")
+    return t, db, clock
+
+
+async def test_a_fill_pm_had_already_moved_past_on_its_own_clock_is_journaled_as_no_fill(
+        tmp_path):
+    """Paper fills PM NO at 50c on the book it has. An update PM stamped before the order
+    arrived but published after it puts NO at 70c, so on PM's clock the order fills nothing:
+    the row becomes a no fill, keeping what paper first made of it."""
+    import asyncio
+    import json
+
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    books["pm"].exchange_ts = datetime.now(UTC) - timedelta(seconds=1)
+    t, db, clock = clocked(books, tmp_path)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await asyncio.gather(*list(t.tasks))
+    [check] = clock.pending["pm"]
+    books["pm"].replace([(D("0.30"), D(100))], [(D("0.31"), D(100))],
+                        exchange_ts=check.target - timedelta(milliseconds=50))
+    clock.observe(books["pm"])
+    await t.drain()
+    [(status, net, detail)] = db.execute(
+        "SELECT status, locked_net, detail FROM paper_trades").fetchall()
+    assert status == "no_fill" and net == 0
+    d = json.loads(detail)
+    assert d["reason"].startswith("PM clock: best 0.70")
+    pc = d["pm_clock"]
+    assert pc["contracts"] == "0" and pc["paper_contracts"] == "5"
+    assert pc["was"]["status"] == "hedged" and pc["unseen"] is True
+    assert 40 <= pc["book_ms"] <= 60
+    assert not clock.pending
+    out = t.outcome((pair().key, T0)).result()
+    assert out["status"] == "no_fill" and out["was"]["status"] == "hedged"
+
+
+async def test_a_fill_pm_agrees_with_stays_and_notes_the_check(tmp_path):
+    """Without a late update, PM's clock fills what paper did and the trade stands."""
+    import json
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    books["pm"].exchange_ts = datetime.now(UTC) - timedelta(milliseconds=30)
+    t, db, _ = clocked(books, tmp_path)
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    [(status, detail)] = db.execute("SELECT status, detail FROM paper_trades").fetchall()
+    pc = json.loads(detail)["pm_clock"]
+    assert status == "hedged" and pc["contracts"] == "5" and "was" not in pc
+    out = t.outcome((pair().key, T0)).result()
+    assert out["status"] == "hedged" and "was" not in out and out["clock"] == pc
+
+
+async def test_a_refused_paper_trade_still_settles_its_outcome(tmp_path):
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, _ = clocked(books, tmp_path)
+    t.behind = lambda: "pm feed 300 ms late"
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+    await t.drain()
+    out = t.outcome((pair().key, T0)).result()
+    assert out["status"] == "refused" and out["reason"] == "pm feed 300 ms late"
+
+
+def test_the_background_journal_amends_a_row_after_its_insert(tmp_path):
+    """An amend queued right behind its insert rewrites the row on the writer thread."""
+    from moneymaker.execution.executor import TradeResult
+    from moneymaker.execution.journal import BackgroundJournal
+    from moneymaker.execution.manual import PairContext, trimmed_plan
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    db = sqlite3.connect(tmp_path / "j.db")
+    j = BackgroundJournal(db, "paper_trades")
+    plan = trimmed_plan(PairContext(KM, PM, "auto_approved", None), live_edge(books), D(5),
+                        FeeModel(), 1.0, T0)
+    j.record(plan, TradeResult("hedged", locked_net=D("0.3")))
+    j.amend(plan, TradeResult("no_fill", "PM clock: best 0.70"), {"pm_clock": {"x": 1}})
+    j.close()
+    [(status, reason, net, detail)] = db.execute(
+        "SELECT status, reason, locked_net, detail FROM paper_trades").fetchall()
+    assert (status, reason, net) == ("no_fill", "PM clock: best 0.70", 0.0)
+    assert '"pm_clock": {"x": 1}' in detail

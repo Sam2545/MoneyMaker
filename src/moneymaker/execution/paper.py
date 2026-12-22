@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -65,6 +66,9 @@ def available_depth(ctx: PairContext, edge: Edge, fees: FeeModel, min_edge: Deci
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
+# The episode, (pair key, started_at), of the trade the current task is running, so the live
+# trader's journal can find the paper trade on the same signal.
+EPISODE: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("episode", default=None)
 BookLookup = Callable[[Venue, str], OrderBook | None]
 MarketLookup = Callable[[Venue, str], Market | None]
 
@@ -90,6 +94,142 @@ def miss_note(levels: list[tuple[Decimal, Decimal]], req: OrderRequest, filled: 
     if beyond:
         return f"best {best} ({size} ct) beyond limit {req.price}"
     return f"only {filled} of {want} ct within limit {req.price}"
+
+
+@dataclass
+class ClockCheck:
+    """One simulated buy waiting to be checked against the venue's book on its own clock.
+
+    target is when the order reached the venue. state holds the levels of the book's latest
+    state the venue stamped at or before target, with that stamp and when we received it;
+    updates the venue stamped earlier but published late replace it as they arrive.
+    """
+
+    market_id: str
+    side: Side
+    limit: Decimal
+    want: Decimal
+    filled: Decimal
+    target: datetime
+    state_ts: datetime | None = None
+    received: datetime | None = None
+    levels: list[tuple[Decimal, Decimal]] = field(default_factory=list)
+
+
+@dataclass
+class VenueClock:
+    """Checks simulated buys against the book as the venue itself had it.
+
+    Paper fills an order against the book it has received when the order would arrive. When
+    the venue publishes a move late, that book is out of date and paper fills what the real
+    order would not. For horizon_s after each simulated buy, observe() keeps the latest book
+    state the venue stamped at or before the order's arrival, including states that reach us
+    late, and verdict() refills the order against it. Only markets with a check waiting are
+    copied, one side's levels per update.
+    """
+
+    horizon_s: float = 2.0
+    depth_fraction: Decimal = Decimal("0.5")
+    pending: dict[str, list[ClockCheck]] = field(default_factory=dict)
+
+    def start(self, book: OrderBook, req: OrderRequest, filled: Decimal,
+              at: datetime) -> ClockCheck:
+        """Starts checking req, which filled filled contracts against book at at."""
+        check = ClockCheck(req.market_id, req.side, req.price, req.contracts, filled, at)
+        self._offer(check, book, at)
+        self.pending.setdefault(req.market_id, []).append(check)
+        return check
+
+    def observe(self, book: OrderBook) -> None:
+        """Offers a book update to the checks waiting on its market."""
+        checks = self.pending.get(book.venue_market_id)
+        if checks:
+            now = book.updated_ts or datetime.now(UTC)
+            for check in list(checks):
+                if (now - check.target).total_seconds() > 3 * self.horizon_s:
+                    checks.remove(check)  # its trade failed before it was read
+                else:
+                    self._offer(check, book, now)
+
+    def _offer(self, check: ClockCheck, book: OrderBook, received: datetime) -> None:
+        """Keeps book's state when it is the latest stamped at or before the order arrived."""
+        ts = book.exchange_ts
+        if ts is None or not book.synced:
+            return
+        if check.state_ts is not None and (ts > check.target or ts < check.state_ts):
+            return
+        check.state_ts, check.received = ts, received
+        levels = []
+        for price, size in book.iter_buy_levels(check.side):
+            levels.append((price, size))
+            if price > check.limit:
+                break
+        check.levels = levels
+
+    def finish(self, check: ClockCheck) -> dict | None:
+        """Stops check and returns its verdict, or None when no stamped state was seen.
+
+        contracts is what the order fills against the state; book_ms is how long before the
+        order arrived the venue stamped that state, late_ms how long it took to reach us, and
+        unseen whether it reached us only after the order arrived (paper never saw it).
+        """
+        checks = self.pending.get(check.market_id, [])
+        if check in checks:
+            checks.remove(check)
+        if not checks:
+            self.pending.pop(check.market_id, None)
+        if check.state_ts is None or check.received is None:
+            return None
+        left = check.want
+        for price, size in check.levels:
+            if left <= 0 or price > check.limit:
+                break
+            left -= min(size * self.depth_fraction, left)
+        contracts = check.want - left
+        out = {"contracts": str(contracts), "paper_contracts": str(check.filled),
+               "book_ms": round((check.target - check.state_ts).total_seconds() * 1000, 1),
+               "late_ms": round((check.received - check.state_ts).total_seconds() * 1000, 1),
+               "unseen": check.received > check.target}
+        if contracts < check.want:
+            req = OrderRequest(Venue.POLYMARKET_US, check.market_id, check.side, Action.BUY,
+                               check.want, check.limit, TimeInForce.IOC)
+            out["note"] = miss_note(check.levels, req, contracts, check.want)
+        return out
+
+
+def clock_corrected(result: TradeResult, verdict: dict) -> TradeResult:
+    """Returns result as it would have gone had the first leg filled only what the venue's own
+    clock allows: unchanged when that is at least what paper filled; no fill when it is none;
+    otherwise the money scaled to the contracts the clock fills (the second leg is sized to the
+    first, so it would have bought as many)."""
+    clock, paper = Decimal(verdict["contracts"]), result.leg1.contracts
+    if paper <= 0 or clock >= paper:
+        return result
+    why = f"PM clock: {verdict.get('note', f'{clock} of {paper} ct')}"
+    if clock <= 0:
+        return replace(result, status="no_fill", reason=why, locked_net=ZERO,
+                       realized_loss=ZERO, unhedged=ZERO)
+    f = clock / paper
+    return replace(result, reason=(f"{result.reason}; {why}" if result.reason else why),
+                   locked_net=result.locked_net * f, realized_loss=result.realized_loss * f,
+                   unhedged=result.unhedged * f)
+
+
+def outcome(result: TradeResult, verdict: dict | None = None,
+            was: TradeResult | None = None) -> dict:
+    """Returns a paper trade's outcome for the live alert: its journaled status, contracts and
+    net, why, and the clock check's verdict with what paper first made of it."""
+    n = result.leg2.contracts if result.status == "hedged" else result.leg1.contracts
+    out = {"status": result.status, "contracts": n,
+           "net": result.locked_net - result.realized_loss, "reason": result.reason,
+           "note": (result.notes or {}).get("leg1", "")}
+    if verdict is not None:
+        out["clock"] = verdict
+    if was is not None and was is not result:
+        first = was.leg2.contracts if was.status == "hedged" else was.leg1.contracts
+        out["was"] = {"status": was.status, "contracts": first,
+                      "net": was.locked_net - was.realized_loss}
+    return out
 
 
 @dataclass
@@ -123,6 +263,9 @@ class SimulatedVenue:
     fills: list[Fill] = field(default_factory=list)
     closes: dict[str, datetime | None] = field(default_factory=dict)
     seq: int = 0
+    # Checks each buy against the venue's book on its own clock, keyed by order id.
+    clock: VenueClock | None = None
+    checks: dict[str, ClockCheck] = field(default_factory=dict)
 
     async def place_order(self, req: OrderRequest) -> OrderAck:
         """Waits until the order would reach the venue, fills req against the book at that
@@ -167,6 +310,8 @@ class SimulatedVenue:
         fee = self.fees().order_fee(market, pieces) if pieces else ZERO
         notional = sum((p * c for p, c in pieces), ZERO)
         self._book_fill(req, filled, notional, fee, order_id)
+        if self.clock is not None and req.action is Action.BUY:
+            self.checks[order_id] = self.clock.start(book, req, filled, datetime.now(UTC))
         avg = notional / filled if filled else None
         return OrderAck(self.venue, order_id, req.client_order_id,
                         ack_status(req.tif, req.contracts, filled, ZERO), filled, ZERO, avg,
@@ -288,6 +433,14 @@ class AutoTrader:
     max_in_flight: int | None = None
     # Called with each trade's pair, sizing and edge depth before it is sent or refused.
     on_sizing: Callable[[object, Sizing, Decimal], None] | None = None
+    # Each traded episode's outcome (outcome()), set once the trade and its clock check are
+    # done; the live trader's alert waits on the one for its own episode.
+    outcomes: dict[tuple, asyncio.Future] = field(default_factory=dict)
+    max_outcomes: int = 200
+    checks: set[asyncio.Task] = field(default_factory=set)
+    checking: set[tuple | None] = field(default_factory=set)
+    # The trade journal, when it can amend a row (clock corrections) and must be closed.
+    writer: object | None = None
 
     def book(self, venue: Venue, market_id: str) -> OrderBook | None:
         """Returns the live book of market_id on venue."""
@@ -321,19 +474,36 @@ class AutoTrader:
             return
         self.traded.add(episode)
         self.busy |= markets
-        queued = asyncio.get_running_loop().time()
-        task = asyncio.create_task(self._trade(pair, edge, age, now, markets, queued))
+        loop = asyncio.get_running_loop()
+        queued = loop.time()
+        self.outcomes[episode] = loop.create_future()
+        while len(self.outcomes) > self.max_outcomes:
+            self.outcomes.pop(next(iter(self.outcomes)))
+        task = asyncio.create_task(self._trade(pair, edge, age, now, markets, queued,
+                                               episode=episode))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def outcome(self, episode: tuple | None) -> asyncio.Future | None:
+        """Returns the future of episode's outcome, or None when this trader did not take it."""
+        return None if episode is None else self.outcomes.get(episode)
+
+    def _settle(self, episode: tuple | None, value: dict | None) -> None:
+        """Sets episode's outcome once (None: the trade failed before it had one)."""
+        fut = self.outcomes.get(episode) if episode is not None else None
+        if fut is not None and not fut.done():
+            fut.set_result(value)
+
     async def _trade(self, pair, edge: Edge, age: float, now: datetime,
-                     markets: set[tuple[Venue, str]], queued: float | None = None) -> None:
+                     markets: set[tuple[Venue, str]], queued: float | None = None,
+                     episode: tuple | None = None) -> None:
         """Sizes and executes one trade, then frees its markets.
 
         Refuses when the monitor is behind: the trade task started more than
         max_start_delay_s after the signal (the event loop was busy), or behind() names a
         venue feed being read late. Either way the signal's books may be out of date.
         """
+        EPISODE.set(episode)
         try:
             late = self.lateness(queued)
             fees = self.fees()
@@ -367,6 +537,7 @@ class AutoTrader:
                            available=self.available(ctx, edge, fees, age, now))
             result = await self.executor.execute(plan, queued)
             self.results.append(result)
+            self._check_clock(plan, result, episode)
             if result.leg1.contracts > 0:
                 paired = result.leg2.contracts
                 first = result.first or Venue.POLYMARKET_US
@@ -378,6 +549,55 @@ class AutoTrader:
             log.warning("paper.trade_failed", pair=pair.key, error=repr(exc)[:300])
         finally:
             self.busy -= markets
+            if episode not in self.checking:
+                self._settle(episode, None)
+
+    def _check_clock(self, plan, result: TradeResult, episode: tuple | None) -> None:
+        """Starts the clock check of result's first-leg buy, or sets episode's outcome now
+        when there is none to check."""
+        venue = result.first or Venue.POLYMARKET_US
+        s = self.sim.get(venue)
+        check = None
+        if s is not None and s.clock is not None and result.leg1.orders:
+            check = s.checks.pop(result.leg1.orders[0], None)
+        for sim in self.sim.values():  # buys that were not the first leg are not checked
+            for oid in (*result.leg2.orders, *result.unwound.orders):
+                if sim.clock is not None and (extra := sim.checks.pop(oid, None)) is not None:
+                    sim.clock.finish(extra)
+        if check is None:
+            self._settle(episode, outcome(result))
+            return
+        self.checking.add(episode)
+        task = asyncio.create_task(self._recheck(plan, result, s.clock, check, episode))
+        self.checks.add(task)
+        task.add_done_callback(self.checks.discard)
+
+    async def _recheck(self, plan, result: TradeResult, clock: VenueClock, check: ClockCheck,
+                       episode: tuple | None) -> None:
+        """Waits out the clock's horizon, then journals what the first leg would have filled
+        on the venue's clock and corrects the trade when that is less than paper filled."""
+        verdict = None
+        fixed = result
+        try:
+            await asyncio.sleep(clock.horizon_s)
+            verdict = clock.finish(check)
+            if verdict is not None:
+                fixed = clock_corrected(result, verdict)
+                if self.writer is not None:
+                    self.writer.amend(plan, fixed, {"pm_clock": verdict | (
+                        {} if fixed is result else {"was": {
+                            "status": result.status, "locked_net": str(result.locked_net),
+                            "realized_loss": str(result.realized_loss)}})})
+                if fixed is not result:
+                    log.info("paper.clock_corrected", pair=plan.kalshi.market.venue_market_id,
+                             was=result.status, now=fixed.status,
+                             contracts=verdict["contracts"], note=verdict.get("note", ""))
+        except Exception as exc:
+            log.warning("paper.clock_check_failed", error=repr(exc)[:200])
+        finally:
+            clock.finish(check)
+            self.checking.discard(episode)
+            self._settle(episode, outcome(fixed, verdict, result))
 
     def lateness(self, queued: float | None) -> str | None:
         """Returns why the trade task started too late after its signal, or None."""
@@ -443,6 +663,7 @@ class AutoTrader:
                        available=self.available(ctx, edge, fees, age, now))
         result = TradeResult("refused", reason)
         self.results.append(result)
+        self._settle(EPISODE.get(), outcome(result))
         self.executor.journal(plan, result)
         log.info("paper.refused", pair=ctx.kalshi.venue_market_id, reason=reason)
 
@@ -455,6 +676,8 @@ class AutoTrader:
                                             exposure=s.exposure(), started_at=now)
 
     async def drain(self) -> None:
-        """Waits for trades still in flight."""
+        """Waits for trades still in flight, then for their clock checks."""
         if self.tasks:
             await asyncio.gather(*list(self.tasks), return_exceptions=True)
+        if self.checks:
+            await asyncio.gather(*list(self.checks), return_exceptions=True)

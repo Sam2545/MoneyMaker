@@ -27,11 +27,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import structlog
 
 from moneymaker.execution.executor import PairPlan, TradeResult
-from moneymaker.execution.paper import AutoTrader, SimulatedVenue
+from moneymaker.execution.paper import EPISODE, AutoTrader, SimulatedVenue
 from moneymaker.execution.risk import RiskLimits, RiskManager
 from moneymaker.models import Side, Venue
 from moneymaker.orderbook import OrderBook
@@ -659,6 +660,10 @@ class LiveTrader(AutoTrader):
     read_cash: Callable[[PairPlan], Awaitable[dict[Venue, Decimal]]] | None = None
     cash_timeout_s: float = 3.0
     alerts: set[asyncio.Task] = field(default_factory=set)
+    # The paper trader's outcome for an episode (AutoTrader.outcome); each alert waits up to
+    # twin_wait_s for the paper trade on the same signal, clock check included, to show it.
+    twin: Callable[[tuple | None], asyncio.Future | None] | None = None
+    twin_wait_s: float = 4.0
     # Dry-run's virtual cash (docs/LIVE.md): starting cash per venue (None: the real balance),
     # and the cash its trades since cash_since moved and the cost they still hold, from db.
     start_cash: dict[Venue, Decimal | None] = field(default_factory=dict)
@@ -781,28 +786,61 @@ class LiveTrader(AutoTrader):
         if self.mode == "live" and self.reconciler is not None:
             self.reconciler.add(result.summary() | {"plan": {
                 "kalshi": [plan.kalshi.side.value], "pm": [plan.pm.side.value]}}, plan, now)
+        twin = self.twin(EPISODE.get()) if self.twin is not None else None
         if result.leg1.contracts > 0:
             self.filled += 1
-            task = asyncio.get_running_loop().create_task(self.announce(plan, result))
+            task = asyncio.get_running_loop().create_task(self.announce(plan, result, twin))
+            self.alerts.add(task)
+            task.add_done_callback(self.alerts.discard)
+        elif self.twin is not None:
+            task = asyncio.get_running_loop().create_task(self.no_fill_alert(plan, result, twin))
             self.alerts.add(task)
             task.add_done_callback(self.alerts.discard)
         else:
-            try:
-                title, body = no_fill_message(plan, result, self.label)
-                self.notify(title, body, tags="hourglass")
-            except Exception as exc:
-                log.warning("live.trade_alert_failed", error=repr(exc)[:200])
+            self._send_no_fill(plan, result, None)
         if self.trade_cap and self.filled >= self.trade_cap:
             self.executor.risk.halt(f"trade cap reached: {self.filled} {self.mode} trades filled "
                                     "since start; review them, then remove the HALT file")
 
-    async def announce(self, plan: PairPlan, result: TradeResult) -> None:
+    async def paper_twin(self, twin: asyncio.Future | None) -> list[str]:
+        """Returns the alert's paper lines, waiting up to twin_wait_s for the paper outcome."""
+        if self.twin is None:
+            return []
+        if twin is None:
+            return paper_lines(None, missing="no attempt")
+        try:
+            value = await asyncio.wait_for(asyncio.shield(twin), self.twin_wait_s)
+        except TimeoutError:
+            return paper_lines(None, missing="not done yet")
+        except Exception as exc:
+            log.warning("live.paper_twin_failed", error=repr(exc)[:200])
+            return []
+        return paper_lines(value, missing="failed")
+
+    async def no_fill_alert(self, plan: PairPlan, result: TradeResult,
+                            twin: asyncio.Future | None) -> None:
+        """Sends the no-fill alert once the paper trade on the same signal is known."""
+        self._send_no_fill(plan, result, await self.paper_twin(twin))
+
+    def _send_no_fill(self, plan: PairPlan, result: TradeResult, paper: list[str] | None) -> None:
+        """Sends the no-fill alert, with paper's lines when there are any."""
+        try:
+            title, body = no_fill_message(plan, result, self.label)
+            if paper:
+                body += "\n" + "\n".join(paper)
+            self.notify(title, body, tags="hourglass")
+        except Exception as exc:
+            log.warning("live.trade_alert_failed", error=repr(exc)[:200])
+
+    async def announce(self, plan: PairPlan, result: TradeResult,
+                       twin: asyncio.Future | None = None) -> None:
         """Sends the trade's alert with each venue's cash left, read fresh from the venues, or
         estimated from the last position check minus this trade's spend when the read fails.
 
         It runs beside trading, so the next trade never waits for these reads.
         """
         cash, note = None, ""
+        paper = await self.paper_twin(twin)
         if self.virtual:
             self.refresh_treasury(datetime.now(UTC))
             cash, note = self.cash(), " (dry-run, virtual)"
@@ -818,7 +856,7 @@ class LiveTrader(AutoTrader):
                     cash[venue] = cash.get(venue, ZERO) - spent
             note = " (estimated)"
         try:
-            title, body = trade_message(plan, result, cash, note, self.label)
+            title, body = trade_message(plan, result, cash, note, self.label, paper)
             self.notify(title, body, urgent=result.status != "hedged", tags="money_with_wings")
         except Exception as exc:
             log.warning("live.trade_alert_failed", error=repr(exc)[:200])
@@ -942,6 +980,48 @@ def order_ms(t: dict, stage: str) -> str | None:
             else f"{ack - send:.0f} ms (book {book - send:.0f})")
 
 
+PACIFIC = ZoneInfo("America/Los_Angeles")
+
+
+def tried_line(plan: PairPlan) -> str:
+    """Returns when the trade was tried, Pacific to the millisecond with UTC for the logs:
+    "tried 08:06:03.839 PT (16:06:03 UTC)"."""
+    at = plan.detected_at.astimezone(UTC)
+    return (f"tried {at.astimezone(PACIFIC):%H:%M:%S}.{at.microsecond // 1000:03d} PT "
+            f"({at:%H:%M:%S} UTC)")
+
+
+def paper_lines(value: dict | None, missing: str = "no attempt") -> list[str]:
+    """Returns the alert's lines for the paper trade on the same signal (paper.outcome()):
+    its result as journaled, and the PM clock check when it changed it or found a fill paper
+    missed. Each line fits a phone."""
+    if value is None:
+        return [f"paper: {missing}"]
+
+    def said(v: dict) -> str:
+        status = "filled" if v["status"] == "hedged" else v["status"].replace("_", " ")
+        if v["status"] in ("no_fill", "refused") or not v["contracts"]:
+            return status
+        return f"{status} {v['contracts']:g} ct {signed_money(v['net'])}"
+
+    out = []
+    was, clock = value.get("was"), value.get("clock")
+    if was is not None:
+        out.append(f"paper: {said(was)}")
+        out.append(f"  PM clock: {said(value)}"[:40])
+    else:
+        out.append(f"paper: {said(value)}"[:40])
+        if clock is not None and Decimal(clock["contracts"]) > Decimal(clock["paper_contracts"]):
+            out.append(f"  PM clock: {Decimal(clock['contracts']):g} ct fillable")
+        elif clock is not None:
+            out.append("  PM clock agrees")
+    if clock is not None and clock.get("unseen"):
+        out.append(f"  PM update {clock['late_ms']:.0f} ms late")
+    if value["status"] == "refused" and value.get("reason"):
+        out.append(f"  {value['reason']}"[:40])
+    return out
+
+
 def timing_lines(plan: PairPlan, result: TradeResult) -> list[str]:
     """Returns a trade alert's latency lines: the signal's age and start delay, each order's
     answer time (and when the venue acted on it), and the whole trade."""
@@ -977,7 +1057,7 @@ def no_fill_message(plan: PairPlan, result: TradeResult, label: str = "") -> tup
     leg = plan.leg(first)
     limit = result.leg1_limit if result.leg1_limit is not None else leg.price
     t = result.timings
-    lines = [market_name(plan),
+    lines = [market_name(plan), tried_line(plan),
              f"{VENUE_NAME[first]} {leg.side.value.upper()} {plan.contracts:g} ct "
              f"up to {cents(limit)}: none filled"]
     if order_ms(t, "leg1"):
@@ -993,7 +1073,7 @@ def no_fill_message(plan: PairPlan, result: TradeResult, label: str = "") -> tup
 
 def trade_message(plan: PairPlan, result: TradeResult,
                   cash: dict[Venue, Decimal] | None = None, cash_note: str = "",
-                  label: str = "") -> tuple[str, str]:
+                  label: str = "", paper: list[str] | None = None) -> tuple[str, str]:
     """Returns the phone alert for one trade: what filled at what price, net, and each venue's
     cash left and their total, each with this trade's change (cost and fees out; payouts come
     in only at settlement)."""
@@ -1015,7 +1095,7 @@ def trade_message(plan: PairPlan, result: TradeResult,
 
     fees = result.leg1.fees + result.leg2.fees + result.unwound.fees
     exp = plan.expected_net
-    lines = [market_name(plan), leg(Venue.POLYMARKET_US), leg(Venue.KALSHI),
+    lines = [market_name(plan), tried_line(plan), leg(Venue.POLYMARKET_US), leg(Venue.KALSHI),
              f"planned {plan.contracts:g} ct, expected {'+' if exp >= 0 else '-'}${abs(exp):.2f}",
              f"fees ${fees:.2f} · net {money}"]
     if result.unwound.contracts:
@@ -1023,6 +1103,7 @@ def trade_message(plan: PairPlan, result: TradeResult,
     if result.reason:
         lines.append(result.reason[:200])
     lines += timing_lines(plan, result)
+    lines += paper or []
     if cash:
         spent = spend_by_venue(result)
         venues = [v for v in (Venue.KALSHI, Venue.POLYMARKET_US) if v in cash]

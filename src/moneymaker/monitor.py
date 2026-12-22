@@ -273,6 +273,8 @@ class Monitor:
         self.evaluations = 0
         self.errors = 0
         self.on_edge: Callable[[MonitoredPair, Edge, datetime, datetime], None] | None = None
+        # Paper's Polymarket clock checks, offered every PM book update.
+        self.pm_clocks: list = []
         self.evaluate_listeners: list[Callable[..., None]] = []
         self.watchers: list[Callable[[tuple[str, str]], bool]] = []
         self.top_seen: dict[BookKey, tuple] = {}
@@ -376,6 +378,10 @@ class Monitor:
             log.info("monitor.feed_resumed", venue=venue,
                      silent_s=round((self.venue_seen[venue] - since).total_seconds(), 1))
         self.books[key] = book
+        if venue == "pm":
+            for clock in self.pm_clocks:
+                if clock.pending:
+                    clock.observe(book)
         xts = book.exchange_ts
         if xts is not None and book.updated_ts is not None and xts != self.last_exchange.get(key):
             self.last_exchange[key] = xts
@@ -1546,7 +1552,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     from moneymaker.execution.executor import Executor
     from moneymaker.execution.horizons import HorizonBudgets
     from moneymaker.execution.journal import BackgroundJournal
-    from moneymaker.execution.paper import AutoTrader, SimulatedVenue
+    from moneymaker.execution.paper import AutoTrader, SimulatedVenue, VenueClock
     from moneymaker.execution.risk import RiskLimits, RiskManager
     from moneymaker.treasury import Treasury, TreasuryConfig
 
@@ -1563,6 +1569,11 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
         for v, ms in ((Venue.KALSHI, settings.paper_kalshi_latency_ms),
                       (Venue.POLYMARKET_US, settings.paper_pm_latency_ms))
     }
+    if settings.paper_pm_clock_check_s > 0:
+        clock = VenueClock(settings.paper_pm_clock_check_s,
+                           sim[Venue.POLYMARKET_US].depth_fraction)
+        sim[Venue.POLYMARKET_US].clock = clock
+        monitor.pm_clocks.append(clock)
     budgets = HorizonBudgets()
     treasury = Treasury(TreasuryConfig(max_pair_notional=limits.max_pair_notional,
                                        max_venue_notional=budgets.total_budget))
@@ -1784,6 +1795,8 @@ async def run_monitor(
               if paper is not None and settings.paper_shadow_min_signal_age_s > 0 else None)
     live = (attach_live_trader(monitor, store, settings, kalshi, pm, updates)
             if settings.auto_trading in ("dry-run", "live") else None)
+    if live is not None and paper is not None:
+        live.twin = paper.outcome
     streams = Streams(
         {"kalshi": kalshi.stream_orderbooks, "pm": pm.stream_orderbooks}, monitor.on_book
     )
