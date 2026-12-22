@@ -73,5 +73,6 @@ def test_pm_writes_are_only_order_create_and_cancel():
     from moneymaker.venues.polymarket_us.client import ALLOWLIST as PM
 
     writes = {(e.method, e.template) for e in PM.endpoints if e.method != "GET"}
-    assert writes == {("POST", "/v1/orders"), ("POST", "/v1/order/{order_id}/cancel")}
+    assert writes == {("POST", "/v1/orders"), ("POST", "/v2/orders"),
+                      ("POST", "/v1/order/{order_id}/cancel")}
     assert PM.allows("GET", "/v1/order/E16HN8JG15P1")

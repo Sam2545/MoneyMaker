@@ -151,13 +151,11 @@ class DryRunVenue:
                 self.client.signer.headers("POST",
                                            self.client._rest_path + "/portfolio/events/orders")
             return body
-        from moneymaker.venues.polymarket_us.client import order_body
-
         if req.side is Side.NO and not self.client.settings.pm_short_price_verified:
             raise OrderNotSent("polymarket_us: NO-side orders need PM_SHORT_PRICE_VERIFIED=true")
-        body = order_body(req)
+        path, body = self.client.order_request(req)
         if self.client.signer is not None:
-            self.client.signer.headers("POST", "/v1/orders")
+            self.client.signer.headers("POST", path)
         return body
 
     async def place_order(self, req: OrderRequest) -> OrderAck:

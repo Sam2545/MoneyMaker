@@ -7,7 +7,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -58,6 +58,7 @@ ALLOWLIST = Allowlist("polymarket_us", [
     Endpoint("GET", "/v1/orders/open"),
     Endpoint("GET", "/v1/order/{order_id}"),
     Endpoint("POST", "/v1/orders"),
+    Endpoint("POST", "/v2/orders"),
     Endpoint("POST", "/v1/order/{order_id}/cancel"),
 ])
 MAX_BLOCK_S = 4
@@ -377,11 +378,50 @@ def order_body(req: OrderRequest, *, price_value: Decimal | None = None) -> dict
     return body
 
 
+def _plain(x: Decimal) -> str:
+    """Returns x as a plain decimal string without trailing zeros (0.4900 -> 0.49, 10 -> 10)."""
+    s = f"{x.normalize():f}"
+    return s
+
+
+def order_body_v2(req: OrderRequest, *, price_value: Decimal | None = None) -> dict[str, Any]:
+    """Returns the POST /v2/orders body for req.
+
+    v2 quotes the YES book: buying YES or selling NO is a BID, selling YES or buying NO an ASK,
+    each at the YES price (1 minus a NO price), so a NO buy becomes a YES ask. Positions net,
+    so an ASK beyond the YES held opens a short (that is, buys NO). The request waits up to 5
+    seconds for an IOC or FOK order's outcome; it has no synchronousExecution setting.
+    """
+    sent = req.yes_price if price_value is None else price_value
+    bid = (req.side is Side.YES) == (req.action is Action.BUY)
+    return {
+        "marketSlug": req.market_id,
+        "side": "BID" if bid else "ASK",
+        "price": {"value": _plain(sent), "currency": "USD"},
+        "quantity": _plain(req.contracts),
+        "time_in_force": _TIF[req.tif],
+    }
+
+
+def _exec_ts(e: dict[str, Any]) -> datetime | None:
+    """Returns an execution's time: v1's transactTime or v2's transact_time_ms."""
+    if e.get("transactTime"):
+        return _ts(e["transactTime"])
+    ms = e.get("transact_time_ms")
+    if ms is None:
+        return None
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000, UTC)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_order_ack(req: OrderRequest, d: dict[str, Any]) -> OrderAck:
     """Converts a create-order response to an OrderAck from its execution reports.
 
-    Raises OrderRejected when an execution reports a rejection, and OrderUnknown when a
-    blocking order returned no terminal execution.
+    Raises OrderRejected when an execution reports a rejection, and OrderUnknown when an IOC
+    or FOK order returned no terminal execution (v2's pending replies included). A GTC order
+    with only a NEW execution (v2 replies with one; v1 with none) is resting.
     """
     order_id = d.get("id") or ""
     execs = d.get("executions") or []
@@ -392,7 +432,7 @@ def parse_order_ack(req: OrderRequest, d: dict[str, Any]) -> OrderAck:
     if req.tif is TimeInForce.GTC and not execs:
         return OrderAck(Venue.POLYMARKET_US, order_id, None, "accepted", None, None, None,
                         None, None, raw=d)
-    if not any(e.get("type") in TERMINAL_TYPES for e in execs):
+    if req.tif is not TimeInForce.GTC and not any(e.get("type") in TERMINAL_TYPES for e in execs):
         raise OrderUnknown("polymarket_us: no terminal execution within the block time",
                            order_id=order_id or None)
     fills = [e for e in execs if e.get("type") in FILL_TYPES]
@@ -414,7 +454,7 @@ def parse_order_ack(req: OrderRequest, d: dict[str, Any]) -> OrderAck:
         remaining=remaining,
         avg_price=avg,
         fee=fee if fills else None,
-        exchange_ts=_ts(last.get("transactTime")),
+        exchange_ts=_exec_ts(last),
         raw=d,
     )
 
@@ -559,7 +599,7 @@ class PolymarketUSClient:
         """Places a limit order and returns the venue's answer.
 
         NO-side orders are refused until PM_SHORT_PRICE_VERIFIED is set, unless price_value
-        is given by the price probe.
+        is given by the price probe. The endpoint follows PM_ORDER_API (order_request).
         """
         if req.venue is not Venue.POLYMARKET_US:
             raise ValueError("not a Polymarket US order")
@@ -567,8 +607,20 @@ class PolymarketUSClient:
         if req.side is Side.NO and price_value is None and not verified:
             raise OrderNotSent("polymarket_us: NO-side orders need PM_SHORT_PRICE_VERIFIED=true; "
                                "run `moneymaker probe-pm-short` first")
-        data = await self._send("/v1/orders", order_body(req, price_value=price_value))
+        path, body = self.order_request(req, price_value=price_value)
+        data = await self._send(path, body)
         return parse_order_ack(req, data)
+
+    def order_request(self, req: OrderRequest, *, price_value: Decimal | None = None
+                      ) -> tuple[str, dict[str, Any]]:
+        """Returns the create-order path and body for req under PM_ORDER_API.
+
+        A price_value (the NO-price probe, which tests how v1 reads short-intent prices) always
+        goes to v1.
+        """
+        if self.settings.pm_order_api == "v2" and price_value is None:
+            return "/v2/orders", order_body_v2(req)
+        return "/v1/orders", order_body(req, price_value=price_value)
 
     async def cancel_order(self, order_id: str, slug: str) -> None:
         """Cancels a resting order."""

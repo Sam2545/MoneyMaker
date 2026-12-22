@@ -1,4 +1,5 @@
 import base64
+from datetime import UTC, datetime
 from decimal import Decimal as D
 
 import httpx
@@ -170,7 +171,7 @@ def pm_exec(kind, shares="0", px="0.60", fee="0", reason=None):
 async def test_pm_ioc_ack_from_executions():
     """A verified NO buy should report fills, NO-terms average price and summed fees."""
     client = pm_client(verified=True)
-    respx.post(f"{PM_API}/v1/orders").mock(return_value=httpx.Response(200, json={
+    respx.post(f"{PM_API}/v2/orders").mock(return_value=httpx.Response(200, json={
         "id": "p1", "executions": [pm_exec("EXECUTION_TYPE_PARTIAL_FILL", "1", "0.60", "0.02"),
                                    pm_exec("EXECUTION_TYPE_FILL", "2", "0.62", "0.05")]}))
     ack = await client.place_order(req(P, Side.NO))
@@ -183,7 +184,7 @@ async def test_pm_ioc_ack_from_executions():
 async def test_pm_rejection_and_missing_terminal_execution():
     """A rejected execution should raise OrderRejected; no terminal one, OrderUnknown."""
     client = pm_client()
-    route = respx.post(f"{PM_API}/v1/orders")
+    route = respx.post(f"{PM_API}/v2/orders")
     route.side_effect = [
         httpx.Response(200, json={"id": "p1", "executions": [
             pm_exec("EXECUTION_TYPE_REJECTED", reason="ORD_REJECT_REASON_EXCHANGE_OPTION")]}),
@@ -201,7 +202,7 @@ async def test_pm_rejection_and_missing_terminal_execution():
 async def test_pm_gtc_is_accepted_and_cancel_posts_slug():
     """A resting PM order should be accepted, and cancel should post its market slug."""
     client = pm_client()
-    respx.post(f"{PM_API}/v1/orders").mock(return_value=httpx.Response(200, json={"id": "p9"}))
+    respx.post(f"{PM_API}/v2/orders").mock(return_value=httpx.Response(200, json={"id": "p9"}))
     cancel = respx.post(f"{PM_API}/v1/order/p9/cancel").mock(
         return_value=httpx.Response(200, json={}))
     ack = await client.place_order(req(P, Side.YES, tif=GTC))
@@ -224,3 +225,65 @@ async def test_cancels_work_even_with_live_trading_off():
     await p.cancel_order("p1", "M")
     await k.aclose()
     await p.aclose()
+
+
+def test_pm_v2_body_quotes_the_yes_book():
+    """Buying YES or selling NO should be a BID, selling YES or buying NO an ASK, all at the
+    YES price, with plain decimal strings."""
+    from moneymaker.orders import Action, OrderRequest, TimeInForce
+
+    def body(side, action, price, n="5"):
+        return pm.order_body_v2(OrderRequest(P, "m", side, action, D(n), D(price),
+                                             TimeInForce.IOC))
+
+    assert body(Side.YES, Action.BUY, "0.4600") == {
+        "marketSlug": "m", "side": "BID", "price": {"value": "0.46", "currency": "USD"},
+        "quantity": "5", "time_in_force": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL"}
+    no_buy = body(Side.NO, Action.BUY, "0.7200", "10")
+    assert (no_buy["side"], no_buy["price"]["value"], no_buy["quantity"]) == ("ASK", "0.28", "10")
+    assert body(Side.YES, Action.SELL, "0.50")["side"] == "ASK"
+    no_sell = body(Side.NO, Action.SELL, "0.65", "2.5")
+    assert (no_sell["side"], no_sell["price"]["value"], no_sell["quantity"]) == ("BID", "0.35",
+                                                                                 "2.5")
+
+
+def test_pm_order_api_setting_and_price_probe_choose_the_endpoint():
+    from moneymaker.orders import Action, OrderRequest, TimeInForce
+
+    r = OrderRequest(P, "m", Side.YES, Action.BUY, D(1), D("0.40"), TimeInForce.IOC)
+    assert pm_client().order_request(r)[0] == "/v2/orders"
+    assert pm_client().order_request(r, price_value=D("0.4"))[0] == "/v1/orders"
+    c = pm.PolymarketUSClient(Settings(_env_file=None, pm_order_api="v1"))
+    path, body = c.order_request(r)
+    assert path == "/v1/orders" and body["intent"] == "ORDER_INTENT_BUY_LONG"
+
+
+@respx.mock
+async def test_pm_v2_gtc_reply_and_ms_timestamps():
+    """A resting v2 order replies with a NEW execution and millisecond times."""
+    client = pm_client()
+    respx.post(f"{PM_API}/v2/orders").mock(return_value=httpx.Response(200, json={
+        "id": "p9", "pending": False, "executions": [{
+            "type": "EXECUTION_TYPE_NEW", "lastShares": "0.0000",
+            "lastPx": {"value": "0.0000", "currency": "USD"},
+            "commissionNotionalCollected": {"value": "0.0000", "currency": "USD"},
+            "transact_time_ms": "1797927498101"}]}))
+    from moneymaker.orders import Action, OrderRequest, TimeInForce
+
+    ack = await client.place_order(OrderRequest(P, "m", Side.YES, Action.BUY, D(1), D("0.01"),
+                                                TimeInForce.GTC))
+    assert ack.order_id == "p9" and ack.filled == 0 and ack.remaining == 1
+    assert ack.exchange_ts == datetime.fromtimestamp(1797927498.101, UTC)
+    await client.aclose()
+
+
+@respx.mock
+async def test_pm_v2_pending_reply_is_unknown():
+    """pending: the exchange has the order but its outcome was not read: reconcile by id."""
+    client = pm_client()
+    respx.post(f"{PM_API}/v2/orders").mock(return_value=httpx.Response(
+        200, json={"id": "p8", "executions": [], "pending": True}))
+    with pytest.raises(OrderUnknown) as unknown:
+        await client.place_order(req(P, Side.YES))
+    assert unknown.value.order_id == "p8"
+    await client.aclose()

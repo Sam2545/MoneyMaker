@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     a new one (about 22 ms of TCP and TLS from Ashburn). HTTP2=false falls back to HTTP/1.1."""
     live_trading: bool = False
     pm_short_price_verified: bool = False
+    # Which Polymarket US create-order endpoint orders go to. v2 (POST /v2/orders, the YES book
+    # as BID/ASK) puts an IOC buy on the book about 37 ms sooner than v1 (measured 2026-12-22:
+    # median 14 vs 51 ms from send); v1 is kept as a fallback. Cancels use v1 either way.
+    pm_order_api: Literal["v1", "v2"] = "v2"
     fees_verified: bool = False
     # off: no trader. paper: simulated fills only. dry-run: paper plus a live trader that makes
     # the live decisions against real balances and positions, builds and signs each real order

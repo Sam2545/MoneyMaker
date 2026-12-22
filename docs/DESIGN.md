@@ -114,7 +114,7 @@ Stream behavior that is common to both adapters:
 | WS book | Subscribe `{subscribe:{requestId, subscriptionType:"SUBSCRIPTION_TYPE_MARKET_DATA", marketSlugs}}`. Every `marketData` message is a **full snapshot** with no seq numbers, so the adapter replaces the whole book each time. Heartbeats arrive as `{heartbeat:{}}`; a 30 s silence triggers a reconnect |
 | No-key fallback | `poll_orderbooks` cycles through REST `/book` within the shared 25 req/s per-IP budget (client uses 20/s). That is fine for tens of markets, not hundreds |
 | Fees | Taker `Θ·C·p·(1−p)` with Θ = `feeCoefficient` (0.0695 by default), banker's-rounded to $0.01. Maker rebates by volume tier; tier 1 gets none. No per-contract cap |
-| Orders | `POST /v1/orders` with `marketSlug, type, price{value,currency}, quantity, tif, intent` (`ORDER_INTENT_BUY_LONG` / `BUY_SHORT` / …). **Open question:** whether a `BUY_SHORT` price is quoted in YES or NO terms. Verify with a 1-contract order before Phase 5 |
+| Orders | `POST /v2/orders` (default, `PM_ORDER_API=v2`): `marketSlug, side (BID/ASK), price{value,currency}, quantity, time_in_force` on the YES book, so a NO buy is a YES ASK at 1 minus the NO price; it waits up to 5 s for an IOC outcome and replies `pending: true` when it could not read it (treated as unknown). Measured 2026-12-22, an IOC buy reaches the book a median 14 ms after sending versus 51 ms on `POST /v1/orders` (`marketSlug, type, price, quantity, tif, intent`, `synchronousExecution`), which stays as the fallback and for `probe-pm-short`. Cancels use `/v1/order/{id}/cancel` for both |
 
 ### 3.5 Phase 1 CLI
 
