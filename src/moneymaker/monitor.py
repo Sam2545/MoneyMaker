@@ -1482,6 +1482,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
         return {Venue.KALSHI: k.spendable, Venue.POLYMARKET_US: p.spendable}
 
     trader.read_cash = read_cash
+    trader.pause.on_resume = trader.venue_resumed
     if not live:
         since = settings.dry_run_since or now
         if since.tzinfo is None:
