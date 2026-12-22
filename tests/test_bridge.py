@@ -307,3 +307,47 @@ def test_the_two_roles_split_one_live_trader(tmp_path, monkeypatch):
     assert mon2.on_edge is None
     assert isinstance(desk.peer, LivePeer) and desk.reconciler.peer is desk.peer
     assert desk.reconciler.compare and desk.peer.table == "trades"
+
+
+async def test_the_live_process_never_trades_live_unless_the_monitor_has_stopped_trading():
+    """LIVE_PROCESS is the switch both processes read: off, the monitor trades and the live
+    process exits; live mode without it refuses to start."""
+    import pytest
+    from test_live import settings
+
+    from moneymaker.live_process import run_live_process
+
+    s = settings(auto_trading="live", live_trading=True, fees_verified=True,
+                 pm_short_price_verified=True)
+    assert await run_live_process("crypto", settings=s) is None
+    with pytest.raises(RuntimeError, match="LIVE_PROCESS=true"):
+        await run_live_process("crypto", mode="live", settings=s)
+    paper = settings(auto_trading="paper", live_process=True)
+    assert await run_live_process("crypto", settings=paper) is None
+
+
+def test_the_desk_ignores_a_process_in_another_mode(tmp_path):
+    now = datetime.now(UTC)
+    peer = LivePeer(sqlite3.connect(":memory:"), "trades", tmp_path / "live.state.json",
+                    mode="live")
+    write_json(tmp_path / "live.state.json", {
+        "at": now.isoformat(), "began": now.isoformat(), "mode": "dry-run", "started": 3,
+        "in_flight": 0, "stop": None, "left": "0", "pid": 1})
+    assert peer.load() is None and peer.stop_reason(now) == "the live process is not running"
+
+
+async def test_the_desk_alerts_once_when_the_live_process_is_down_and_when_it_is_back(tmp_path):
+    db = sqlite3.connect(":memory:")
+    desk, _ = desk_for(db, tmp_path, T0)
+    calls = []
+    desk.send_all = lambda *a, **k: calls.append((a[0], k.get("urgent")))
+    now = datetime.now(UTC)
+    await desk.tick(now)
+    await desk.tick(now + timedelta(seconds=30))
+    assert calls == []
+    await desk.tick(now + timedelta(seconds=61))
+    await desk.tick(now + timedelta(seconds=90))
+    assert calls == [("MoneyMaker: live process down", True)]
+    state(tmp_path, at=now + timedelta(seconds=95))
+    await desk.tick(now + timedelta(seconds=95))
+    assert calls[-1][0] == "MoneyMaker: live process back"

@@ -1199,7 +1199,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                        help="run the live (or dry-run) trader in a process of its own")
     p.add_argument("--scope", choices=sorted(SCOPES), required=True)
     p.add_argument("--match", dest="include", help="only markets whose id or title matches REGEX")
-    p.add_argument("--mode", choices=("dry-run", "live"), required=True)
+    p.add_argument("--mode", choices=("dry-run", "live"),
+                   help="default: AUTO_TRADING, when LIVE_PROCESS is on (otherwise it exits)")
     p.add_argument("--trade-cap", type=int, help="replaces LIVE_TRADE_CAP (0: no cap)")
     p.add_argument("--duration-s", type=float, help="stop after this many seconds")
 

@@ -28,6 +28,7 @@ from moneymaker.models import Venue
 log = structlog.get_logger(__name__)
 
 POLL_S = 0.5
+DOWN_ALERT_S = 60.0
 TWIN_MATCH_S = 1.0
 TWIN_APPEAR_S = 1.0
 
@@ -64,6 +65,8 @@ class LiveDesk:
     checks_written: int = 0
     # Sends any new halt alert (PhoneUpdates.tick): the live process's halts are files only.
     halt_poll: Callable[[datetime], None] | None = None
+    down_since: datetime | None = None
+    down_alerted: bool = False
 
     async def run(self) -> None:
         """Polls the live process's state and alerts until cancelled."""
@@ -91,12 +94,32 @@ class LiveDesk:
             self.peer.restarted = False
             if self.trader.stopped_for is None:
                 self.trader.stopped_for = "the live process (re)started"
+        self.watch_down(now)
         self.trader.watch_resume(now)
         after = self.last_id or 0
         events = await run_read_only(self.peer.db, lambda db: read_events(db, after))
         for event_id, kind, payload in events:
             self.last_id = max(self.last_id or 0, event_id)
             self.handle(kind, payload)
+
+    def watch_down(self, now: datetime) -> None:
+        """Sends an urgent alert once the live process has been silent for DOWN_ALERT_S, and
+        a follow-up when it is back."""
+        if self.peer.fresh(now) is not None:
+            if self.down_alerted:
+                self.send_all("MoneyMaker: live process back",
+                              "The live trader is running again; trading resumes once it has "
+                              "a current position check.", tags="white_check_mark")
+            self.down_since, self.down_alerted = None, False
+            return
+        self.down_since = self.down_since or now
+        if not self.down_alerted and (now - self.down_since).total_seconds() >= DOWN_ALERT_S:
+            self.down_alerted = True
+            self.send_all("MoneyMaker: live process down",
+                          f"The live trader has written no state for over {DOWN_ALERT_S:.0f} s, "
+                          "so nothing is trading. Check moneymaker-live on the server.",
+                          urgent=True, tags="rotating_light")
+            log.error("desk.live_process_down", since=self.down_since.isoformat())
 
     def handle(self, kind: str, payload: dict) -> None:
         """Sends one event's alert; trade and no-fill alerts wait for their paper and cash

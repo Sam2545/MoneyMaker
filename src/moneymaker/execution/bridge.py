@@ -298,6 +298,7 @@ class LivePeer:
     last_row: int = 0
     began: datetime | None = None
     restarted: bool = False
+    mode: str = "live"
 
     def load(self) -> PeerState | None:
         """Rereads the state file; notes a restart of the live process."""
@@ -308,6 +309,8 @@ class LivePeer:
             state = PeerState.parse(value)
         except (KeyError, ValueError, TypeError):
             return self.state
+        if state.mode != self.mode:
+            return self.state  # another mode's process (a dry run) is not this desk's peer
         if self.began is not None and state.began != self.began:
             self.restarted = True
         self.began = state.began

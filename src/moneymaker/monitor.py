@@ -1573,7 +1573,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     if role == "desk":
         from moneymaker.execution.bridge import LivePeer
 
-        trader.peer = trader.reconciler.peer = LivePeer(store.db, table)
+        trader.peer = trader.reconciler.peer = LivePeer(store.db, table, mode=mode)
         held = trader.peer.start(trader.reconciler, now)
         log.info("monitor.live_positions_rebuilt", trades=held,
                  markets=len(trader.reconciler.expected), peer=True)

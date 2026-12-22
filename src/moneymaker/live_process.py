@@ -316,7 +316,7 @@ async def run_live_process(
     scope: str,
     *,
     include: str | None = None,
-    mode: str = "dry-run",
+    mode: str | None = None,
     trade_cap: int | None = None,
     duration_s: float | None = None,
     settings: Settings | None = None,
@@ -324,17 +324,31 @@ async def run_live_process(
     state_path: Path = STATE_PATH,
     check_path: Path = CHECK_PATH,
     resume_path: Path = RESUME_PATH,
-) -> Monitor:
-    """Runs the live (or dry-run) trader alone until cancelled, SIGTERM or duration_s. It only
+) -> Monitor | None:
+    """Runs the live (or dry-run) trader alone until cancelled, SIGTERM or duration_s. mode
+    None takes AUTO_TRADING, and returns at once unless LIVE_PROCESS is on; live always needs
+    LIVE_PROCESS, so the monitor (which then keeps only its desk) never trades too. It only
     trades: the monitor's desk (execution/desk.py) checks positions, reads balances, sends every
     alert and answers the phone buttons. It does not trade until the desk has checked positions
     since it started. trade_cap replaces LIVE_TRADE_CAP.
     """
+    settings = settings or get_settings()
+    if mode is None:
+        mode = settings.auto_trading
+        if mode not in ("dry-run", "live") or not settings.live_process:
+            log.warning("live_process.off", auto_trading=mode,
+                        live_process=settings.live_process,
+                        reason="the monitor trades itself unless LIVE_PROCESS=true and "
+                               "AUTO_TRADING is dry-run or live")
+            return None
     if mode not in ("dry-run", "live"):
         raise ValueError(f"mode must be dry-run or live, not {mode}")
+    if mode == "live" and not settings.live_process:
+        raise RuntimeError("live trading in its own process needs LIVE_PROCESS=true, so the "
+                           "monitor never trades too")
     from moneymaker.execution.live import live_problems
 
-    settings = process_settings(settings or get_settings(), mode, trade_cap)
+    settings = process_settings(settings, mode, trade_cap)
     problems = live_problems(settings, mode)
     if problems:
         raise RuntimeError(f"live process ({mode}) cannot start: " + "; ".join(problems))
