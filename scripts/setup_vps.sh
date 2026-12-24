@@ -207,6 +207,39 @@ install_units() {
     say "enabled ${ENABLED[*]} (start at boot)"
 }
 
+# CPUs for everything but the live process (systemd and all it starts, and the network
+# interrupts), and the live process's own core. On a 4-vCPU EC2 instance CPUs n and n+2 are
+# hyperthreads of one physical core; a CPU that does not exist is ignored.
+SYSTEM_CPUS="0 2"
+LIVE_CPUS="1 3"
+
+# Keeps systemd, every service it starts and irqbalance's interrupts on SYSTEM_CPUS, so the
+# live process (CPUAffinity=LIVE_CPUS in its unit) has its core to itself. Takes full effect for
+# processes already running at the next boot.
+cpu_layout() {
+    local conf=/etc/systemd/system.conf.d/50-moneymaker-cpus.conf body tmp
+    body="# Written by setup_vps.sh: the live process has CPUs $LIVE_CPUS to itself.
+[Manager]
+CPUAffinity=$SYSTEM_CPUS"
+    mkdir -p "$(dirname "$conf")"
+    if [ "$(cat "$conf" 2>/dev/null)" != "$body" ]; then
+        say "writing $conf"
+        printf '%s\n' "$body" > "$conf"
+        systemctl daemon-reexec
+    fi
+    if [ -f /etc/default/irqbalance ]; then
+        tmp="$(mktemp)"
+        grep -v '^IRQBALANCE_BANNED_CPULIST=' /etc/default/irqbalance > "$tmp" || true
+        echo "IRQBALANCE_BANNED_CPULIST=${LIVE_CPUS// /,}" >> "$tmp"
+        if ! cmp -s "$tmp" /etc/default/irqbalance; then
+            say "keeping interrupts off CPUs $LIVE_CPUS"
+            install -m 644 "$tmp" /etc/default/irqbalance
+            systemctl restart irqbalance 2>/dev/null || true
+        fi
+        rm -f "$tmp"
+    fi
+}
+
 # Restarts the service and timers when .env exists, otherwise prints the files to copy.
 start_if_ready() {
     if [ -f "$REPO/.env" ]; then
@@ -244,6 +277,7 @@ install_all() {
     setup_dirs
     uv_sync
     install_units
+    cpu_layout
     start_if_ready
 }
 
@@ -276,6 +310,7 @@ update() {
     setup_dirs
     uv_sync
     install_units
+    cpu_layout
     start_if_ready
 }
 

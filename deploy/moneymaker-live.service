@@ -22,7 +22,10 @@ Environment="MONITOR_ARGS=@MONITOR_ARGS@"
 ExecStart=@HOME@/.local/bin/uv run --no-sync moneymaker live-trader $MONITOR_ARGS
 Restart=on-failure
 RestartSec=10
-CPUAffinity=1
+# One physical core to itself: CPUs 1 and 3 are hyperthreads of the same core on a 4-vCPU
+# EC2 instance (CPU 1 alone on 2 vCPUs). Everything else, interrupts included, is kept on
+# CPUs 0 and 2 by setup_vps.sh (cpu_layout).
+CPUAffinity=1 3
 Nice=-5
 KillSignal=SIGTERM
 TimeoutStopSec=30
