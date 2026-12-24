@@ -72,6 +72,29 @@ def test_current_age_comes_from_the_newest_session(tmp_path):
     assert search.current_age(db) == 0.2
 
 
+
+def test_the_current_entry_carries_the_minimum_edge_wait(tmp_path):
+    """A session with PAPER_WAIT_MIN_EDGE gives a current entry, and a search, that wait for
+    the 1 c edge; without it they enter at the age."""
+    from moneymaker.research.strategies import AgeSchedule, entry_wait
+
+    db = research_db(tmp_path / "r.db")
+    db.execute("INSERT INTO collector_sessions VALUES (2, 's2', ?)",
+               ('{"paper_min_signal_age_s": 0.04, "paper_late_min_signal_age_s": 0.15, '
+                '"paper_late_window_s": 120}',))
+    assert search.current_wait_cents(db) == 0.0
+    assert search.current_entry(db) == AgeSchedule(0.04, 0.15, 120.0)
+    db.execute("INSERT INTO collector_sessions VALUES (3, 's3', ?)",
+               ('{"paper_min_signal_age_s": 0.04, "paper_late_min_signal_age_s": 0.15, '
+                '"paper_late_window_s": 120, "paper_wait_min_edge": true}',))
+    assert search.current_wait_cents(db) == 1.0
+    cur = search.current_entry(db)
+    assert entry_wait(cur) == 1.0 and (cur.early_age, cur.late_age) == (0.04, 0.15)
+    db.execute("INSERT INTO collector_sessions VALUES (4, 's4', ?)",
+               ('{"paper_min_signal_age_s": 0.05, "paper_wait_min_edge": true}',))
+    assert entry_wait(search.current_entry(db)) == 1.0
+
+
 def test_survival_fits_only_fifteen_minute_series(tmp_path):
     db = sqlite3.connect(tmp_path / "s.db")
     db.execute("CREATE TABLE opportunities (kalshi_id TEXT, started_at TEXT, ended_at TEXT, "

@@ -17,8 +17,9 @@ a profit matrix (episodes x ages) from which everything else is sums:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
 import numpy as np
@@ -74,6 +75,9 @@ class SearchConfig:
     latency: str = "probe"
     feed_gate: bool = True
     pm_fill_delay_ms: float = 0.0     # calibrate.py's competition delay on each PM fill
+    # Every age waits for this net edge (cents) past its age, as PAPER_WAIT_MIN_EDGE does; None
+    # follows the paper trader's current rule (current_wait_cents), 0 enters at the age.
+    wait_cents: float | None = None
 
 
 @dataclass
@@ -117,13 +121,15 @@ class AgeRow:
 
 
 def profit_matrix(episodes: list[Episode], ages: tuple[float, ...], draw, config: RunConfig,
-                  exec_params: ExecParams, include_late: bool) -> Matrix:
-    """Replays every episode at every age and returns the weighted results."""
+                  exec_params: ExecParams, include_late: bool, wait_cents: float = 0.0) -> Matrix:
+    """Replays every episode at every age (each waiting for wait_cents, when set) and returns
+    the weighted results."""
     shape = (len(episodes), len(ages))
     m = {k: np.zeros(shape) for k in ("profit", "unknown", "traded", "one_sided", "unwind_loss")}
     cache = EdgeCache()
     for j, age in enumerate(ages):
-        for i, r in enumerate(run(episodes, FixedAge(age, exec_params), draw, config, cache)):
+        strategy = FixedAge(age, exec_params, min_cents=wait_cents)
+        for i, r in enumerate(run(episodes, strategy, draw, config, cache)):
             w = r.episode.weight
             if r.outcome == "unknown":
                 m["unknown"][i, j] = w
@@ -231,18 +237,31 @@ def current_age(db: sqlite3.Connection) -> float:
     return DEFAULT_CURRENT_AGE
 
 
+def newest_config(db: sqlite3.Connection) -> dict:
+    """Returns the newest collector session's settings."""
+    row = db.execute("SELECT config FROM collector_sessions ORDER BY id DESC LIMIT 1").fetchone()
+    return json.loads(row[0] or "{}") if row else {}
+
+
+def current_wait_cents(db: sqlite3.Connection) -> float:
+    """Returns the edge the paper trader waits for past its age (PAPER_WAIT_MIN_EDGE), in
+    cents, or 0 when it enters at its age."""
+    from moneymaker.research.strategies import WAIT_CENTS
+
+    return WAIT_CENTS if newest_config(db).get("paper_wait_min_edge") else 0.0
+
+
 def current_entry(db: sqlite3.Connection):
     """Returns the paper trader's entry rule from the newest collector session's settings: its
-    age, or an AgeSchedule when a late entry age is set."""
-    from moneymaker.research.strategies import AgeSchedule
+    age, or an AgeSchedule when a late entry age is set or it waits for the minimum edge."""
+    from moneymaker.research.strategies import AgeSchedule, with_wait
 
     early = current_age(db)
-    row = db.execute("SELECT config FROM collector_sessions ORDER BY id DESC LIMIT 1").fetchone()
-    config = json.loads(row[0] or "{}") if row else {}
+    config = newest_config(db)
     late = config.get("paper_late_min_signal_age_s") or 0.0
-    if late > 0:
-        return AgeSchedule(early, float(late), float(config.get("paper_late_window_s") or 300.0))
-    return early
+    entry = (AgeSchedule(early, float(late), float(config.get("paper_late_window_s") or 300.0))
+             if late > 0 else early)
+    return with_wait(entry, current_wait_cents(db))
 
 
 def split_time(db: sqlite3.Connection, since: str, until: str, share: float) -> str:
@@ -259,16 +278,20 @@ def search(db: sqlite3.Connection, since: str, until: str, cfg: SearchConfig,
            current: float | None = None, exec_params: ExecParams | None = None) -> SearchResult:
     """Runs the grid replay over the window and returns the curves, a* and the test verdict."""
     current = current_age(db) if current is None else current
+    if cfg.wait_cents is None:
+        cfg = replace(cfg, wait_cents=current_wait_cents(db))
     ages = tuple(sorted(set(AGES) | {round(current, 2)}))
     cur = ages.index(round(current, 2))
     episodes = load_episodes(db, since, until)
     gate = feedgate.build(episodes, feedgate.GateLimits.from_settings()) if cfg.feed_gate else None
     lag_pm, lag_k = tape_lags(episodes, 0.5, gate)
-    run_config = RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k, max(ages), cfg.seed, gate,
+    # A waiting entry may come at any age while the episode lasts, as it does live.
+    max_age = math.inf if cfg.wait_cents else max(ages)
+    run_config = RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k, max_age, cfg.seed, gate,
                            pm_fill_delay_s=cfg.pm_fill_delay_ms / 1000)
     lat = Latencies(LatencyModel.parse(cfg.latency), ProbeRuns.load(db), ts(since), ts(until))
     m = profit_matrix(episodes, ages, lat.draw, run_config, exec_params or ExecParams(),
-                      cfg.include_late)
+                      cfg.include_late, cfg.wait_cents)
     split = split_time(db, since, until, cfg.train_share)
     hours = recorded_hours(db, since, until)
     train_h, test_h = recorded_hours(db, since, split), recorded_hours(db, split, until)
@@ -336,7 +359,9 @@ def summary_lines(r: SearchResult) -> list[str]:
     gate = "" if r.config.feed_gate else ", feed gate off"
     lines = [f"entry-age search {r.since[:16]} to {r.until[:16]} UTC, recorder on {r.hours:.1f} h "
              f"({late} last 3 min; latency {r.config.latency}, PM fill lag "
-             f"{r.lag_pm_s * 1000:.0f} ms, PM fill delay {r.config.pm_fill_delay_ms:.0f} ms{gate})",
+             f"{r.lag_pm_s * 1000:.0f} ms, PM fill delay {r.config.pm_fill_delay_ms:.0f} ms{gate}"
+             + (f", each age waits for a {r.config.wait_cents:g} c edge"
+                if r.config.wait_cents else "") + ")",
              f"{'age':>5} {'trades':>7} {'1-sided':>7} {'$/day':>7}  {'90% range':>17}  "
              f"{'vs current (90%)':>19}"]
     star = r.a_star

@@ -156,6 +156,43 @@ def test_age_schedule_waits_longer_near_close():
     assert entry_text(0.15) == "0.15 s"
 
 
+
+def test_waiting_for_the_minimum_edge_enters_when_the_edge_widens():
+    """With min_cents an entry past its age waits for an edge that wide, however late in the
+    episode (the live PAPER_WAIT_MIN_EDGE); a 0.6 c edge at the age is passed over and the
+    1.6 c one at 2.5 s is taken. Without the wait the 0.6 c edge is taken and refused."""
+    import math
+
+    from moneymaker.research.strategies import (
+        WAIT_CENTS,
+        entry_max_age,
+        entry_record,
+        entry_strategy,
+        with_wait,
+    )
+
+    thin = dict(pm_bids=[(0.44, 100.0)], pm_asks=[(0.46, 100.0)])    # 0.6 c
+    wide = dict(pm_bids=[(0.45, 100.0)], pm_asks=[(0.47, 100.0)])    # 1.6 c
+    ep = episode([state(0.0, pm=thin), state(0.05, pm=thin), state(2.5, pm=wide),
+                  state(2.6, pm=wide)], end=3.0, until=5.0)
+    assert pytest.approx(1.0) == WAIT_CENTS
+    waits = with_wait(AgeSchedule(0.04, 0.15, 300), WAIT_CENTS)
+    r = rp.replay_episode(ep, entry_strategy(waits), lambda t: (0.06, 0.015),
+                          RunConfig("paper", 0.0, 0.0, entry_max_age(waits), 1), EdgeCache())
+    assert r.entered and r.state.age_s == pytest.approx(2.5) and r.state.net_cents >= 1.0
+    plain = run_one(ep, AgeSchedule(0.04, 0.15, 300))
+    assert plain.entered and plain.state.age_s == pytest.approx(0.05)
+    assert plain.outcome == "refused"
+    capped = run_one(ep, FixedAge(0.04, min_cents=1.0))            # max_age 1 s: never sees it
+    assert not capped.entered
+    assert entry_max_age(waits) == math.inf and entry_max_age(0.04) == 0.04
+    assert entry_text(waits) == "0.04 s, 0.15 s in the last 5 min, waiting for a 1 c edge"
+    assert entry_text(entry_record(waits)) == entry_text(waits)
+    assert entry_text(with_wait(0.04, 1.0)) == "0.04 s, waiting for a 1 c edge"
+    assert with_wait(0.04, 0.0) == 0.04
+    assert FixedAge(0.04).params() == FixedAge(0.04, min_cents=0.0).params()
+
+
 # --- end to end against a research database -----------------------------------------------
 
 def research_db(path, trade_net=None):

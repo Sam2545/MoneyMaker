@@ -146,6 +146,20 @@ live fills are not among the predicted ones at any delay. `replay`, `research-se
 ms; 0 when none is stored), and their summaries print it. Paper's PM clock check takes the same delay
 from `PAPER_PM_FILL_DELAY_MS` (default 0, set by hand).
 
+**The 1 c wait** (`PAPER_WAIT_MIN_EDGE`, live since 2026-12-24 20:53 UTC). `FixedAge` and
+`AgeSchedule` take `min_cents`: past its age an episode enters at the first state whose net edge is
+at least that (1 c, the executor's minimum), however late in the episode, as the live trader does;
+such a rule looks until the episode ends instead of stopping at `--max-age`. `current_entry` reads
+`paper_wait_min_edge` from the newest session, so `research-search` replays every age with the
+current rule's wait (`--wait-cents N` overrides, 0 turns it off) and `research-stress` gives a* or
+`--age` the same wait, so the two differ only in age; their summaries say so. `replay --wait-cents 1`
+replays one rule with it. Dec 17-24 (70 ms PM fill delay, 10 contracts), 0.04 s / 0.15 s in the last
+2 min: without the wait 6,399 entries (most refused as under 1 c) and $7.20/day outside the last 3
+min; with it 2,645 entries, $7.50/day, one-sided trades 4 -> 1 and unwind loss $1.97 -> $0.07. In
+stress it was ahead in every scenario (p99 latency $3.51 vs $3.10, one-sided 6 vs 13; worst hour
+-$0.51 vs -$1.90; profitable up to a 450 ms PM round trip vs 375 ms). The search with the wait keeps
+0.04 s ($7.45/day): a* 0.07 s on the training days is not supported on the test days.
+
 With 70 ms, Dec 17-24 at probe latency: the current rule (0.05 s, 0.15 s in the last 2 min) makes
 $3.69/day instead of $11.33, `sched 0.02/0.15@120` drops from $21.56 to $3.09, fixed 0.02 s from
 $56.30 to $0.17, and late-only entries lose. Best: 0.04 s waiting for a 1 c edge, 0.15 s in the last
@@ -433,11 +447,11 @@ src/moneymaker/research/
 | Command | Does |
 |---|---|
 | `moneymaker research-pull [--check]` | pull and verify; `--check` only compares counts (built) |
-| `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model exchange\|lagged\|paper] [--max-pm-book-ms N]` | one replay run, printed summary, stored in `replay_runs` / `replay_results` (built; see `--help` for the price and size options) |
+| `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model exchange\|lagged\|paper] [--max-pm-book-ms N] [--wait-cents 1]` | one replay run, printed summary, stored in `replay_runs` / `replay_results` (built; see `--help` for the price and size options) |
 | `moneymaker research-features [--days N]` | build or extend `feature_rows` |
 | `moneymaker research-survival [--days 7]` | Kaplan-Meier curves per stratum of the 15-minute up/down series (built) |
 | `moneymaker research-calibrate [--days 7] [--no-save]` | fits the PM fill delay on live attempts, stored in `calibration_runs` (built) |
-| `moneymaker research-search [--days 7] [--pm-fill-delay calibrated\|MS]` | grid search and support (built) |
+| `moneymaker research-search [--days 7] [--pm-fill-delay calibrated\|MS] [--wait-cents N]` | grid search and support (built) |
 | `moneymaker research-stress [--age A]` | stress table for the current age and a* (built) |
 | `moneymaker research-report [--send]` | HTML report, optional ntfy |
 | `moneymaker research-report [--notify]` | the HTML report from the newest stored runs; `--notify` sends the headline (built) |

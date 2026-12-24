@@ -589,6 +589,7 @@ def research_pull_once(check_only: bool = False) -> bool:
 
 def cmd_replay(args) -> None:
     """Replays recorded episodes under one strategy, prints the summary and stores the run."""
+    import math
     import sqlite3
     from datetime import UTC, datetime, timedelta
 
@@ -612,14 +613,18 @@ def cmd_replay(args) -> None:
         hedge_extra=args.hedge_extra_cents / 100, retry_allow=args.retry_allow_cents / 100,
         hedge_delay=args.hedge_delay_ms / 1000, depth_fraction=args.depth_fraction)
     strategy = build(args.strategy, age=args.age, min_cents=args.min_cents,
-                     exec_params=exec_params, late_age=args.late_age, late_s=args.late_s)
+                     exec_params=exec_params, late_age=args.late_age, late_s=args.late_s,
+                     wait_cents=args.wait_cents)
+    # A waiting entry keeps looking for the whole episode, as live does, unless --max-age.
+    max_age = args.max_age if args.max_age is not None else (
+        math.inf if args.wait_cents > 0 else 1.0)
     db = sqlite3.connect(get_settings().research_db, timeout=60)
     try:
         from moneymaker.research.calibrate import resolve_delay
 
         rr = replay_window(db, strategy, since=since, until=until,
                            latency=LatencyModel.parse(args.latency), fill_model=args.fill_model,
-                           lag_q=int(args.fill_lag[1:]) / 100, max_age=args.max_age,
+                           lag_q=int(args.fill_lag[1:]) / 100, max_age=max_age,
                            seed=args.seed, check=not args.no_check,
                            feed_gate=not args.no_feed_gate,
                            max_pm_book_ms=args.max_pm_book_ms,
@@ -702,7 +707,8 @@ def cmd_research_search(args) -> None:
                                   include_late=args.include_late, latency=args.latency,
                                   feed_gate=not args.no_feed_gate,
                                   pm_fill_delay_ms=resolve_delay(
-                                      db, getattr(args, "pm_fill_delay", None)))
+                                      db, getattr(args, "pm_fill_delay", None)),
+                                  wait_cents=getattr(args, "wait_cents", None))
         r = search.search(db, since, until, cfg, current=args.current)
         print("\n".join(search.summary_lines(r)))
         print(f"stored as search run {search.save(db, r)}")
@@ -719,21 +725,23 @@ def cmd_research_stress(days: float | None, age: float | None, late_age: float |
 
     from moneymaker.config import get_settings
     from moneymaker.research import search, stress
-    from moneymaker.research.strategies import AgeSchedule
+    from moneymaker.research.strategies import AgeSchedule, entry_wait, with_wait
 
     since, until = research_window(days)
     db = sqlite3.connect(get_settings().research_db, timeout=60)
     try:
         current = search.current_entry(db)
+        # The other entry waits for the edge the current one does, so they differ only in age.
+        wait = entry_wait(current)
         ages = {"current": current}
         other = age if age is not None else search.latest_a_star(db)
         if late_age is not None:
             if other is None:
                 raise SystemExit("give --age: no a* is stored yet")
-            ages["schedule"] = AgeSchedule(other, late_age, late_s)
+            ages["schedule"] = AgeSchedule(other, late_age, late_s, min_cents=wait)
         elif other is not None and (isinstance(current, AgeSchedule)
                                     or abs(other - current) > 1e-9):
-            ages["a*" if age is None else "requested"] = other
+            ages["a*" if age is None else "requested"] = with_wait(other, wait)
         from moneymaker.research.calibrate import resolve_delay
 
         r = stress.stress(db, since, until, ages,
@@ -1293,6 +1301,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--latency", default="probe", help="probe, p50/p90/p99, idle or PM_MS,K_MS")
     p.add_argument("--current", type=float,
                    help="the age to compare against (default: the paper trader's)")
+    p.add_argument("--wait-cents", type=float,
+                   help="every age waits for this net edge (default: as the paper trader "
+                        "does, 1 with PAPER_WAIT_MIN_EDGE; 0 enters at the age)")
 
     p = sub.add_parser("research-stress", help="stress scenarios for the current age and a*")
     p.add_argument("--pm-fill-delay", default="calibrated", help=PM_FILL_DELAY_HELP)
@@ -1324,7 +1335,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="refuse entries while the PM book is older than this on PM's clock")
     p.add_argument("--pm-fill-delay", default="calibrated", help=PM_FILL_DELAY_HELP)
     p.add_argument("--fill-lag", default="p50", help="feed-lag quantile for lagged fills")
-    p.add_argument("--max-age", type=float, default=1.0, help="stop looking after this age")
+    p.add_argument("--max-age", type=float,
+                   help="stop looking after this age (default 1 s; with --wait-cents, never)")
+    p.add_argument("--wait-cents", type=float, default=0.0,
+                   help="fixed_age/age_schedule: past the age, wait for this net edge (the "
+                        "live PAPER_WAIT_MIN_EDGE is 1)")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--max-contracts", type=float, default=10)
     p.add_argument("--min-edge-cents", type=float, default=1.0,
