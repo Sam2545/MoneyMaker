@@ -225,8 +225,10 @@ LIVE_TRADE_CAP=0
 
 The open-unhedged limit follows by itself (unhedged x `LIVE_MAX_IN_FLIGHT` = $30). Everything else
 stays: entry ages, the feed gate (`PAPER_MAX_PM_FEED_LAG_MS=250`), PM first, 3 trades in flight.
-Restart with `sudo systemctl restart moneymaker-monitor` and check the `monitor.live_trading` log line
-shows `max_contracts=10`.
+Real orders come from `moneymaker-live` (section 3, Two processes), so restart that, with no trade in
+flight (`in_flight` 0 in `data/live.state.json`): `sudo systemctl restart moneymaker-live`. Then check
+its `monitor.live_trading` log line shows `max_contracts=10` and `trade_cap=0`
+(`sudo journalctl -u moneymaker-live -o cat | grep monitor.live_trading | tail -1`).
 
 Expect more partial fills (the Kalshi leg follows what PM filled), about $11/day in the replay against
 about $8 at 5 contracts, and twice stage 1's loss when a hedge fails. Move on to stage 3 when live keeps
