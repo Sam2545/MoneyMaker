@@ -469,7 +469,11 @@ def simulate(ep: Episode, s: State, edge: PairEdge, params: ExecParams, timing: 
             break
         if attempt == 0:
             out.k_limit = price
-        b = book(t + timing.read_after_send("k"))
+        if timing.model == "exchange":
+            arrive = t + timing.k_s / 2
+            b = "beyond" if arrive > ep.until + EPS else tape.at_exchange(arrive, "k")
+        else:
+            b = book(t + timing.read_after_send("k"))
         if b == "beyond":
             return replace(out, outcome="unknown")
         t += timing.k_s

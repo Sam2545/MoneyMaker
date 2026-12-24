@@ -78,6 +78,11 @@ class Tape:
         Looks through states received up to horizon seconds after t. Returns "beyond" when the
         tape ends before then, and falls back to the state received at t when no state in reach
         carries an exchange time."""
+        return self.at_exchange(t, "pm", horizon)
+
+    def at_exchange(self, t: float, venue: str, horizon: float = 2.0) -> State | str | None:
+        """Returns the latest state whose venue ("pm" or "k") book carries that venue's exchange
+        time at or before t, as pm_at_exchange does for PM."""
         best = None
         stamped = False
         i = max(self.index_at(t - horizon), 0)
@@ -85,9 +90,10 @@ class Tape:
             st = self.states[i]
             if st.t > t + horizon:
                 break
-            if st.pm_exchange_t is not None:
+            xt = st.pm_exchange_t if venue == "pm" else st.k_exchange_t
+            if xt is not None:
                 stamped = True
-                if st.pm_exchange_t <= t + 1e-9:
+                if xt <= t + 1e-9:
                     best = st
             i += 1
         else:
