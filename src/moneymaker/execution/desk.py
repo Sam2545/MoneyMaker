@@ -94,6 +94,7 @@ class LiveDesk:
                 self.trader.stopped_for = "the live process (re)started"
         self.watch_down(now)
         self.trader.watch_resume(now)
+        self.trader.flush_no_fills(now, self.send_trade)
         after = self.last_id or 0
         events = await run_read_only(self.peer.db, lambda db: read_events(db, after))
         for event_id, kind, payload in events:
@@ -185,11 +186,11 @@ class LiveDesk:
             log.warning("live.trade_alert_failed", error=repr(exc)[:200])
 
     async def no_fill(self, payload: dict) -> None:
-        """Sends a no-fill alert with the paper trade's lines (LiveTrader._send_no_fill)."""
+        """Adds a no-fill, with the paper trade's line, to the hourly summary
+        (LiveTrader.no_fills), which tick sends once its hour is over."""
         try:
             paper = await self.paper_lines(payload)
-            body = payload["body"] + ("\n" + "\n".join(paper) if paper else "")
-            self.send_trade(payload["title"], body, tags="hourglass")
+            self.trader.no_fills.add(datetime.now(UTC), payload["body"].split("\n"), paper)
         except Exception as exc:
             log.warning("live.trade_alert_failed", error=repr(exc)[:200])
 

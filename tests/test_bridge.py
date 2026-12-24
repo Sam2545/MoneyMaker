@@ -140,7 +140,11 @@ async def test_a_no_fill_alert_through_the_desk_matches_the_one_process_alert(tm
     desk, sent = desk_for(db, tmp_path, T0)
     await desk.tick(datetime.now(UTC))
     await desk.drain()
-    assert sent == sent_one and sent[0][0] == "MoneyMaker live: no fill"
+    assert sent == sent_one == []  # both wait for the hourly summary
+    later = datetime.now(UTC) + timedelta(hours=1)
+    one.flush_no_fills(later)
+    desk.trader.flush_no_fills(later, desk.send_trade)  # what desk.tick does each poll
+    assert sent == sent_one and sent[0][0].startswith("MoneyMaker live: 1 no-fill, ")
 
 
 async def test_venue_and_cash_alerts_pass_through_with_the_desks_halt_button(tmp_path):

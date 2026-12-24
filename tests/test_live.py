@@ -580,9 +580,9 @@ async def test_a_first_leg_that_fills_nothing_sends_a_short_no_fill_alert(tmp_pa
     await t.drain()
     [(status,)] = db.execute("SELECT status FROM trades").fetchall()
     assert status == "no_fill"
-    [(title, body)] = sent
-    assert title == "MoneyMaker live: no fill"
-    lines = body.splitlines()
+    assert sent == []  # no-fills go out as one summary an hour
+    [(_, lines, _paper)] = t.no_fills.entries
+    lines = list(lines)
     assert lines[1] == "at 4:00:01 AM PT"
     del lines[1]
     assert lines[1] == "Polymarket NO 5 ct up to 50¢: none filled"
@@ -590,6 +590,12 @@ async def test_a_first_leg_that_fills_nothing_sends_a_short_no_fill_alert(tmp_pa
     assert lines[3] == "expected +$0.32 · no money moved"
     assert lines[4] == "first leg did not fill: best 0.70 (100 ct) beyond limit 0.50"
     assert t.filled == 0 and t.executor.risk.halted() is None
+    t.flush_no_fills(datetime.now(UTC))
+    assert sent == []  # its hour is not over
+    t.flush_no_fills(datetime.now(UTC) + timedelta(hours=1))
+    [(title, body)] = sent
+    assert title.startswith("MoneyMaker live: 1 no-fill, ") and title.endswith(" PT")
+    assert "Polymarket NO 5 ct up to 50¢" in body and not t.no_fills.entries
 
 
 def dry_trader(books, tmp_path, kalshi_cash, pm_cash, **kw):
@@ -1142,8 +1148,11 @@ async def test_live_alerts_wait_for_the_paper_twin_and_show_it(tmp_path):
     books["pm"].replace([(D("0.30"), D(100))], [(D("0.31"), D(100))])
     t2.on_edge(pair(), edge, T0, T0 + timedelta(seconds=1))
     await t2.drain()
+    assert sent2 == []
+    t2.flush_no_fills(datetime.now(UTC) + timedelta(hours=1))
     [(title, body)] = sent2
-    assert title == "MoneyMaker live: no fill" and body.endswith("paper: no attempt")
+    assert "no-fill" in title and body.endswith("· no attempt")
+    assert "paper on the same signals: no attempt 1" in body
 
 
 def test_the_resume_alert_goes_to_every_topic_when_notify_all_is_set(tmp_path):
@@ -1153,3 +1162,29 @@ def test_the_resume_alert_goes_to_every_topic_when_notify_all_is_set(tmp_path):
     t.watch_resume(datetime.now(UTC))
     t.venue_resumed(P, "slow")
     assert [a[0] for a in both] == ["MoneyMaker: trading resumed"] * 2 and sent == []
+
+
+def test_no_fills_are_summarized_once_their_pacific_hour_is_over():
+    """No-fills should collect into one message per clock hour: counts by asset and by
+    paper's result, then a line each, capped at NO_FILL_LINES."""
+    from moneymaker.execution.live import NO_FILL_LINES, NoFillDigest
+
+    d = NoFillDigest()
+    at = datetime(2026, 12, 24, 18, 41, 38, tzinfo=UTC)  # 10:41:38 AM PT
+    btc = ["BTC 15-min up/down · closes 10:45 AM PT", "at 10:41:38 AM PT",
+           "Polymarket NO 5 ct up to 22¢: none filled"]
+    d.add(at, btc, ["paper: no fill"])
+    d.add(at + timedelta(minutes=5), ["ETH 15-min up/down", "at", "Kalshi YES 5 ct up to 40¢"],
+          ["paper: filled 5 ct +$0.30"])
+    assert d.due(datetime(2026, 12, 24, 18, 59, tzinfo=UTC)) is None
+    title, body = d.due(datetime(2026, 12, 24, 19, 0, 5, tzinfo=UTC))
+    assert title == "MoneyMaker live: 2 no-fills, 10 AM-11 AM PT"
+    lines = body.splitlines()
+    assert lines[0] == "BTC 1 · ETH 1 · no money moved"
+    assert lines[1] == "paper on the same signals: no fill 1, filled 1"
+    assert lines[2] == "10:41:38 BTC Polymarket NO 5 ct up to 22¢ · no fill"
+    assert d.entries == [] and d.due(datetime(2026, 12, 24, 21, tzinfo=UTC)) is None
+    for _ in range(NO_FILL_LINES + 3):
+        d.add(at, btc, [])
+    _, body = d.due(at + timedelta(hours=1))
+    assert body.splitlines()[-1] == "...and 3 more" and "not known 28" in body

@@ -669,6 +669,8 @@ class LiveTrader(AutoTrader):
     # twin_wait_s for the paper trade on the same signal, clock check included, to show it.
     twin: Callable[[tuple | None], asyncio.Future | None] | None = None
     twin_wait_s: float = 4.0
+    # No-fill alerts go out as one summary per clock hour (NoFillDigest).
+    no_fills: NoFillDigest = field(default_factory=lambda: NoFillDigest())
     # Dry-run's virtual cash (docs/LIVE.md): starting cash per venue (None: the real balance),
     # and the cash its trades since cash_since moved and the cost they still hold, from db.
     start_cash: dict[Venue, Decimal | None] = field(default_factory=dict)
@@ -835,14 +837,21 @@ class LiveTrader(AutoTrader):
         self._send_no_fill(plan, result, await self.paper_twin(twin))
 
     def _send_no_fill(self, plan: PairPlan, result: TradeResult, paper: list[str] | None) -> None:
-        """Sends the no-fill alert, with paper's lines when there are any."""
+        """Adds the no-fill to the hourly summary, with paper's line when there is one."""
         try:
-            title, body = no_fill_message(plan, result, self.label)
-            if paper:
-                body += "\n" + "\n".join(paper)
-            self.notify(title, body, tags="hourglass")
+            _, body = no_fill_message(plan, result, self.label)
+            self.no_fills.add(datetime.now(UTC), body.split("\n"), paper or [])
         except Exception as exc:
             log.warning("live.trade_alert_failed", error=repr(exc)[:200])
+
+    def flush_no_fills(self, now: datetime, send: Notify | None = None) -> None:
+        """Sends the no-fill summary once its hour is over (send defaults to notify)."""
+        try:
+            message = self.no_fills.due(now, self.label)
+            if message is not None:
+                (send or self.notify)(*message, tags="hourglass")
+        except Exception as exc:
+            log.warning("live.no_fill_summary_failed", error=repr(exc)[:200])
 
     async def announce(self, plan: PairPlan, result: TradeResult,
                        twin: asyncio.Future | None = None) -> None:
@@ -957,6 +966,7 @@ class LiveTrader(AutoTrader):
                 self.watch_resume(datetime.now(UTC))
             except Exception as exc:
                 log.warning("live.resume_check_failed", error=repr(exc)[:200])
+            self.flush_no_fills(datetime.now(UTC))
             if self.watch is not None and self.reconciler and self.reconciler.readings:
                 try:
                     self.refresh_treasury(datetime.now(UTC))
@@ -1025,6 +1035,68 @@ def paper_lines(value: dict | None, missing: str = "no attempt") -> list[str]:
         return ["paper: no fill"]
     status = "filled" if value["status"] == "hedged" else value["status"].replace("_", " ")
     return [f"paper: {status} {value['contracts']:g} ct {signed_money(value['net'])}"[:40]]
+
+
+NO_FILL_LINES = 25
+
+
+@dataclass
+class NoFillDigest:
+    """Collects live no-fills and returns one summary per clock hour (Pacific).
+
+    ntfy.sh takes 250 messages a day from one IP; one alert per no-fill (324 on 2026-12-24)
+    used them up by midday, and the trade-cap halt alert was then rejected. Fills and unwinds
+    still alert one by one.
+    """
+
+    entries: list[tuple[datetime, list[str], str]] = field(default_factory=list)
+
+    def add(self, at: datetime, lines: list[str], paper: list[str]) -> None:
+        """Adds one no-fill: its alert lines (no_fill_message) and paper's line."""
+        self.entries.append((at, lines, paper[0] if paper else ""))
+
+    def due(self, now: datetime, label: str = "") -> tuple[str, str] | None:
+        """Returns the summary (title, body) and clears it once the clock hour of the first
+        no-fill is over, else None."""
+        if not self.entries:
+            return None
+        start = self.entries[0][0].astimezone(PACIFIC).replace(minute=0, second=0,
+                                                               microsecond=0)
+        if now.astimezone(PACIFIC) < start + timedelta(hours=1):
+            return None
+        entries, self.entries = self.entries, []
+        return digest_message(entries, start, label)
+
+
+def digest_message(entries: list[tuple[datetime, list[str], str]], start: datetime,
+                   label: str = "") -> tuple[str, str]:
+    """Returns the hourly no-fill summary: counts by asset and by paper's result on the same
+    signals, then one line per no-fill (time, market, order, paper)."""
+    def hour(t: datetime) -> str:
+        return f"{t:%I %p}".lstrip("0")
+
+    assets: dict[str, int] = {}
+    papers: dict[str, int] = {}
+    rows = []
+    for at, lines, paper in entries:
+        asset = (lines[0].split(" ", 1)[0] if lines else "?")
+        assets[asset] = assets.get(asset, 0) + 1
+        result = paper.removeprefix("paper: ") if paper else "not known"
+        key = "filled" if result.startswith(("filled", "unwound", "unhedged")) else result
+        papers[key] = papers.get(key, 0) + 1
+        order = lines[2].removesuffix(": none filled") if len(lines) > 2 else ""
+        when = f"{at.astimezone(PACIFIC):%I:%M:%S}".lstrip("0")
+        rows.append(f"{when} {asset} {order}" + (f" · {result}" if paper else ""))
+    n = len(entries)
+    title = (f"MoneyMaker{label or ' live'}: {n} no-fill{'s' if n != 1 else ''}, "
+             f"{hour(start)}-{hour(start + timedelta(hours=1))} PT")
+    body = [" · ".join(f"{a} {c}" for a, c in sorted(assets.items())) + " · no money moved",
+            "paper on the same signals: " + ", ".join(f"{k} {c}" for k, c in
+                                                     sorted(papers.items(), key=lambda x: -x[1]))]
+    body += rows[:NO_FILL_LINES]
+    if n > NO_FILL_LINES:
+        body.append(f"...and {n - NO_FILL_LINES} more")
+    return title, "\n".join(body)
 
 
 def timing_lines(plan: PairPlan, result: TradeResult) -> list[str]:

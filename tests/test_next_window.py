@@ -34,8 +34,10 @@ def current_pair():
                          "btc", template(k.venue_market_id, p.venue_market_id))
 
 
-def next_markets(k_status="initialized", pm_status="MARKET_STATUS_CLOSED",
-                 k_rules=K_RULES.replace("8:00", "8:15").replace("7:45", "8:00")):
+NEXT_K_RULES = K_RULES.replace("8:00", "8:15").replace("7:45", "8:00")
+
+
+def next_markets(k_status="initialized", pm_status="MARKET_STATUS_CLOSED", k_rules=NEXT_K_RULES):
     close = datetime(2026, 12, 24, 1, 15, tzinfo=UTC)
     k = market(Venue.KALSHI, "KXBTC15M-26DEC232015-15", close, k_rules,
                status=MarketStatus.CLOSED, raw_status=k_status)
@@ -100,7 +102,7 @@ class Venues:
         return self.k if mid.startswith("KX") else self.p
 
 
-async def test_the_next_window_is_fetched_before_the_close_offered_before_its_open_and_traded_from_it():
+async def test_the_next_window_is_fetched_early_offered_before_its_open_and_traded_from_it():
     prev = current_pair()
     k, p = next_markets()
     venues = Venues(k, p)
