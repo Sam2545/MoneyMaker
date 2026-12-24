@@ -115,7 +115,10 @@ never trades for long without alerts or a working Halt button.
   15-minute crypto markets by hand while the bot is live.** Positions are compared only until the
   pair's window ends (its earlier close: a PM 15-minute market lists its close 30 minutes after the
   window), since both venues may clear a position within seconds of close. On restart the bot reloads
-  what it holds from the last 6 hours of its journal. No trades start until the first check has
+  what it holds from the last 6 hours of its journal. A trade that filled anything is written and
+  committed before trading goes on; refusals and no fills (nearly every row) are written by a
+  thread a few milliseconds later, so their commits never hold the event loop, and one lost in a
+  crash changes no position. No trades start until the first check has
   passed, or while the last one is older than `LIVE_RECONCILE_STALE_S` (120 s). A check that
   overlaps a trade is thrown away.
 - **Balances.** In live, sizing uses the position check's balance reads (in dry-run, the virtual cash): Kalshi cash on the shard the

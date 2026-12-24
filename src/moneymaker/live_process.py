@@ -687,6 +687,8 @@ async def run_live_process(
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
         await trader.drain()
+        if trader.writer is not None:
+            await asyncio.to_thread(trader.writer.close)
         gc_probe.remove()
         await streams.stop_all()
         monitor.tracker.close_all(datetime.now(UTC))

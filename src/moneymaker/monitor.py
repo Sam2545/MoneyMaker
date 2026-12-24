@@ -1496,7 +1496,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     """
     from moneymaker.execution.executor import Executor
     from moneymaker.execution.horizons import HorizonBudgets
-    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.execution.journal import LiveJournal
     from moneymaker.execution.live import (
         BalanceWatch,
         DryRunVenue,
@@ -1515,7 +1515,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
     live = mode == "live"
     limits = live_limits(settings)
     table = "trades" if live else "dry_trades"
-    journal = TradeJournal(store.db, table)
+    journal = LiveJournal(store.db, table)
     risk = RiskManager(limits, halt_path=HALT_PATH if live else Path("data/HALT.dry"))
     if updates is not None:
         # The trader's halt and resume alerts go to both topics, the halt alert the moment a
@@ -1611,6 +1611,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                                     drain_days=settings.live_drain_days, label=label,
                                     since=trader.cash_since)
     executor.journal = trader.journal
+    trader.writer = journal   # closed at shutdown, flushing the queued rows
     trader.on_sizing = trader.sizing_hook
     lag_limits, silence = feed_limits(settings)
     trader.behind = trader.gate(lambda: monitor.behind(lag_limits, silence))

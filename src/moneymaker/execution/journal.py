@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from moneymaker.execution.executor import PairPlan, TradeResult
+from moneymaker.execution.gate import GATE
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -150,6 +151,8 @@ class BackgroundJournal(TradeJournal):
         conn = sqlite3.connect(self.path, timeout=10.0)
         try:
             while (row := self.queue.get()) is not None:
+                # In the live process, no write while a trade is in flight (execution/gate.py).
+                GATE.wait("journal")
                 try:
                     if row[0] == "amend":
                         update(conn, self.table, row[1])
@@ -268,3 +271,24 @@ def twin_rows(db: sqlite3.Connection, table: str, start: datetime) -> list[dict]
                 "fees": Decimal(pd["leg1"]["fees"]) + Decimal(pd["leg2"]["fees"])},
         })
     return out
+
+
+# Statuses of rows that filled nothing on either venue: no position, cash or loss to track.
+MOVED_NOTHING = frozenset({"refused", "no_fill"})
+
+
+class LiveJournal(BackgroundJournal):
+    """The live and dry-run journal. A trade that filled anything is inserted and committed on
+    the caller (the event loop) before trading goes on, as positions and dry-run cash are
+    rebuilt from those rows; refusals and no fills, nearly all rows, go to the writer thread,
+    so their commits (which can wait on the monitor's writers for the shared database's lock)
+    never hold the loop. Such a row lands a few milliseconds late, and one queued when the
+    process dies is lost, which changes no position.
+    """
+
+    def write(self, row: tuple) -> None:
+        """Queues a row that moved nothing; inserts any other row in place."""
+        if row[4] in MOVED_NOTHING and not any(row[8:11]):
+            super().write(row)
+        else:
+            insert(self.db, self.table, row)

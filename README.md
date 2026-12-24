@@ -266,7 +266,11 @@ pricing included; `cpu_ms` minus `book_ms` is mostly stream decoding). Each refr
 (`*_lag_ms`), the time it waited for live trades (`wait_*_ms`), and `blocking_ms`, the steps that
 hold the event loop (`fetch_ms` is mostly network waiting). Each trade's journal `timings` hold
 `start_delay` (edge seen to trade start) and `loop_lag_max` (worst stall while it ran). Survival
-refits run in a separate low-priority process, so they no longer stall the loop. Settlement's
+refits run in a separate low-priority process, so they no longer stall the loop. The live and
+dry-run journals write refusals and no fills on a thread and only rows that filled on the loop.
+Polymarket allows 5 requests a second (burst 5) for orders and reads together; reads leave 2 of
+them for orders, and an order goes ahead of reads waiting, so a position check (3 reads) never
+delays one. Settlement's
 database work and the dry-run cash recount run on worker threads (`settle_paper_ms`,
 `settle_live_ms`, `recount_ms`), the daily summary and phone status file are timed apart
 (`summary_ms`, `status_ms`), and the monitor lowers Python's thread switch interval to 1 ms so
