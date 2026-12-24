@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -329,36 +328,56 @@ class Executor:
                               paid_per_contract: Decimal) -> Decimal:
         """Returns how far below break-even, per contract, a second-leg retry may hedge.
 
-        With hedge_rule "cheaper" that is what selling contracts of the first leg back now
-        would lose per contract: paid_per_contract less the proceeds after fees of walking
-        its own-side bids. Hedging within it loses less than unwinding, so the trade takes
-        whichever loses less. It is capped at hedge_max_loss_cap and may be negative when the
-        first leg could be sold at a profit. Without a synced book deep enough to price the
-        unwind, and with hedge_rule "fixed", it is hedge_max_loss_per_contract.
+        With hedge_rule "fixed" that is hedge_max_loss_per_contract. With "cheaper" it is what
+        unwinding contracts of the first leg would lose per contract now, read from the book
+        the unwind itself would sell into (unwind_book): paid_per_contract less the proceeds
+        after fees of the bids the unwind's limit (unwind_price) reaches. Hedging within it
+        loses less than unwinding, so the trade takes whichever loses less. It may be negative
+        when the leg would sell back at a profit, and is never above hedge_max_loss_cap. When
+        that book has no bids or cannot take every contract, the unwind would leave contracts
+        unhedged, which any hedge beats, so the allowance is the cap.
         """
         limits = self.risk.limits
         if limits.hedge_rule != "cheaper":
             return limits.hedge_max_loss_per_contract
-        book = self.books(leg.market.venue, leg.market.venue_market_id) if self.books else None
-        if book is None and self.books is None:
-            # Paper's simulated venues read the monitor's books; live always streams its own.
-            with contextlib.suppress(Exception):
-                book = await self.venues[leg.market.venue].get_orderbook(
-                    leg.market.venue_market_id)
-        if book is None or not book.synced:
-            return limits.hedge_max_loss_per_contract
+        book = await self.unwind_book(leg)
+        floor = None if book is None else self.unwind_price(leg, book)
+        if floor is None:
+            return limits.hedge_max_loss_cap
         left, proceeds, fee = contracts, ZERO, ZERO
         for price, size in book.sell_levels(leg.side):
+            if price < floor or left <= 0:
+                break
             take = min(left, size)
             proceeds += take * price
             fee += self.fees.unrounded(leg.market, price, take)
             left -= take
-            if left <= 0:
-                break
         if left > 0:
-            return limits.hedge_max_loss_per_contract
+            return limits.hedge_max_loss_cap
         loss = paid_per_contract - (proceeds - fee) / contracts
         return min(loss, limits.hedge_max_loss_cap)
+
+    async def unwind_book(self, leg: LegPlan) -> OrderBook | None:
+        """Returns the book an unwind of leg sells into: the streamed book when synced, else
+        the venue's own book, or None when neither can be read."""
+        book = self.books(leg.market.venue, leg.market.venue_market_id) if self.books else None
+        if book is None or not book.synced:
+            try:
+                book = await self.venues[leg.market.venue].get_orderbook(
+                    leg.market.venue_market_id)
+            except Exception as err:
+                log.warning("executor.unwind_book_failed", error=repr(err))
+                return None
+        return book
+
+    def unwind_price(self, leg: LegPlan, book: OrderBook) -> Decimal | None:
+        """Returns the unwind's IOC sell limit: the own-side bid less unwind_slippage, at
+        least the market's lowest price; None when there is no bid."""
+        bid = own_bid(book, leg.side)
+        if bid is None:
+            return None
+        return max(leg.market.floor_price(bid - self.risk.limits.unwind_slippage, leg.side),
+                   leg.market.min_tick())
 
     def _order(self, leg: LegPlan, action: Action, contracts: Decimal,
                price: Decimal) -> OrderRequest:
@@ -471,19 +490,10 @@ class Executor:
     async def _unwind(self, leg: LegPlan, contracts: Decimal, result: TradeResult,
                       mark: Callable[..., float]) -> None:
         """Sells back contracts of leg with a reduce-only IOC below the current bid."""
-        client = self.venues[leg.market.venue]
-        book = self.books(leg.market.venue, leg.market.venue_market_id) if self.books else None
-        if book is None or not book.synced:
-            try:
-                book = await client.get_orderbook(leg.market.venue_market_id)
-            except Exception as err:
-                log.warning("executor.unwind_book_failed", error=repr(err))
-                return
-        bid = own_bid(book, leg.side)
-        if bid is None:
+        book = await self.unwind_book(leg)
+        price = None if book is None else self.unwind_price(leg, book)
+        if price is None:
             return
-        price = max(leg.market.floor_price(bid - self.risk.limits.unwind_slippage, leg.side),
-                    leg.market.min_tick())
         req = self._order(leg, Action.SELL, contracts, price)
         got = await self._send(req, result.unwound, mark, "unwind", result)
         if got is None:

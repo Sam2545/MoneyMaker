@@ -465,20 +465,43 @@ async def test_cheaper_rule_unwinds_rather_than_hedge_at_a_bigger_loss(tmp_path)
     assert sent[1].price < max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.03"))
 
 
-@pytest.mark.parametrize("book", [None, pm_book(size="2")])
-async def test_cheaper_rule_falls_back_to_the_fixed_allowance(tmp_path, book):
-    """Without a synced book deep enough to sell the whole leg into, retries allow the fixed
-    hedge_max_loss_per_contract."""
-    if book is None:
-        book = OrderBook(P, "pm-slug")  # never synced
+async def test_cheaper_rule_reads_the_venue_book_when_the_stream_is_not_synced(tmp_path):
+    """An unsynced streamed book is not used; the venue's own book, which the unwind would
+    also sell into, prices the allowance."""
+    venue_book = pm_book()
     pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.40", "0.08")],
-                   book=pm_book())
+                   book=venue_book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
+    ex = executor(kalshi, pm, tmp_path, hedge_rule="cheaper")
+    unsynced = OrderBook(P, "pm-slug")
+    ex.books = lambda v, m: unsynced if v is P else None
+    r = await ex.execute(plan())
+    assert r.notes["leg2_1_allow"] == str(unwind_loss(venue_book))
+
+
+@pytest.mark.parametrize(("book", "why"), [
+    (pm_book(size="2"), "only 2 of 4 contracts bid"),
+    (None, "no book at all"),
+])
+async def test_cheaper_rule_allows_the_cap_when_the_unwind_cannot_complete(tmp_path, book, why):
+    """When the book could not take the whole unwind, unwinding would leave contracts
+    unhedged, so the retries may hedge up to the cap."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "2", "0.45", "0.02")], book=book)
     kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
     ex = executor(kalshi, pm, tmp_path, hedge_rule="cheaper")
     ex.books = lambda v, m: book if v is P else None
     r = await ex.execute(plan())
-    assert r.notes["leg2_1_allow"] == "0.03"
-    assert kalshi.sent[1].price == max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.03"))
+    assert r.notes["leg2_1_allow"] == "0.10", why
+    assert kalshi.sent[1].price == max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.10"))
+
+
+async def test_cheaper_rule_counts_only_bids_the_unwind_limit_reaches(tmp_path):
+    """Bids more than unwind_slippage below the best are out of the unwind's reach: with 2
+    contracts at NO 0.55 and the rest at NO 0.30, the unwind could not finish, so the cap."""
+    book = OrderBook(P, "pm-slug")
+    book.replace([(D("0.20"), D(50))], [(D("0.45"), D(2)), (D("0.70"), D(50))])
+    r, _ = await run_failed_hedge(tmp_path, book, hedge_rule="cheaper")
+    assert r.notes["leg2_1_allow"] == "0.10"
 
 
 async def test_fixed_rule_ignores_the_book(tmp_path):

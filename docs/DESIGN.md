@@ -416,8 +416,10 @@ simulated cash.
    break-even level (§5.1 with edge = 0), not at the signal price.
 4. If the second leg fills only partly or not at all, run the hedge loop: retry up to `k` times
    within `hedge_max_loss_per_contract`, or with `HEDGE_RULE=cheaper` within what unwinding
-   would lose per contract at that moment (priced from the first leg's streamed book after
-   fees, capped at `HEDGE_MAX_LOSS_CAP`), so the trade hedges or unwinds, whichever loses less.
+   would lose per contract at that moment (priced after fees from the book the unwind would
+   sell into: streamed if synced, else the venue's), so the trade hedges or unwinds, whichever
+   loses less. It is capped at `HEDGE_MAX_LOSS_CAP`, which also applies when that book cannot
+   take the whole unwind.
    If that fails, unwind the first leg. Every naked contract
    counts against `max_unhedged_notional`.
 

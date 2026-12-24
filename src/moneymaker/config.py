@@ -114,10 +114,10 @@ class Settings(BaseSettings):
     paper_max_book_age_s: float = 10.0
     paper_first_leg_limit: Literal["planned", "edge"] = "planned"
     # How far below break-even a second-leg retry may hedge, for paper, dry-run and live alike.
-    # fixed: up to hedge_max_loss_per_contract. cheaper: up to what selling the first leg back
-    # would lose per contract right now (priced from its streamed book, fees included), so the
-    # trade hedges or unwinds, whichever loses less; never more than hedge_max_loss_cap, and
-    # the fixed allowance when the book is missing or too thin to price the unwind.
+    # fixed: up to hedge_max_loss_per_contract. cheaper: up to what unwinding the first leg
+    # would lose per contract right now, read from the book the unwind sells into (fees
+    # included), so the trade hedges or unwinds, whichever loses less; never more than
+    # hedge_max_loss_cap, which is also the allowance when that book could not take the unwind.
     hedge_rule: Literal["fixed", "cheaper"] = "fixed"
     hedge_max_loss_per_contract: Decimal = Decimal("0.03")
     hedge_max_loss_cap: Decimal = Decimal("0.10")
