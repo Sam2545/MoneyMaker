@@ -294,3 +294,24 @@ def test_shipped_thresholds_block_xrp_15_minute_and_range_pairs():
 
     blocked = Thresholds.load().data["auto"]["blocked_kalshi_series"]
     assert "KXXRP15M" in blocked and "KXXRP" in blocked
+
+
+SOL_15M_P = (
+    "This market will settle to Up if the Solana price at 4:30PM ET on Dec 24, 2026 is greater "
+    "than or equal to the price at 4:15PM ET on Dec 24, 2026. Otherwise, this market will settle "
+    "to Down. Outcome sourced from CF Benchmarks' Solana-Dollar Real-Time Index (SOLUSD_RTI), "
+    "available at https://www.cfbenchmarks.com/data/indices/SOLUSD_RTI."
+)
+
+
+def test_fingerprint_treats_spot_rate_assets_like_real_time_index_ones():
+    """When PM names a newer asset's index a Spot Rate (HYPE, ZEC, DOGE), the 15-minute rules
+    should share the SOL template's fingerprint and name the asset."""
+    for name, code, asset in (("Hyperliquid", "HYPE", "hype"), ("Zcash", "ZEC", "zec"),
+                              ("Dogecoin", "DOGE", "doge")):
+        word = code if code == "HYPE" else name
+        rules = (SOL_15M_P.replace("Solana price", f"{word} price")
+                 .replace("Solana-Dollar Real-Time Index", f"{name}-Dollar Spot Rate")
+                 .replace("SOLUSD_RTI", f"{code}USD_RTI"))
+        assert rules_fingerprint(rules) == rules_fingerprint(SOL_15M_P), code
+        assert rules_assets(rules) == {asset}, code

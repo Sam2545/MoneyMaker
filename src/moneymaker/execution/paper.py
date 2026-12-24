@@ -451,6 +451,9 @@ class AutoTrader:
     # using up its episode, so the episode can still trade if it widens; False sends it to
     # the executor, which refuses it and the episode is spent (PAPER_WAIT_MIN_EDGE).
     wait_min_edge: bool = False
+    # Returns the series watched per horizon at now (horizons.series_by_horizon); set, the
+    # budgets of horizons with a per_market amount, and the treasury's venue cap, follow it.
+    watched: Callable[[datetime], dict[str, int]] | None = None
 
     def book(self, venue: Venue, market_id: str) -> OrderBook | None:
         """Returns the live book of market_id on venue."""
@@ -531,6 +534,7 @@ class AutoTrader:
                 self._refuse(ctx, edge, fees, age, now, stale, horizon.name)
                 return
             self.budgets.release(now)
+            self.fit_budgets(now)
             allowed, why = self.budgets.max_contracts(
                 horizon, pair.key, {c.venue: c.per_contract for c in costs}, now)
             if why:
@@ -678,6 +682,17 @@ class AutoTrader:
         self._settle(EPISODE.get(), outcome(result))
         self.executor.journal(plan, result)
         log.info("paper.refused", pair=ctx.kalshi.venue_market_id, reason=reason)
+
+    def fit_budgets(self, now: datetime) -> None:
+        """Scales the budgets to the series watched now, when watched is set, and raises the
+        treasury's venue cap to their total so it never binds before them."""
+        if self.watched is None:
+            return
+        self.budgets.set_markets(self.watched(now))
+        treasury = self.executor.treasury
+        total = self.budgets.total_budget
+        if total > treasury.config.max_venue_notional:
+            treasury.config = replace(treasury.config, max_venue_notional=total)
 
     def refresh_treasury(self, now: datetime) -> None:
         """Loads the simulated balances into the treasury, which clears its reservations."""

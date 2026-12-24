@@ -586,3 +586,64 @@ async def test_waiting_for_the_minimum_edge_keeps_the_episode_for_when_it_widens
         await t.drain()
         assert [s for (s,) in db.execute("SELECT status FROM paper_trades ORDER BY id")] \
             == statuses, wait
+
+
+def test_fifteen_minute_budget_grows_with_the_series_watched():
+    """The 15-minute budget should stay $50 for up to three series and add $17 a series beyond,
+    so a fourth to sixth market does not crowd the first three out; other classes stay put."""
+    from types import SimpleNamespace
+
+    from moneymaker.execution.horizons import (
+        DEFAULT_HORIZONS,
+        HorizonBudgets,
+        series_by_horizon,
+    )
+
+    fifteen, hourly = DEFAULT_HORIZONS[0], DEFAULT_HORIZONS[1]
+    b = HorizonBudgets()
+    assert b.budget(fifteen) == D(50) and b.total_budget == D(125)
+
+    def watched(series, minutes):
+        return SimpleNamespace(kalshi=market(K, f"{series}-26NOV060400-00",
+                                             close=timedelta(minutes=minutes)),
+                               pm=market(P, f"pm-{series}", close=timedelta(minutes=minutes)))
+
+    pairs = [watched(s, 10) for s in ("KXBTC15M", "KXETH15M", "KXSOL15M", "KXDOGE15M",
+                                      "KXHYPE15M", "KXZEC15M")]
+    pairs += [watched("KXBTC15M", 25), watched("KXETHD", 50)]  # next window; an hourly pair
+    counts = series_by_horizon(pairs, T0)
+    assert counts == {"15min": 6, "hourly": 1}
+    b.set_markets(counts)
+    assert b.budget(fifteen) == D(102) and b.budget(hourly) == D(35)
+    assert b.total_budget == D(177)
+    cost = {K: D("0.47"), P: D("0.52")}
+    for i in range(9):  # $44.70 / $49.50 open: full at $50, room at $102
+        b.record(fifteen, (f"m{i}", "y"), {K: D("4.70"), P: D("5.50")},
+                 T0 + timedelta(minutes=5), T0)
+    n, why = b.max_contracts(fifteen, ("new", "z"), cost, T0)
+    assert why is None and n == D(50)
+    b.set_markets({"15min": 2})
+    assert b.budget(fifteen) == D(50)
+    assert "budget is full" in b.max_contracts(fifteen, ("new", "z"), cost, T0)[1]
+
+
+def test_fit_budgets_raises_the_treasury_venue_cap_to_the_scaled_total():
+    """With watched set, the paper trader's treasury cap should follow the grown budgets, so
+    it never refuses before them; without it nothing changes (the live trader)."""
+    from types import SimpleNamespace
+
+    from moneymaker.execution.horizons import HorizonBudgets
+    from moneymaker.execution.paper import AutoTrader
+    from moneymaker.treasury import Treasury, TreasuryConfig
+
+    b = HorizonBudgets()
+    t = SimpleNamespace(budgets=b, watched=None, executor=SimpleNamespace(
+        treasury=Treasury(TreasuryConfig(max_venue_notional=b.total_budget))))
+    AutoTrader.fit_budgets(t, T0)
+    assert t.executor.treasury.config.max_venue_notional == D(125)
+    t.watched = lambda now: {"15min": 6}
+    AutoTrader.fit_budgets(t, T0)
+    assert t.executor.treasury.config.max_venue_notional == D(177)
+    t.watched = lambda now: {"15min": 3}
+    AutoTrader.fit_budgets(t, T0)  # never lowered below what open trades were sized against
+    assert t.executor.treasury.config.max_venue_notional == D(177)

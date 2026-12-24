@@ -16,7 +16,10 @@ from moneymaker.models import Market, Venue
 NEW_YORK = ZoneInfo("America/New_York")
 AUTO_STATUSES = ("uncertain", "pending_review")
 
-_ASSETS = r"bitcoin|btc|ethereum|ether|eth|solana|sol|xrp|ripple|dogecoin|doge"
+_ASSETS = (
+    r"bitcoin|btc|ethereum|ether|eth|solana|sol|xrp|ripple|dogecoin|doge"
+    r"|hyperliquid|hype|zcash|zec|bnb"
+)
 _MONTHS = (
     r"january|february|march|april|may|june|july|august|september|october|november|december"
     r"|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec"
@@ -30,7 +33,7 @@ _URL = re.compile(r"https?://\S+|www\.\S+")
 _INDEX_CODE = re.compile(r"\b(?:[a-z]{3,4}usd_?rti|[be]rti|rti)\b")
 _ASSET = re.compile(rf"\b(?:{_ASSETS})\b")
 _INDEX_NAME = re.compile(
-    r"<asset>(?:-dollar)? real[- ]time index(?: \(<index>\))?|<asset> \(<index>\)"
+    r"<asset>(?:-dollar)? (?:real[- ]time index|spot rate)(?: \(<index>\))?|<asset> \(<index>\)"
 )
 _MONTH = re.compile(rf"\b(?:{_MONTHS.replace('may|', '')}|may(?=\s+\d))\b\.?")
 _WEEKDAY = re.compile(rf"\b(?:{_WEEKDAYS})\b\.?")
@@ -41,7 +44,7 @@ _SPACE = re.compile(r"\s+")
 _ASSET_WORD = re.compile(rf"\b(?:{_ASSETS})\b|\b([a-z]{{3,4}})usd_?rti\b|\b([be])rti\b")
 _CANONICAL = {
     "bitcoin": "btc", "b": "btc", "ethereum": "eth", "ether": "eth", "e": "eth",
-    "solana": "sol", "ripple": "xrp", "dogecoin": "doge",
+    "solana": "sol", "ripple": "xrp", "dogecoin": "doge", "hyperliquid": "hype", "zcash": "zec",
 }
 
 _MONTH_NUM = {

@@ -68,6 +68,12 @@ def market_label(ticker: str, close: datetime | None = None, *, day: bool = Fals
 SHORT_KINDS = {"15M": "15m", "H": "hourly", "D": "daily", None: ""}
 
 
+def short_series(series: str) -> str:
+    """Returns "SOL 15m" for KXSOL15M, "ETH daily" for KXETHD; else the series itself."""
+    s = SERIES.match(series)
+    return f"{s['asset']} {SHORT_KINDS[s['kind']]}".strip() if s else series
+
+
 def short_label(ticker: str) -> str:
     """Returns a name short enough for a 40-character phone line: "SOL 15m, closes 9:15" for a
     15-minute market, "ETH daily above $1,474.99" for a daily strike; else the ticker."""
