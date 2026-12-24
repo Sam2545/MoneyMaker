@@ -36,19 +36,30 @@ COMPARE_EVERY_S = 5.0
 COMPARE_AFTER_S = 6.0
 KEEP_S = 120.0
 SAMPLE_MESSAGES = 3
-FILL_WORDS = ("FILL", "TRADE")
+
+
+def filled_quantity(raw: str) -> float:
+    """Returns the cumQuantity (contracts filled so far) of an order update, 0 when absent.
+    A message names an order's fill status whatever it is, so the filled amount, not a word,
+    tells a fill from a no-fill."""
+    try:
+        update = json.loads(raw).get("orderSubscriptionUpdate") or {}
+        order = (update.get("execution") or {}).get("order") or update.get("order") or {}
+        return float(order.get("cumQuantity") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return 0.0
 
 
 def first_times(order_id: str, messages: list[tuple[int, str]]) -> tuple[int | None, int | None]:
     """Returns the arrival (ns) of the first message naming order_id and of the first of
-    those reporting a fill (FILL_WORDS), each None when there is none."""
+    those reporting contracts filled, each None when there is none."""
     first = fill = None
     for at, raw in messages:
         if order_id not in raw:
             continue
         if first is None:
             first = at
-        if fill is None and any(w in raw for w in FILL_WORDS):
+        if filled_quantity(raw) > 0:
             fill = at
             break
     return first, fill
