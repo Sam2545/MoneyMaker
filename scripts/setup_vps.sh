@@ -227,6 +227,26 @@ CPUAffinity=$SYSTEM_CPUS"
         printf '%s\n' "$body" > "$conf"
         systemctl daemon-reexec
     fi
+    # irqbalance does not run once systemd sees one CPU, and on 2 vCPUs the network card's
+    # only queue landed on the live CPU: pin every interrupt that can move at each boot.
+    body="[Unit]
+Description=MoneyMaker: keep interrupts off the live process's CPUs ($LIVE_CPUS)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for f in /proc/irq/default_smp_affinity_list /proc/irq/*/smp_affinity_list; do echo ${SYSTEM_CPUS// /,} > \$f 2>/dev/null || echo 0 > \$f 2>/dev/null || true; done'
+
+[Install]
+WantedBy=multi-user.target"
+    if [ "$(cat "$UNIT_DIR/moneymaker-irqs.service" 2>/dev/null)" != "$body" ]; then
+        say "writing $UNIT_DIR/moneymaker-irqs.service"
+        printf '%s\n' "$body" > "$UNIT_DIR/moneymaker-irqs.service"
+        systemctl daemon-reload
+    fi
+    systemctl enable --quiet moneymaker-irqs.service
+    systemctl restart moneymaker-irqs.service
     if [ -f /etc/default/irqbalance ]; then
         tmp="$(mktemp)"
         grep -v '^IRQBALANCE_BANNED_CPULIST=' /etc/default/irqbalance > "$tmp" || true
