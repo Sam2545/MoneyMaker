@@ -596,7 +596,8 @@ def test_status_lines_include_paper_results(tmp_path):
     lines = status_lines(mon, summary, T0)
     assert lines[2:] == ["", "PAPER (since Nov 6 11:00 PM)", "  0 trades · +$0.00 (exp +$0.00)",
                          "", "LAST 2H (paper)", "  0 trades · +$0.00 (exp +$0.00)",
-                         "  0 refused (+$0.00 exp)"]
+                         "  0 refused (+$0.00 exp)", "", "BY MARKET since Nov 6 11:00 PM (paper)",
+                         "  ETH daily: no attempts"]
 
     def add(at, status, reason, exp, locked, horizon):
         store.db.execute(
@@ -620,7 +621,13 @@ def test_status_lines_include_paper_results(tmp_path):
     assert lines[4:6] == ["  3 trades · +$0.50 (exp +$0.60)", "  1 no fill (+$0.40 exp)"]
     assert lines[8:12] == ["  2 trades · +$0.25 (exp +$0.30)", "  1 no fill (+$0.40 exp)",
                            "  2 refused (+$0.50 exp)", ""]
-    assert lines[12] == "TRADES last 2h (2, best first)"
+    # Per market since the start (the test trades' Kalshi id "k" is its own series), between
+    # the totals and the trades.
+    assert lines[12:18] == ["BY MARKET since Nov 6 11:00 PM (paper)",
+                            "  k: 3 trades +$0.50 (exp +$0.60)",
+                            "     1 no fill · 2 refused (+$0.50 exp)",
+                            "  ETH daily: no attempts", "",
+                            "TRADES last 2h (2, best first)"]
     assert max(len(line) for line in lines) <= 40
     starts = [i for i, line in enumerate(lines) if line[:3] in ("1. ", "2. ")]
     assert [lines[i][:3] for i in starts] == ["1. ", "2. "]
@@ -1422,3 +1429,45 @@ def test_the_live_feed_cooldown_logs_each_breach_with_its_kind():
     assert [(e["venue"], e["kind"], e["ms"], e["limit_ms"]) for e in rows] == [
         ("pm", "late", 395, 250.0), ("pm", "silent", 612, 500.0)]
     assert rows[0]["hold_ms"] == 1185 and rows[1]["total"] == 2
+
+
+def test_market_lines_rank_markets_by_net_and_list_idle_ones():
+    """Each Kalshi series should get its own paper result over the window, best net first,
+    with watched series that had no attempt listed last."""
+    from moneymaker.execution.journal import TradeJournal
+    from moneymaker.monitor import market_lines
+
+    _, _, store = setup()
+    TradeJournal(store.db, "paper_trades")
+
+    def add(kalshi_id, status, exp, locked, loss=0.0, reason="", minutes=5):
+        store.db.execute(
+            "INSERT INTO paper_trades (started_at, kalshi_id, pm_id, label, status, reason, "
+            "planned, expected_net, locked_net, realized_loss, unhedged, detail) VALUES "
+            "(?, ?, 'p', 'L', ?, ?, 5, ?, ?, ?, 0, '{}')",
+            ((T0 - timedelta(minutes=minutes)).isoformat(), kalshi_id, status, reason, exp,
+             locked, loss))
+
+    add("KXBTC15M-26NOV060400-00", "hedged", 0.30, 0.25)
+    add("KXBTC15M-26NOV060345-45", "unwound", 0.10, 0.00, loss=0.05)
+    add("KXDOGE15M-26NOV060400-00", "hedged", 0.50, 0.60)
+    add("KXDOGE15M-26NOV060400-00", "no_fill", 0.40, 0.0)
+    add("KXHYPE15M-26NOV060400-00", "refused", 0.20, 0.0, reason="15min: traded 5 times")
+    add("KXHYPE15M-26NOV060400-00", "refused", 9.00, 0.0,
+        reason="kalshi book 42.0 s old (limit 10 s)")
+    add("KXSOL15M-26NOV060100-00", "hedged", 1.00, 1.00, minutes=180)  # before the window
+    lines = market_lines(store.db, T0 - timedelta(hours=2),
+                         ("KXBTC15M", "KXDOGE15M", "KXSOL15M", "KXZEC15M"), "since 2:00 AM")
+    assert lines == [
+        "", "BY MARKET since 2:00 AM (paper)",
+        "  DOGE 15m: 1 trade +$0.60 (exp +$0.50)",
+        "     1 no fill",
+        "  BTC 15m: 2 trades +$0.20 (exp +$0.40)",
+        "  HYPE 15m: 0 trades",
+        "     2 refused (+$0.20 exp)",
+        "  SOL 15m: no attempts",
+        "  ZEC 15m: no attempts",
+    ]
+    assert max(len(line) for line in lines) <= 40
+    assert market_lines(store.db, T0 - timedelta(hours=2), (), "since 2:00 AM")[2:3] == [
+        "  DOGE 15m: 1 trade +$0.60 (exp +$0.50)"]

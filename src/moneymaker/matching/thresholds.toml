@@ -32,4 +32,5 @@ same_event_floor = 0.25
 # hedges through 2026-12-13 lost both legs.
 # KXXRP: XRP ranges; Kalshi bounds use 4 decimals (0.7000-0.7199), PM rounds to 5 (0.71999), so a
 # settlement between the two upper bounds lands in different ranges.
-blocked_kalshi_series = ["KXXRP15M", "KXXRP"]
+# KXBNB15M: Kalshi rounds BNB to 2 decimals, PM to 3 (as of 2026-12-24): the XRP tie problem.
+blocked_kalshi_series = ["KXXRP15M", "KXXRP", "KXBNB15M"]

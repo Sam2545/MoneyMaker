@@ -1195,6 +1195,8 @@ class StatusView:
     live_mode: str | None = None
     live_lines: tuple[str, ...] = ()
     live_since: datetime | None = None
+    series: tuple[str, ...] = ()
+    """The Kalshi series of the watched pairs, so markets without trades are listed too."""
 
     @classmethod
     def of(cls, monitor: Monitor) -> StatusView:
@@ -1203,7 +1205,8 @@ class StatusView:
                    monitor.paper_active, monitor.started_at, dict(monitor.paper_latency_ms),
                    monitor.paper_latency_probed, monitor.status_window,
                    monitor.paper_latency_sampled, monitor.shadow_age_s, monitor.entry_rule,
-                   monitor.live_mode, tuple(monitor.live_lines), monitor.live_since)
+                   monitor.live_mode, tuple(monitor.live_lines), monitor.live_since,
+                   watched_series(monitor.pairs))
 
 
 def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
@@ -1289,7 +1292,78 @@ def status_lines(source: Monitor | StatusView, summary: dict, at: datetime,
     lines += ["", f"LAST {hours:g}H (paper)",
               *results("paper_trades", at - view.status_window, settled=False),
               f"  {refused:.0f} refused ({money(refused_exp)} exp)"]
+    lines += market_lines(db, view.started_at, view.series, f"since {since}")
     return fit_trades(lines, trade_blocks(db, at - view.status_window), hours)
+
+
+def watched_series(pairs: dict[tuple[str, str], MonitoredPair]) -> tuple[str, ...]:
+    """Returns the sorted Kalshi series of the watched pairs."""
+    from moneymaker.fees import series_ticker
+
+    return tuple(sorted({series_ticker(k) for k, _ in pairs}))
+
+
+def market_lines(db: sqlite3.Connection, since: datetime, watched: tuple[str, ...],
+                 when: str) -> list[str]:
+    """Returns the paper results since since per market (Kalshi series), best net first, so
+    a phone shows which markets pay; when labels the window ("since 2:53 AM"):
+
+        BY MARKET since 2:53 AM (paper)
+          BTC 15m: 2 trades +$1.04 (exp +$1.55)
+             19 no fill · 27 refused (+$1.51 exp)
+          DOGE 15m: 0 trades
+             2 refused (+$0.31 exp)
+          HYPE 15m: no attempts
+
+    A trade counts once its first leg filled, as in the totals above; no-fill attempts add a
+    count, and refusals (stale-book ones left out of their expected) come last. Watched series
+    without a single attempt are listed as "no attempts". Empty when nothing is watched or tried.
+    """
+    from moneymaker.execution.settlement import is_stale_refusal
+    from moneymaker.fees import series_ticker
+    from moneymaker.names import short_series
+
+    rows = db.execute(
+        "SELECT kalshi_id, status, locked_net, realized_loss, expected_net, reason "
+        "FROM paper_trades WHERE started_at >= ?", (iso(since),)).fetchall()
+    stats: dict[str, dict[str, float]] = {
+        s: {"n": 0, "net": 0.0, "exp": 0.0, "missed": 0, "refused": 0, "refused_exp": 0.0}
+        for s in watched}
+    for kalshi_id, status, locked, loss, expected, reason in rows:
+        m = stats.setdefault(series_ticker(kalshi_id), {
+            "n": 0, "net": 0.0, "exp": 0.0, "missed": 0, "refused": 0, "refused_exp": 0.0})
+        if status == "refused":
+            m["refused"] += 1
+            if not is_stale_refusal(reason):
+                m["refused_exp"] += expected
+        elif status == "no_fill":
+            m["missed"] += 1
+        else:
+            m["n"] += 1
+            m["net"] += locked - loss
+            m["exp"] += expected
+    if not stats:
+        return []
+    out = ["", f"BY MARKET {when} (paper)"]
+    tried = lambda m: m["n"] or m["missed"] or m["refused"]  # noqa: E731
+    order = sorted(stats.items(), key=lambda kv: (not tried(kv[1]), -kv[1]["net"],
+                                                  -kv[1]["refused_exp"], kv[0]))
+    for series, m in order:
+        if not tried(m):
+            out.append(f"  {short_series(series)}: no attempts")
+            continue
+        head = f"  {short_series(series)}: {m['n']:.0f} trade{'' if m['n'] == 1 else 's'}"
+        if m["n"]:
+            head += f" {money(m['net'])} (exp {money(m['exp'])})"
+        out.append(head)
+        rest = []
+        if m["missed"]:
+            rest.append(f"{m['missed']:.0f} no fill")
+        if m["refused"]:
+            rest.append(f"{m['refused']:.0f} refused ({money(m['refused_exp'])} exp)")
+        if rest:
+            out.append(f"     {' · '.join(rest)}")
+    return out
 
 
 STATUS_MAX_BYTES = 4000
@@ -1688,7 +1762,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     alone. Simulated orders only read the books, so neither trader changes what the other fills.
     """
     from moneymaker.execution.executor import Executor
-    from moneymaker.execution.horizons import HorizonBudgets
+    from moneymaker.execution.horizons import HorizonBudgets, series_by_horizon
     from moneymaker.execution.journal import BackgroundJournal
     from moneymaker.execution.paper import AutoTrader, SimulatedVenue, VenueClock
     from moneymaker.execution.risk import RiskLimits, RiskManager
@@ -1736,6 +1810,7 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
                         behind=lambda: monitor.behind(lag_limits, silence),
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None)
     trader.writer = journal
+    trader.watched = lambda now: series_by_horizon(monitor.pairs.values(), now)
     if not shadow:
         trader.late_age_s = settings.paper_late_min_signal_age_s
         trader.wait_min_edge = settings.paper_wait_min_edge
