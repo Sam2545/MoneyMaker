@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -178,8 +179,8 @@ class Executor:
     The first leg is sent as an IOC at the plan's worst price, or with first_leg_limit "edge"
     at the highest price that still leaves min_edge_per_contract after fees against the second
     leg's planned price (see first_leg_price). The second is sized to the first leg's actual
-    fill and priced at break-even, then retried up to hedge_retries times allowing
-    hedge_max_loss_per_contract. Whatever stays unhedged is sold back with a reduce-only IOC.
+    fill and priced at break-even, then retried up to hedge_retries times allowing a loss of
+    hedge_allowance per contract. Whatever stays unhedged is sold back with a reduce-only IOC.
     Any order whose outcome cannot be resolved halts trading.
     """
 
@@ -290,7 +291,11 @@ class Executor:
         remaining = result.leg1.contracts
         budget = ONE - result.leg1.per_contract
         for attempt in range(1 + self.risk.limits.hedge_retries):
-            allowance = ZERO if attempt == 0 else self.risk.limits.hedge_max_loss_per_contract
+            allowance = ZERO
+            if attempt > 0:
+                allowance = await self.hedge_allowance(first_leg, remaining,
+                                                       result.leg1.per_contract)
+                result.notes[f"leg2_{attempt}_allow"] = str(allowance)
             price = max_buy_price(second_leg.market, self.fees, budget + allowance,
                                   second_leg.side)
             if price is None:
@@ -319,6 +324,41 @@ class Executor:
         else:
             result.status = "hedged"
         return result
+
+    async def hedge_allowance(self, leg: LegPlan, contracts: Decimal,
+                              paid_per_contract: Decimal) -> Decimal:
+        """Returns how far below break-even, per contract, a second-leg retry may hedge.
+
+        With hedge_rule "cheaper" that is what selling contracts of the first leg back now
+        would lose per contract: paid_per_contract less the proceeds after fees of walking
+        its own-side bids. Hedging within it loses less than unwinding, so the trade takes
+        whichever loses less. It is capped at hedge_max_loss_cap and may be negative when the
+        first leg could be sold at a profit. Without a synced book deep enough to price the
+        unwind, and with hedge_rule "fixed", it is hedge_max_loss_per_contract.
+        """
+        limits = self.risk.limits
+        if limits.hedge_rule != "cheaper":
+            return limits.hedge_max_loss_per_contract
+        book = self.books(leg.market.venue, leg.market.venue_market_id) if self.books else None
+        if book is None and self.books is None:
+            # Paper's simulated venues read the monitor's books; live always streams its own.
+            with contextlib.suppress(Exception):
+                book = await self.venues[leg.market.venue].get_orderbook(
+                    leg.market.venue_market_id)
+        if book is None or not book.synced:
+            return limits.hedge_max_loss_per_contract
+        left, proceeds, fee = contracts, ZERO, ZERO
+        for price, size in book.sell_levels(leg.side):
+            take = min(left, size)
+            proceeds += take * price
+            fee += self.fees.unrounded(leg.market, price, take)
+            left -= take
+            if left <= 0:
+                break
+        if left > 0:
+            return limits.hedge_max_loss_per_contract
+        loss = paid_per_contract - (proceeds - fee) / contracts
+        return min(loss, limits.hedge_max_loss_cap)
 
     def _order(self, leg: LegPlan, action: Action, contracts: Decimal,
                price: Decimal) -> OrderRequest:

@@ -97,6 +97,9 @@ def live_limits(settings) -> RiskLimits:
         max_venue_notional=settings.live_max_venue_notional,
         max_unhedged_notional=settings.live_max_unhedged_notional,
         max_daily_loss=settings.live_max_daily_loss,
+        hedge_rule=settings.hedge_rule,
+        hedge_max_loss_per_contract=settings.hedge_max_loss_per_contract,
+        hedge_max_loss_cap=settings.hedge_max_loss_cap,
         max_open_unhedged_notional=(
             settings.live_max_open_unhedged_notional
             if settings.live_max_open_unhedged_notional is not None

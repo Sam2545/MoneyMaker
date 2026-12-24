@@ -415,7 +415,10 @@ simulated cash.
 3. Size the second leg to the *actual* first-leg fill. Send it as an IOC limit priced at the
    break-even level (§5.1 with edge = 0), not at the signal price.
 4. If the second leg fills only partly or not at all, run the hedge loop: retry up to `k` times
-   within `hedge_max_loss_per_contract`. If that fails, unwind the first leg. Every naked contract
+   within `hedge_max_loss_per_contract`, or with `HEDGE_RULE=cheaper` within what unwinding
+   would lose per contract at that moment (priced from the first leg's streamed book after
+   fees, capped at `HEDGE_MAX_LOSS_CAP`), so the trade hedges or unwinds, whichever loses less.
+   If that fails, unwind the first leg. Every naked contract
    counts against `max_unhedged_notional`.
 
 **Slow or rejected orders.** PM US rejects any order it has received but not processed within

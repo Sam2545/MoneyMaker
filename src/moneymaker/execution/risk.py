@@ -34,6 +34,10 @@ class RiskLimits:
     allowed_statuses: frozenset[str] = frozenset({"approved_equivalent"})
     hedge_retries: int = 2
     hedge_max_loss_per_contract: Decimal = Decimal("0.03")
+    # "fixed": retries allow hedge_max_loss_per_contract. "cheaper": retries allow what an
+    # unwind would lose per contract now, at most hedge_max_loss_cap (Executor.hedge_allowance).
+    hedge_rule: str = "fixed"
+    hedge_max_loss_cap: Decimal = Decimal("0.10")
     unwind_slippage: Decimal = Decimal("0.05")
     max_open_unhedged_notional: Decimal | None = None
 

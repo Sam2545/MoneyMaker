@@ -1698,7 +1698,10 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
                         max_book_age_s=settings.paper_max_book_age_s or None,
                         max_contracts=PAPER_MAX_CONTRACTS,
                         max_pair_notional=PAPER_MAX_PAIR_NOTIONAL,
-                        max_unhedged_notional=PAPER_MAX_UNHEDGED_NOTIONAL)
+                        max_unhedged_notional=PAPER_MAX_UNHEDGED_NOTIONAL,
+                        hedge_rule=settings.hedge_rule,
+                        hedge_max_loss_per_contract=settings.hedge_max_loss_per_contract,
+                        hedge_max_loss_cap=settings.hedge_max_loss_cap)
     sim = {
         v: SimulatedVenue(v, monitor.book_for, monitor.market_for, lambda: monitor.fee_model,
                           latency_s=ms / 1000, cash=settings.paper_cash)
