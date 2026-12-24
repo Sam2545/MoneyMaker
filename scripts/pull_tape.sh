@@ -21,6 +21,19 @@ die() { printf '%s error: %s\n' "$(date -u +%FT%TZ)" "$*" >&2; exit 1; }
 
 case "$TARGET" in -*) die "usage: $0 [ssh-target] [DEST]" ;; esac
 mkdir -p "$DEST"
+
+# One run at a time: a lock directory holding the running pid, taken over when that pid is gone.
+LOCK="$DEST/.pull_tape.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+    pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        say "another run (pid $pid) is still moving files; skipping"
+        exit 0
+    fi
+    say "taking over a stale lock (pid ${pid:-unknown})"
+fi
+echo $$ > "$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
 today=$(date -u +%F)
 
 files=$(ssh "$TARGET" "sudo find '$SRC' -maxdepth 1 -type f -mmin +10 -name '*-20[0-9][0-9]-[0-9][0-9]-[0-9][0-9].csv' -printf '%f\n'" |
