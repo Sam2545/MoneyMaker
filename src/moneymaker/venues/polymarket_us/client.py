@@ -37,6 +37,7 @@ from moneymaker.venues.allowlist import Allowlist, Endpoint
 from moneymaker.venues.base import DEADLINE_RENEW_S, collect_books, merge_streams
 from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
 from moneymaker.venues.polymarket_us.auth import PolymarketUSSigner
+from moneymaker.venues.tls import ws_ssl, ws_ssl_for
 
 log = structlog.get_logger(__name__)
 
@@ -471,6 +472,7 @@ class PolymarketUSClient:
         side; the keep-alive (start_keepalive) tracks and reads on that client only.
         """
         self.settings = settings or get_settings()
+        ws_ssl()  # built once here, not on the trading loop at the first connect
         # (order id, slug, send ns, reply ns) of recent orders, for private_ws.py.
         self.order_times: deque[tuple[str, str, int, int]] = deque(maxlen=200)
         timeout = self.settings.http_timeout_s
@@ -874,6 +876,7 @@ class PolymarketUSClient:
             try:
                 async with websockets.connect(
                     WS_URL,
+                    ssl=ws_ssl_for(WS_URL),
                     additional_headers=self._ws_headers(),
                     ping_interval=self.settings.ws_ping_interval_s,
                     max_size=None,

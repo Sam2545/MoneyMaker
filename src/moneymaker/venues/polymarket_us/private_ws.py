@@ -26,6 +26,8 @@ from typing import Any
 import structlog
 import websockets
 
+from moneymaker.venues.tls import ws_ssl_for
+
 log = structlog.get_logger(__name__)
 
 PRIVATE_WS_URL = "wss://api.polymarket.us/v1/ws/private"
@@ -110,7 +112,8 @@ class PrivateOrderWatch:
         while True:
             try:
                 headers = self.client.signer.headers("GET", PRIVATE_WS_PATH)
-                async with websockets.connect(self.url, additional_headers=headers,
+                async with websockets.connect(self.url, ssl=ws_ssl_for(self.url),
+                                              additional_headers=headers,
                                               ping_interval=10, max_size=None,
                                               compression=None) as ws:
                     await ws.send(json.dumps({"subscribe": {

@@ -36,6 +36,7 @@ from moneymaker.venues.allowlist import Allowlist, Endpoint
 from moneymaker.venues.base import DEADLINE_RENEW_S, collect_books
 from moneymaker.venues.kalshi.auth import KalshiSigner
 from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
+from moneymaker.venues.tls import ws_ssl, ws_ssl_for
 
 log = structlog.get_logger(__name__)
 
@@ -301,6 +302,7 @@ class KalshiClient:
         keep-alive (start_keepalive) stops Kalshi closing them.
         """
         self.settings = settings or get_settings()
+        ws_ssl()  # built once here, not on the trading loop at the first connect
         s = self.settings
         self.keepalive = KeepAlive("kalshi", self._keepalive_read, s.keepalive_s)
         self._http = httpx.AsyncClient(base_url=s.kalshi_rest_url, timeout=s.http_timeout_s,
@@ -565,6 +567,7 @@ class KalshiClient:
             try:
                 async with websockets.connect(
                     ws_url,
+                    ssl=ws_ssl_for(ws_url),
                     additional_headers=self.signer.headers("GET", ws_path),
                     ping_interval=self.settings.ws_ping_interval_s,
                     max_size=None,
