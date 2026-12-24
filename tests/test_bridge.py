@@ -358,3 +358,18 @@ async def test_the_desk_alerts_once_when_the_live_process_is_down_and_when_it_is
     state(tmp_path, at=now + timedelta(seconds=95))
     await desk.tick(now + timedelta(seconds=95))
     assert calls[-1][0] == "MoneyMaker: live process back"
+
+
+def test_the_file_writer_writes_the_latest_value_off_the_calling_thread(tmp_path):
+    """put() should return at once and the file should end with the newest value."""
+    import threading
+
+    from moneymaker.execution.bridge import FileWriter, read_json
+
+    w = FileWriter()
+    path = tmp_path / "state.json"
+    for i in range(50):
+        w.put(path, {"n": i})
+    w.flush()
+    assert read_json(path) == {"n": 49}
+    assert w.thread.name == "live-files" and w.thread is not threading.current_thread()

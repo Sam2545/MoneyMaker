@@ -21,6 +21,7 @@ Resume after a halt). It writes its alerts on a thread and its files between tra
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -64,6 +65,44 @@ def write_json(path: Path, value: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, default=str))
     os.replace(tmp, path)
+
+
+class FileWriter:
+    """Writes files with write_json on a thread of its own, keeping only the latest value per
+    path: a write that waits on the disk (ext4 flushes a file's data before a rename replaces
+    another, which took 10-24 ms during the nightly backup) never holds the trading loop, and
+    a backlog collapses to the newest value."""
+
+    def __init__(self) -> None:
+        self.pending: dict[Path, dict] = {}
+        self.wake = threading.Condition()
+        self.thread = threading.Thread(target=self._run, name="live-files", daemon=True)
+        self.thread.start()
+
+    def put(self, path: Path, value: dict) -> None:
+        """Queues value for path, replacing any value not yet written."""
+        with self.wake:
+            self.pending[path] = value
+            self.wake.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self.wake:
+                while not self.pending:
+                    self.wake.wait()
+                batch, self.pending = self.pending, {}
+            for path, value in batch.items():
+                with contextlib.suppress(OSError):
+                    write_json(path, value)
+
+    def flush(self, timeout_s: float = 2.0) -> None:
+        """Waits up to timeout_s for queued writes (for shutdown and tests)."""
+        import time
+
+        deadline = time.monotonic() + timeout_s
+        while self.pending and time.monotonic() < deadline:
+            time.sleep(0.005)
+        time.sleep(0.01)
 
 
 def read_json(path: Path) -> dict | None:
@@ -203,9 +242,10 @@ class ResumeWatch:
 
 # --- monitor (desk) side -------------------------------------------------------------------
 
-def write_check(path: Path, rec) -> None:
-    """Writes the live process's latest position check for the desk."""
-    write_json(path, {
+def write_check(path: Path, rec, writer: FileWriter | None = None) -> None:
+    """Writes the live process's latest position check for the desk (on writer's thread
+    when given)."""
+    (writer.put if writer is not None else write_json)(path, {
         "last_ok": rec.last_ok.isoformat() if rec.last_ok else None,
         "strikes": rec.strikes,
         "checks": rec.checks,

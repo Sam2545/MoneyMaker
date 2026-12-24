@@ -13,6 +13,10 @@ WorkingDirectory=@REPO@
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 Environment="MONEYMAKER_BACKUP_KEEP=14"
 ExecStart=@REPO@/scripts/backup_db.sh
+# The snapshot and its gzip read and write 1.5 GB: lowest CPU and disk priority, so the
+# trading processes' own writes are never queued behind it.
+Nice=19
+IOSchedulingClass=idle
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=moneymaker-backup

@@ -41,6 +41,7 @@ from moneymaker.execution.bridge import (
     STATE_EVERY_S,
     STATE_PATH,
     DeskWatch,
+    FileWriter,
     Outbox,
     ResumeWatch,
     write_check,
@@ -232,6 +233,9 @@ class ProcessTrader(LiveTrader):
     outbox: Any = None
     state_path: Path = STATE_PATH
     check_path: Path = CHECK_PATH
+    # Writes the state and check files off the trading loop (bridge.FileWriter); None writes
+    # them in place.
+    files: Any = None
     resumes: ResumeWatch = field(default_factory=ResumeWatch)
     desk: DeskWatch | None = None
     began: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -286,6 +290,9 @@ class ProcessTrader(LiveTrader):
 
     def write_state(self, now: datetime) -> None:
         """Writes the state file for the desk."""
+        if self.files is not None:
+            self.files.put(self.state_path, self.state(now))
+            return
         with contextlib.suppress(OSError):
             write_json(self.state_path, self.state(now))
 
@@ -343,7 +350,7 @@ class ProcessTrader(LiveTrader):
                 continue
             try:
                 self.refresh_treasury(datetime.now(UTC))
-                write_check(self.check_path, rec)
+                write_check(self.check_path, rec, self.files)
             except Exception as exc:
                 log.warning("live_process.check_write_failed", error=repr(exc)[:300])
             await asyncio.sleep(every_s)
@@ -474,6 +481,7 @@ async def run_live_process(
     trader = attach_live_trader(monitor, store, settings, kalshi, pm, None, role="trader",
                                 trader_cls=ProcessTrader, outbox=outbox)
     trader.outbox, trader.state_path, trader.check_path = outbox, state_path, check_path
+    trader.files = FileWriter()
     trader.resumes = ResumeWatch(resume_path)
     trader.desk = DeskWatch(desk_path, began=trader.began)
     trader.reconciler.compare = position_check
@@ -670,6 +678,8 @@ async def run_live_process(
         await streams.stop_all()
         monitor.tracker.close_all(datetime.now(UTC))
         await asyncio.to_thread(outbox.close)
+        if trader.files is not None:
+            await asyncio.to_thread(trader.files.flush)
         if order_watch is not None:
             order_watch.stop()
         if matcher is not None:
