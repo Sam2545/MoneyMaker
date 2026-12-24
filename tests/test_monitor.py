@@ -958,12 +958,14 @@ def test_status_lines_need_a_database_with_a_view():
 
 
 class FakeCollector:
-    """Stands in for the gc module: freeze adds the live count to the frozen count."""
+    """Stands in for the gc module and the process size: freeze moves the live bytes into
+    the frozen heap, collect halves the live part, and size() is all of it."""
 
     def __init__(self) -> None:
         self.live = 0
         self.frozen = 0
         self.collects = 0
+        self.counted = 0
 
     def freeze(self) -> None:
         self.frozen += self.live
@@ -978,16 +980,21 @@ class FakeCollector:
         self.live //= 2
 
     def get_freeze_count(self) -> int:
+        self.counted += 1
         return self.frozen
 
+    def size(self) -> int:
+        return self.frozen + self.live
 
-def test_heap_freezer_sweeps_once_the_frozen_count_doubles():
-    """Freezing after each refresh should keep the first count as its base, and once the
-    frozen count passes twice that base it should unfreeze, collect once and freeze again."""
+
+def test_heap_freezer_sweeps_once_the_process_doubles_and_never_counts_objects():
+    """Freezing after each refresh should keep the first size as its base, and once the
+    process passes twice that it should unfreeze, collect once and freeze again. It must never
+    call gc.get_freeze_count(), which walks every frozen object and stalled the loop."""
     from moneymaker.monitor import HeapFreezer
 
     gc_ = FakeCollector()
-    f = HeapFreezer(min_growth=0, collector=gc_)
+    f = HeapFreezer(min_growth=0, collector=gc_, size=gc_.size)
     gc_.live = 1000
     assert f.freeze() == (1000, False)
     gc_.live = 900
@@ -997,6 +1004,7 @@ def test_heap_freezer_sweeps_once_the_frozen_count_doubles():
     assert (gc_.collects, f.baseline) == (1, 1050)
     gc_.live = 10
     assert f.freeze() == (1060, False)
+    assert gc_.counted == 0
 
 
 def test_heap_freezer_waits_for_min_growth_on_a_small_heap():
@@ -1004,13 +1012,19 @@ def test_heap_freezer_waits_for_min_growth_on_a_small_heap():
     from moneymaker.monitor import HeapFreezer
 
     gc_ = FakeCollector()
-    f = HeapFreezer(min_growth=500, collector=gc_)
+    f = HeapFreezer(min_growth=500, collector=gc_, size=gc_.size)
     gc_.live = 100
     f.freeze()
     gc_.live = 300
     assert f.freeze() == (400, False)
     gc_.live = 300
     assert f.freeze() == (350, True)
+
+
+def test_resident_bytes_reads_the_process_size():
+    from moneymaker.monitor import resident_bytes
+
+    assert resident_bytes() > 1_000_000
 
 
 def test_rollover_refreshes_at_a_close_and_retries_until_the_successor_appears():

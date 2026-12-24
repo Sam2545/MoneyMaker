@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import os
 import signal
 import sqlite3
 import subprocess
@@ -159,31 +160,57 @@ class HeapFreezer:
 
     The pairs, markets and books a refresh builds live for hours; frozen objects are skipped by
     every later collection, which shortens the collector's pauses on the event loop. Garbage
-    still in a reference cycle when it is frozen is never collected, so once the frozen count
-    passes limit_ratio times the first count (and grew by at least min_growth), the next freeze
-    unfreezes, runs one full collection and freezes again, taking the new count as the base.
+    still in a reference cycle when it is frozen is never collected, so once the process's
+    resident memory passes limit_ratio times the first reading (and grew by at least
+    min_growth bytes), the next freeze unfreezes, runs one full collection and freezes again,
+    taking the new reading as the base.
+
+    Growth is read from the process's memory size, not gc.get_freeze_count(): that call walks
+    every frozen object while holding the interpreter (about 20 ms for 165,000 objects on the
+    server, longer for the live process), which stalled the event loop at every refresh.
+    gc.freeze() itself only links lists and costs nothing.
     """
 
     limit_ratio: float = 2.0
-    min_growth: int = 200_000
+    min_growth: int = 200 * 2**20
     baseline: int | None = None
     collector: Any = gc
+    size: Callable[[], int] | None = None
+
+    def rss(self) -> int:
+        """Returns the process's resident memory in bytes (peak where current is unknown)."""
+        if self.size is not None:
+            return self.size()
+        return resident_bytes()
 
     def freeze(self) -> tuple[int, bool]:
-        """Freezes the heap and returns the frozen count and whether it collected first."""
+        """Freezes the heap and returns the resident bytes and whether it collected first."""
         c = self.collector
         c.freeze()
-        count = c.get_freeze_count()
+        size = self.rss()
         if self.baseline is None:
-            self.baseline = count
-            return count, False
-        if count <= max(self.baseline * self.limit_ratio, self.baseline + self.min_growth):
-            return count, False
+            self.baseline = size
+            return size, False
+        if size <= max(self.baseline * self.limit_ratio, self.baseline + self.min_growth):
+            return size, False
         c.unfreeze()
         c.collect()
         c.freeze()
-        self.baseline = c.get_freeze_count()
+        self.baseline = self.rss()
         return self.baseline, True
+
+
+def resident_bytes() -> int:
+    """Returns this process's resident memory in bytes: /proc/self/statm on Linux, the peak
+    from getrusage elsewhere. Reading it takes microseconds."""
+    try:
+        pages = int(Path("/proc/self/statm").read_text().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak if sys.platform == "darwin" else peak * 1024
 
 
 def code_version() -> str | None:
@@ -2052,7 +2079,7 @@ async def run_monitor(
         timings.update(watch.laps)
         log.info("monitor.refresh_timing", **timings,
                  blocking_ms=round(sum(timings.get(k, 0.0) for k in REFRESH_BLOCKING), 1),
-                 frozen_objects=frozen, gc_swept=swept)
+                 rss_mb=round(frozen / 2**20), gc_swept=swept)
 
     try:
         while not stop.is_set() and (duration_s is None or loop.time() - started < duration_s):
