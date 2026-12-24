@@ -6,7 +6,7 @@ import itertools
 import json
 import time
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -783,13 +783,28 @@ class PolymarketUSClient:
         already applied. A duplicate or a late, older state from the slower connection is
         dropped, so the consumer sees each state once, from whichever connection had it first.
         One connection reconnecting leaves the shared books alone; they are invalidated only
-        while every connection is down. Connection i starts i * pm_ws_stagger_s seconds after
-        the first, so their handshakes and any later reconnects fall apart.
+        while every connection is down. Every connect, the first and each reconnect, takes the
+        next free slot at least pm_ws_stagger_s after the one before: connection i first
+        connects i * pm_ws_stagger_s after the first, and when PM drops several at once (its
+        servers restart with code 1001, often taking two sockets in the same second) the first
+        back reconnects after its backoff and the rest follow pm_ws_stagger_s apart, so their
+        handshakes, and the drops that follow them, never line up.
         """
         shared = {slug: OrderBook(self.venue, slug) for slug in venue_market_ids}
         up = [False] * copies
         queue: asyncio.Queue[Any] = asyncio.Queue()
         stagger = self.settings.pm_ws_stagger_s
+        loop = asyncio.get_running_loop()
+        next_slot = loop.time()
+
+        async def take_slot() -> None:
+            """Waits for the next connect slot, then holds the one after for the others."""
+            nonlocal next_slot
+            now = loop.time()
+            at = max(now, next_slot)
+            next_slot = at + stagger
+            if at > now:
+                await asyncio.sleep(at - now)
 
         def on_state(conn: int, is_up: bool) -> None:
             """Records a connection going up or down; invalidates when none is left."""
@@ -813,10 +828,9 @@ class PolymarketUSClient:
         async def pump(conn: int) -> None:
             """Applies one connection's newer states to the shared books and queues them."""
             try:
-                if conn:
-                    await asyncio.sleep(conn * stagger)
                 source = self._stream_ws(venue_market_ids, conn=conn,
-                                         on_state=lambda u: on_state(conn, u), skip=known)
+                                         on_state=lambda u: on_state(conn, u), skip=known,
+                                         before_connect=take_slot)
                 async with contextlib.aclosing(source) as stream:
                     async for book in stream:
                         out = shared.get(book.venue_market_id)
@@ -866,11 +880,13 @@ class PolymarketUSClient:
         self, venue_market_ids: Sequence[str], *, conn: int = 0,
         on_state: Callable[[bool], None] | None = None,
         skip: Callable[[str, str | None], bool] | None = None,
+        before_connect: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncIterator[OrderBook]:
         """Subscribes to market data and yields each book on every full snapshot.
         Reconnects with backoff on disconnect or heartbeat timeout. on_state hears True once
-        subscribed and False on each disconnect; conn only labels the log lines. A snapshot
-        skip(slug, transactTime) returns True for is passed over without being decoded.
+        subscribed and False on each disconnect; conn only labels the log lines. before_connect,
+        when given, is awaited before every connect (the redundant stream's connect slots). A
+        snapshot skip(slug, transactTime) returns True for is passed over without being decoded.
         """
         assert self.signer is not None
         books = {slug: OrderBook(self.venue, slug) for slug in venue_market_ids}
@@ -879,6 +895,8 @@ class PolymarketUSClient:
         loop = asyncio.get_running_loop()
         while True:
             try:
+                if before_connect is not None:
+                    await before_connect()
                 async with websockets.connect(
                     WS_URL,
                     ssl=ws_ssl_for(WS_URL),

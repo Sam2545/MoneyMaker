@@ -319,11 +319,17 @@ def scripted_client(stagger_s: float = 0.0, honor_skip: bool = True, connections
     client.signer = object()
     feeds: dict[int, asyncio.Queue] = {}
     started: dict[int, float] = {}
+    connects: dict[int, list[float]] = {}
+    client.connects = connects
 
-    async def fake_stream(ids, *, conn=0, on_state=None, skip=None):
-        """Yields one book per scripted (slug, transactTime, ask) and reports up/down."""
+    async def fake_stream(ids, *, conn=0, on_state=None, skip=None, before_connect=None):
+        """Yields one book per scripted (slug, transactTime, ask) and reports up/down; a
+        "drop" reconnects as the real stream does, taking a connect slot first."""
         feed = feeds.setdefault(conn, asyncio.Queue())
+        if before_connect is not None:
+            await before_connect()
         started[conn] = asyncio.get_running_loop().time()
+        connects.setdefault(conn, []).append(started[conn])
         books = {slug: OrderBook(parse_market(MARKET).venue, slug) for slug in ids}
         on_state(True)
         while True:
@@ -334,6 +340,13 @@ def scripted_client(stagger_s: float = 0.0, honor_skip: bool = True, connections
                 on_state(False)
                 continue
             if item == "up":
+                on_state(True)
+                continue
+            if item == "drop":
+                on_state(False)
+                if before_connect is not None:
+                    await before_connect()
+                connects[conn].append(asyncio.get_running_loop().time())
                 on_state(True)
                 continue
             slug, tt, ask = item
@@ -448,6 +461,26 @@ async def test_redundant_stream_staggers_connection_starts():
     await _wait_for(lambda: len(started) == 2)
     await _stop(reader, stream)
     assert started[1] - started[0] >= 0.045
+
+
+async def test_connections_dropped_together_reconnect_a_stagger_apart():
+    """PM restarting a server drops several sockets in the same instant; the first reconnects
+    at once and the others take later slots, pm_ws_stagger_s apart."""
+    import asyncio
+
+    client, feeds, started = scripted_client(stagger_s=0.05, connections=3)
+    stream = client._stream_redundant(["a"], 3)
+    reader = asyncio.create_task(anext(stream))
+    await _wait_for(lambda: len(started) == 3)
+    await asyncio.sleep(0.06)
+    for q in feeds.values():
+        q.put_nowait("drop")
+    await _wait_for(lambda: all(len(c) == 2 for c in client.connects.values()))
+    await _stop(reader, stream)
+    again = sorted(c[1] for c in client.connects.values())
+    assert again[1] - again[0] >= 0.045 and again[2] - again[1] >= 0.045
+    first = sorted(c[0] for c in client.connects.values())
+    assert first[1] - first[0] >= 0.045 and first[2] - first[1] >= 0.045
 
 
 async def test_stream_orderbooks_uses_the_configured_connection_count():

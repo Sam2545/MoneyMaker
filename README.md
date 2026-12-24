@@ -241,7 +241,11 @@ the heartbeat's `feed_breaches` counts breaches since start, and factor 0 turns 
 Feed-behind refusals, like stale-book ones, are left out of the refused expected total.
 
 The Polymarket US book feed is read over `PM_WS_CONNECTIONS` sockets (default 6), each opened
-`PM_WS_STAGGER_S` (default 3) seconds after the one before. Polymarket batches updates per
+`PM_WS_STAGGER_S` (default 3) seconds after the one before. Reconnects keep that spacing: every
+connect takes the next slot at least `PM_WS_STAGGER_S` after the last, so when Polymarket restarts
+a server and drops several sockets in the same second (code 1001, "server shutting down"; 35 drops
+over Dec 21-24, often two at once), the first reconnects after its backoff and the rest follow
+3 s apart instead of all reconnecting together. Polymarket batches updates per
 socket, so each socket misses some states the other gets, and each is first about half the
 time: in an 8-hour test the merged feed saw a state 11 ms sooner on average, and 50–90 ms
 sooner at the 90th–99th percentile. Every socket keeps its own books; the monitor gets one
