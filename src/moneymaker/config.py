@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # an early entry near close is the one most often left with one leg filled. 0 turns it off.
     paper_late_min_signal_age_s: float = 0.0
     paper_late_window_s: float = 300.0
+    # Paper and live: an edge older than its entry age but under the 1 c minimum is passed over
+    # without using up its episode, which trades once (if) it reaches the minimum.
+    paper_wait_min_edge: bool = False
     paper_max_book_age_s: float = 10.0
     paper_first_leg_limit: Literal["planned", "edge"] = "planned"
     # How far below break-even a second-leg retry may hedge, for paper, dry-run and live alike.
@@ -195,7 +198,10 @@ class Settings(BaseSettings):
     kalshi_ws_silence_s: float = 30.0
     feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
-    pm_ws_connections: int = 2
+    # Sockets on PM's book feed. Sockets land on PM backends that each sample the book on
+    # their own timing, so more sockets see newer states sooner (2026-12-24: 2 -> 6 cut the
+    # median wait for a new state ~20 ms, p99 ~30 ms; README).
+    pm_ws_connections: int = 6
     # The live process measures PM's private websocket against each order's HTTP reply on a
     # thread of its own (venues/polymarket_us/private_ws.py); it changes no trading.
     pm_private_ws_watch: bool = True

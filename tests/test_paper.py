@@ -568,3 +568,21 @@ async def test_the_pm_fill_delay_counts_a_move_pm_made_just_after_the_order_arri
         [(status, detail)] = db.execute("SELECT status, detail FROM paper_trades").fetchall()
         assert status == want, delay_s
         assert json.loads(detail)["pm_clock"]["contracts"] == ("0" if delay_s else "5")
+
+
+async def test_waiting_for_the_minimum_edge_keeps_the_episode_for_when_it_widens(tmp_path):
+    """With wait_min_edge, a 0.6 c edge past its entry age is passed over and the episode stays
+    unused; once it widens to 1.6 c the same episode trades. Without it, the thin edge is sent,
+    refused and the episode is spent."""
+    for wait, statuses in ((True, ["hedged"]), (False, ["refused"])):
+        books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.44", "0.60")}
+        t, db = trader(books, tmp_path)
+        t.wait_min_edge = wait
+        later = T0 + timedelta(seconds=3)
+        t.on_edge(pair(), live_edge(books), T0, later)
+        await t.drain()
+        books["pm"].replace([(D("0.45"), D(100))], [(D("0.60"), D(100))])
+        t.on_edge(pair(), live_edge(books), T0, later + timedelta(seconds=1))
+        await t.drain()
+        assert [s for (s,) in db.execute("SELECT status FROM paper_trades ORDER BY id")] \
+            == statuses, wait

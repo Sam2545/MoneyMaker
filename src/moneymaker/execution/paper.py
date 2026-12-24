@@ -412,7 +412,8 @@ class AutoTrader:
     """Turns live monitor edges into executor trades, once per opportunity episode.
 
     A pair trades when its episode has lasted its entry age (min_signal_age_s, or late_age_s
-    in the last late_window_s seconds before the pair settles), no trade is in flight on
+    in the last late_window_s seconds before the pair settles), with wait_min_edge its edge
+    is at least the minimum, no trade is in flight on
     either of its markets, and that episode has not traded yet; simulated fills do not consume
     the real book, so trading an episode again would count the same liquidity twice.
     """
@@ -446,6 +447,10 @@ class AutoTrader:
     checking: set[tuple | None] = field(default_factory=set)
     # The trade journal, when it can amend a row (clock corrections) and must be closed.
     writer: object | None = None
+    # Pass over an edge whose net per contract is below limits.min_edge_per_contract without
+    # using up its episode, so the episode can still trade if it widens; False sends it to
+    # the executor, which refuses it and the episode is spent (PAPER_WAIT_MIN_EDGE).
+    wait_min_edge: bool = False
 
     def book(self, venue: Venue, market_id: str) -> OrderBook | None:
         """Returns the live book of market_id on venue."""
@@ -476,6 +481,8 @@ class AutoTrader:
             return
         age = (now - started_at).total_seconds()
         if age < self.entry_age(pair, now):
+            return
+        if self.wait_min_edge and edge.net_per_contract < self.limits.min_edge_per_contract:
             return
         self.traded.add(episode)
         self.busy |= markets

@@ -1560,6 +1560,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                         max_start_delay_s=settings.paper_max_start_delay_ms / 1000 or None,
                         late_age_s=settings.paper_late_min_signal_age_s,
                         late_window_s=settings.paper_late_window_s,
+                        wait_min_edge=settings.paper_wait_min_edge,
                         mode=mode, trade_cap=settings.live_trade_cap,
                         notify=notify,
                         record=journal.record,
@@ -1737,10 +1738,12 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     trader.writer = journal
     if not shadow:
         trader.late_age_s = settings.paper_late_min_signal_age_s
+        trader.wait_min_edge = settings.paper_wait_min_edge
         trader.late_window_s = settings.paper_late_window_s
         if trader.late_age_s > 0:
             log.info("monitor.paper_schedule", early_age_s=limits.min_signal_age_s,
-                     late_age_s=trader.late_age_s, late_window_s=trader.late_window_s)
+                     late_age_s=trader.late_age_s, late_window_s=trader.late_window_s,
+                     wait_min_edge=trader.wait_min_edge)
     if shadow:
         main = monitor.on_edge
 
@@ -1917,6 +1920,7 @@ async def run_monitor(
         "paper_kalshi_latency_ms": settings.paper_kalshi_latency_ms,
         "paper_min_signal_age_s": settings.paper_min_signal_age_s,
         "paper_late_min_signal_age_s": settings.paper_late_min_signal_age_s,
+        "paper_wait_min_edge": settings.paper_wait_min_edge,
         "paper_late_window_s": settings.paper_late_window_s,
         "paper_shadow_min_signal_age_s": settings.paper_shadow_min_signal_age_s,
         "survival": {k: v for k, v in settings.model_dump().items() if k.startswith("survival_")},

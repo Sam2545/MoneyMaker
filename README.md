@@ -199,7 +199,10 @@ uv run moneymaker trades --paper --hours 24
 
 With `AUTO_TRADING=paper` (in the server's `.env`) the monitor hands every live edge
 to the executor once its episode has lasted `PAPER_MIN_SIGNAL_AGE_S` (default 2 s), at most once
-per episode and one trade at a time per market. Orders go to simulated venues that wait
+per episode and one trade at a time per market. With `PAPER_WAIT_MIN_EDGE=true` (paper and live)
+an edge past its entry age but under the 1 c minimum is passed over without using up its
+episode, which trades if it later reaches 1 c; otherwise it is sent, refused and the episode is
+spent (745 live refusals Dec 22-24). Orders go to simulated venues that wait
 `PAPER_PM_LATENCY_MS` (default 200) or `PAPER_KALSHI_LATENCY_MS` (default 100), the measured
 `test-order` medians rounded up to 50 ms, and then fill against the live book as it is at that moment,
 using at most half of each level, with fees from the same model as the monitor. Hand-approved
@@ -237,8 +240,8 @@ watched markets (a 15-minute rollover). Refusals read `pm feed settling: … ms 
 the heartbeat's `feed_breaches` counts breaches since start, and factor 0 turns the hold off.
 Feed-behind refusals, like stale-book ones, are left out of the refused expected total.
 
-The Polymarket US book feed is read over `PM_WS_CONNECTIONS` sockets (default 2), the second
-opened `PM_WS_STAGGER_S` (default 3) seconds after the first. Polymarket batches updates per
+The Polymarket US book feed is read over `PM_WS_CONNECTIONS` sockets (default 6), each opened
+`PM_WS_STAGGER_S` (default 3) seconds after the one before. Polymarket batches updates per
 socket, so each socket misses some states the other gets, and each is first about half the
 time: in an 8-hour test the merged feed saw a state 11 ms sooner on average, and 50–90 ms
 sooner at the 90th–99th percentile. Every socket keeps its own books; the monitor gets one
@@ -247,6 +250,11 @@ is newer than the one applied. Duplicates and late older states are dropped, so 
 and silence count each state once. One socket reconnecting leaves the shared books alone; they
 go unsynced only while every socket is down. The heartbeat logs `pm_ws_first` (states each
 socket delivered first, `A:n B:m`) and `pm_ws_dropped`. Set `PM_WS_CONNECTIONS=1` for one socket.
+On 2026-12-24 (two runs, 6 and 8 sockets, ~21k states) sockets fell into groups that each got a
+different ~57% of Polymarket's states, apparently separate backends. Time until a state at least
+as new as each one arrived, median / p99: 1 socket 112-117 / 238-259 ms, 2 sockets 94-98 /
+208-220, 4 sockets 78-85 / 186-202, 6 sockets 74-80 / 177-194, 8 sockets 76 / 188 (measured from
+the mini, so only the differences carry over). Hence 6; the duplicates cost little to drop.
 
 To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
 default). A second paper trader then gets every edge right after the first and enters at that

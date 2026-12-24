@@ -23,6 +23,7 @@ Nothing here moves money between accounts. The bot tells you when to.
 | 2026-12-24 | Added `HEDGE_RULE=cheaper` (default stays `fixed`, not deployed): Kalshi retries may hedge up to what selling the PM leg back would lose now, capped at `HEDGE_MAX_LOSS_CAP` (10¢), instead of a fixed 3¢. On the 4 live unwinds with recorded books (Dec 22-23), Kalshi had moved 6-12¢ before the second leg arrived; the rule would have hedged most of them, for about -$1.13 against -$1.35 unwound. It applies to paper too, so twins stay comparable. Each retry's allowance is journaled as `notes.leg2_N_allow`. |
 | - | Legs stay sequential, PM first (memory: legs-stay-sequential). |
 | - | Live entries follow the paper settings: `PAPER_MIN_SIGNAL_AGE_S` (0.04 s since Dec 21) with `PAPER_LATE_MIN_SIGNAL_AGE_S` (0.15 s) in the last `PAPER_LATE_WINDOW_S` (300 s). |
+| - | `PAPER_WAIT_MIN_EDGE` (paper and live, default off): an edge under the 1 c minimum no longer uses up its episode. With the calibrated replay (70 ms PM fill delay, Dec 17-24), 0.04 s waiting for 1 c with 0.15 s in the last 120 s makes $4.48/day against $3.69 for the current 0.05/0.15@120 (+$0.10 to +$1.51, 90%). |
 
 ## 2. Stages
 

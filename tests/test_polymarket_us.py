@@ -308,13 +308,14 @@ def test_ns_keeps_nanosecond_order():
     assert _ns(None) is None and _ns("garbage") is None
 
 
-def scripted_client(stagger_s: float = 0.0, honor_skip: bool = True):
+def scripted_client(stagger_s: float = 0.0, honor_skip: bool = True, connections: int = 2):
     """Returns a client whose _stream_ws reads books and up/down events from one queue per
     connection, and the dict of those queues. honor_skip False decodes every state, as the
     stream did before it skipped known ones; client.decoded counts the states decoded."""
     import asyncio
 
-    client = PolymarketUSClient(Settings(_env_file=None, pm_ws_stagger_s=stagger_s))
+    client = PolymarketUSClient(Settings(_env_file=None, pm_ws_stagger_s=stagger_s,
+                                         pm_ws_connections=connections))
     client.signer = object()
     feeds: dict[int, asyncio.Queue] = {}
     started: dict[int, float] = {}
@@ -453,10 +454,10 @@ async def test_stream_orderbooks_uses_the_configured_connection_count():
     """stream_orderbooks should read every market over pm_ws_connections connections."""
     import asyncio
 
-    client, feeds, _ = scripted_client()
+    client, feeds, _ = scripted_client(connections=3)
     stream = client.stream_orderbooks(["a", "b"])
     reader = asyncio.create_task(anext(stream))
-    await _wait_for(lambda: len(feeds) == 2)
+    await _wait_for(lambda: len(feeds) == 3)
     feeds[1].put_nowait(("b", "2026-12-18T14:00:01Z", "0.40"))
     book = await asyncio.wait_for(reader, 1)
     await stream.aclose()
