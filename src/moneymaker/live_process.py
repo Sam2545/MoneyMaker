@@ -587,6 +587,12 @@ async def run_live_process(
     monitor.expect_feeds(("kalshi", "pm"), datetime.now(UTC), FEED_START_GRACE_S)
     kalshi.start_keepalive()
     pm.start_keepalive()
+    order_watch = None
+    if settings.pm_private_ws_watch and pm.signer is not None:
+        from moneymaker.venues.polymarket_us.private_ws import PrivateOrderWatch
+
+        order_watch = PrivateOrderWatch(pm)
+        order_watch.start()
     trader_task = asyncio.create_task(trader.run(check_s=settings.live_reconcile_s))
     started = next_beat = loop.time()
     next_chores = started + 5.0
@@ -664,6 +670,8 @@ async def run_live_process(
         await streams.stop_all()
         monitor.tracker.close_all(datetime.now(UTC))
         await asyncio.to_thread(outbox.close)
+        if order_watch is not None:
+            order_watch.stop()
         if matcher is not None:
             await matcher.close()
         await kalshi.aclose()

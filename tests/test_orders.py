@@ -177,6 +177,9 @@ async def test_pm_ioc_ack_from_executions():
     ack = await client.place_order(req(P, Side.NO))
     assert (ack.order_id, ack.status, ack.filled, ack.fee) == ("p1", "filled", D(3), D("0.07"))
     assert ack.avg_price == 1 - (D("0.60") + 2 * D("0.62")) / 3
+    # The order's send and reply times are kept for the private websocket's measuring thread.
+    [(order_id, slug, sent, replied)] = client.order_times
+    assert (order_id, slug) == ("p1", ack.raw.get("marketSlug") or slug) and sent <= replied
     await client.aclose()
 
 

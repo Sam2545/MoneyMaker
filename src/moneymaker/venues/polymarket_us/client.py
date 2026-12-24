@@ -5,7 +5,7 @@ import contextlib
 import itertools
 import json
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -52,6 +52,7 @@ KEEPALIVE_PATH = "/v1/account/balances"
 
 ALLOWLIST = Allowlist("polymarket_us", [
     Endpoint("GET", "/v1/ws/markets"),
+    Endpoint("GET", "/v1/ws/private"),
     Endpoint("GET", "/v1/account/balances"),
     Endpoint("GET", "/v1/portfolio/positions"),
     Endpoint("GET", "/v1/portfolio/activities"),
@@ -470,6 +471,8 @@ class PolymarketUSClient:
         side; the keep-alive (start_keepalive) tracks and reads on that client only.
         """
         self.settings = settings or get_settings()
+        # (order id, slug, send ns, reply ns) of recent orders, for private_ws.py.
+        self.order_times: deque[tuple[str, str, int, int]] = deque(maxlen=200)
         timeout = self.settings.http_timeout_s
         self.keepalive = KeepAlive("polymarket_us", self._keepalive_read,
                                    self.settings.keepalive_s)
@@ -609,7 +612,11 @@ class PolymarketUSClient:
             raise OrderNotSent("polymarket_us: NO-side orders need PM_SHORT_PRICE_VERIFIED=true; "
                                "run `moneymaker probe-pm-short` first")
         path, body = self.order_request(req, price_value=price_value)
+        sent = time.time_ns()
         data = await self._send(path, body)
+        # Two clock reads and an append, for the private websocket's measuring thread
+        # (private_ws.py), which compares its order updates with this reply off this loop.
+        self.order_times.append((data.get("id") or "", req.market_id, sent, time.time_ns()))
         return parse_order_ack(req, data)
 
     def order_request(self, req: OrderRequest, *, price_value: Decimal | None = None

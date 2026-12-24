@@ -185,6 +185,9 @@ class Settings(BaseSettings):
     feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
     pm_ws_connections: int = 2
+    # The live process measures PM's private websocket against each order's HTTP reply on a
+    # thread of its own (venues/polymarket_us/private_ws.py); it changes no trading.
+    pm_private_ws_watch: bool = True
     pm_ws_stagger_s: float = 3.0
 
     @property
