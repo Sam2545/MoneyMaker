@@ -109,8 +109,8 @@ async def test_the_next_window_is_fetched_early_offered_before_its_open_and_trad
     w = NextWindow()
     close = datetime(2026, 12, 24, 1, tzinfo=UTC)
     assert w.wanted([prev], close - timedelta(seconds=90), 0.0) == []      # too early
-    assert w.wanted([prev], close - timedelta(seconds=50), 0.0) == [prev]
-    assert await w.fetch([prev], venues, venues, 0.0) == 1
+    assert w.wanted([prev], close - timedelta(seconds=50), 0.0) == [(prev, close)]
+    assert await w.fetch([(prev, close)], venues, venues, 0.0) == 1
     assert venues.asked == ["KXBTC15M-26DEC232015-15", "cpc-btc-updown-15m-2026-12-24-0100z"]
     assert w.wanted([prev], close - timedelta(seconds=40), 10.0) == []     # already have it
     nxt = w.pairs[(k.venue_market_id, p.venue_market_id)]
@@ -131,16 +131,16 @@ async def test_a_failed_or_refused_fetch_waits_before_trying_again():
     w = NextWindow()
     close = datetime(2026, 12, 24, 1, tzinfo=UTC)
     venues = Venues(None, None)
-    assert await w.fetch([prev], venues, venues, 0.0) == 0
+    assert await w.fetch([(prev, close)], venues, venues, 0.0) == 0
     assert w.wanted([prev], close - timedelta(seconds=30), 3.0) == []
-    assert w.wanted([prev], close - timedelta(seconds=30), 6.0) == [prev]
+    assert w.wanted([prev], close - timedelta(seconds=30), 6.0) == [(prev, close)]
 
 
 async def test_an_opened_next_window_whose_book_never_synced_is_resubscribed_once():
     prev = current_pair()
     k, p = next_markets()
     w = NextWindow()
-    await w.fetch([prev], Venues(k, p), Venues(k, p), 0.0)
+    await w.fetch([(prev, datetime(2026, 12, 24, 1, tzinfo=UTC))], Venues(k, p), Venues(k, p), 0.0)
     close = datetime(2026, 12, 24, 1, tzinfo=UTC)
     w.offer(close - timedelta(seconds=4))
     pm_book = OrderBook(Venue.POLYMARKET_US, p.venue_market_id)
@@ -149,3 +149,20 @@ async def test_an_opened_next_window_whose_book_never_synced_is_resubscribed_onc
     assert w.unsynced(books, close + timedelta(seconds=1)) == set()      # still in its grace
     assert w.unsynced(books, close + timedelta(seconds=4)) == {"kalshi"}
     assert w.unsynced(books, close + timedelta(seconds=5)) == set()      # once only
+
+
+async def test_after_kalshis_nightly_gap_the_first_window_follows_the_last_pair():
+    """Kalshi lists no 15-minute windows closing 3:15-5:00 AM ET: once nothing is watched, the
+    window opening at 10:00 UTC should be fetched from the last pair before the gap."""
+    from moneymaker.next_window import ids_at
+
+    prev = current_pair()  # closes 01:00 UTC
+    w = NextWindow()
+    w.wanted([prev], datetime(2026, 12, 24, 0, 50, tzinfo=UTC), 0.0)  # remembered
+    opens = datetime(2026, 12, 24, 3, tzinfo=UTC)
+    assert w.wanted([], opens - timedelta(minutes=5), 10.0) == []
+    assert w.wanted([], opens - timedelta(seconds=30), 10.0) == [(prev, opens)]
+    assert ids_at(*prev.key, opens) == ("KXBTC15M-26DEC232215-15",
+                                       "cpc-btc-updown-15m-2026-12-24-0300z", opens)
+    assert ids_at(*prev.key, opens + timedelta(minutes=7)) is None
+    assert w.wanted([], datetime(2026, 12, 24, 5, 30, tzinfo=UTC), 20.0) == []  # let go

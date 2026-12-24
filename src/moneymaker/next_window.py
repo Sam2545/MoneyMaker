@@ -34,6 +34,8 @@ SUBSCRIBE_LEAD_S = 5.0
 # A successor whose Kalshi or PM book has not synced this long after its open is resubscribed
 # once (a venue may not send a book for a market before it opens).
 SYNC_GRACE_S = 3.0
+# How long a series no longer watched is followed (Kalshi's nightly gap is 1 h 45 min).
+FOLLOW_GAP = timedelta(hours=4)
 MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 _KALSHI = re.compile(r"(?P<series>[A-Z0-9]+15M)-(?P<yy>\d{2})(?P<mon>[A-Z]{3})(?P<dd>\d{2})"
                      r"(?P<hh>\d{2})(?P<mi>\d{2})-(?P<mm>\d{2})")
@@ -74,19 +76,36 @@ def pm_slug(prefix: str, start: datetime) -> str:
 def next_ids(kalshi_id: str, pm_id: str) -> tuple[str, str, datetime] | None:
     """Returns the next window's (Kalshi ticker, PM slug, open time) after the pair kalshi_id /
     pm_id, or None when the names are not 15-minute ones or name different windows."""
+    close = kalshi_close(kalshi_id)
+    return None if close is None else ids_at(kalshi_id, pm_id, close)
+
+
+def ids_at(kalshi_id: str, pm_id: str, opens: datetime) -> tuple[str, str, datetime] | None:
+    """Returns the (Kalshi ticker, PM slug, open time) of the same series' window opening at
+    opens, a later quarter hour, or None when the names are not 15-minute ones of one window.
+    Kalshi lists no 15-minute windows closing 3:15-5:00 AM ET, so the first window after that
+    gap follows the last pair before it."""
     k, p = _KALSHI.fullmatch(kalshi_id), _PM.fullmatch(pm_id)
     close, start = kalshi_close(kalshi_id), pm_start(pm_id)
     if k is None or p is None or close is None or start is None or close - start != WINDOW:
         return None
-    return kalshi_ticker(k["series"], close + WINDOW), pm_slug(p["prefix"], close), close
+    if opens < close or (opens - close) % WINDOW:
+        return None
+    return kalshi_ticker(k["series"], opens + WINDOW), pm_slug(p["prefix"], opens), opens
+
+
+def next_open(wall: datetime) -> datetime:
+    """Returns the first quarter hour (UTC) after wall."""
+    base = wall.astimezone(UTC).replace(minute=wall.minute // 15 * 15, second=0, microsecond=0)
+    return base + WINDOW
 
 
 def successor(prev, k: Market | None, p: Market | None, opens: datetime):
     """Returns the pair following prev from the fetched markets k and p, or None with why.
 
-    Both must be the names next_ids gave, carry the same rules fingerprints as prev's markets
-    (the same template, only the dates and numbers differ), form the same template, and close
-    one window after prev's Kalshi market, and each be open or listed but not yet open
+    Both must be the names ids_at gives for the window opening at opens, carry the same rules
+    fingerprints as prev's markets (the same template, only the dates and numbers differ), form
+    the same template, close one window after opens, and each be open or listed but not yet open
     (upcoming). The pair keeps prev's approval and routing; its markets are marked open, as
     they will be when trades are allowed (from opens on).
     """
@@ -94,7 +113,7 @@ def successor(prev, k: Market | None, p: Market | None, opens: datetime):
 
     if k is None or p is None:
         return None, "not listed yet"
-    want = next_ids(prev.kalshi.venue_market_id, prev.pm.venue_market_id)
+    want = ids_at(prev.kalshi.venue_market_id, prev.pm.venue_market_id, opens)
     if want is None or (k.venue_market_id, p.venue_market_id) != want[:2]:
         return None, "unexpected market ids"
     if rules_fingerprint(k.rules) != rules_fingerprint(prev.kalshi.rules):
@@ -137,33 +156,44 @@ class NextWindow:
     tried: dict[tuple[str, str], float] = field(default_factory=dict)
     offered: set[tuple[str, str]] = field(default_factory=set)
     resynced: set[tuple[str, str]] = field(default_factory=set)
+    # The last watched pair of each series template, followed across Kalshi's nightly gap.
+    last: dict[str, object] = field(default_factory=dict)
 
     def wanted(self, watched, wall: datetime, now: float) -> list:
-        """Returns the watched pairs whose successor should be fetched now: closing within
-        prefetch_s, with 15-minute names, no successor yet and no attempt in retry_s."""
-        have = set(self.pairs)
-        out = []
+        """Returns (pair, opens) for each series whose next window should be fetched now: it
+        opens within prefetch_s, has 15-minute names, no prefetched pair yet and no attempt in
+        retry_s. A series no longer watched (Kalshi's nightly gap) follows its last pair."""
         for p in watched:
-            ids = next_ids(*p.key)
-            if ids is None or ids[:2] in have:
-                continue
-            close = ids[2]
-            if not 0 < (close - wall).total_seconds() <= self.prefetch_s:
+            self.last[p.template] = p
+        for t, p in list(self.last.items()):  # a series gone for good is let go
+            if p.closes_by(wall - FOLLOW_GAP):
+                del self.last[t]
+        watched_templates = {p.template for p in watched}
+        anchors = list(watched) + [p for t, p in self.last.items() if t not in watched_templates]
+        opens = next_open(wall)
+        if not 0 < (opens - wall).total_seconds() <= self.prefetch_s:
+            return []
+        have = set(self.pairs)
+        out, seen = [], set()
+        for p in anchors:
+            ids = ids_at(*p.key, opens)
+            if ids is None or ids[:2] in have or p.template in seen:
                 continue
             if now - self.tried.get(p.key, float("-inf")) < self.retry_s:
                 continue
-            out.append(p)
+            seen.add(p.template)
+            out.append((p, opens))
         return out
 
     async def fetch(self, prevs, kalshi, pm, now: float) -> int:
-        """Fetches the successors of prevs (one request per market) and keeps the ones that
-        check out; returns how many were added."""
+        """Fetches the windows (prev, opens) from wanted (one request per market) and keeps
+        the ones that check out; returns how many were added."""
         import asyncio
 
         added = 0
-        for prev in prevs:
+        for prev, opens in prevs:
             self.tried[prev.key] = now
-            ids = next_ids(*prev.key)
+            ids = ids_at(*prev.key, opens)
             if ids is None:
                 continue
             k_id, p_id, opens = ids
