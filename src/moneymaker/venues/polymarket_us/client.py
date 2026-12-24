@@ -591,7 +591,8 @@ class PolymarketUSClient:
                 err = resp.text[:500]
             raise OrderRejected(f"polymarket_us: {resp.status_code} {err}",
                                 status=resp.status_code, body=err)
-        return resp.json() if resp.content else {}
+        # orjson parses the reply several times faster than the stdlib (resp.json()).
+        return orjson.loads(resp.content) if resp.content else {}
 
     async def place_order(
         self, req: OrderRequest, *, price_value: Decimal | None = None
@@ -710,6 +711,12 @@ class PolymarketUSClient:
                 break
             offset += PAGE_SIZE
         return out[:limit] if limit is not None else out
+
+    async def get_market(self, slug: str) -> Market | None:
+        """Returns one market by slug from the public gateway, or None."""
+        data = await self._get("/v1/markets", {"slug": slug})
+        found = [m for m in data.get("markets") or [] if m.get("slug") == slug]
+        return parse_market(found[0]) if found else None
 
     async def get_orderbook(self, venue_market_id: str) -> OrderBook:
         """Returns a REST snapshot of a market's book."""

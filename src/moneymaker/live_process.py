@@ -77,6 +77,7 @@ from moneymaker.monitor import (
     feed_limits,
     touch_heartbeat,
 )
+from moneymaker.next_window import NextWindow, merge
 from moneymaker.venues.kalshi.client import KalshiClient
 from moneymaker.venues.polymarket_us.client import PolymarketUSClient
 
@@ -506,6 +507,15 @@ async def run_live_process(
     watch = PairWatch()
     matcher = MatcherThread(settings, scope, include) if match else None
     rollover = Rollover()
+    upcoming = NextWindow()
+    trade_edge = monitor.on_edge
+
+    def open_edge(pair, edge, started_at, now) -> None:
+        """Passes an edge on unless its pair is a prefetched next window not open yet."""
+        if upcoming.ready(pair, now) and trade_edge is not None:
+            trade_edge(pair, edge, started_at, now)
+
+    monitor.on_edge = open_edge
 
     async def refresh_pairs() -> None:
         """Rereads the pairs on a worker thread and resubscribes the streams if they changed."""
@@ -516,14 +526,19 @@ async def run_live_process(
         except Exception as exc:
             log.warning("live_process.pairs_failed", error=repr(exc)[:300])
             return
+        pairs = [p for p in merge(pairs, upcoming.offer(now)) if not p.closes_by(now)]
         keys = tuple(p.key for p in pairs)
         if keys == watch.keys:
             return
         await quiet_moment()
         k_ids, p_ids = monitor.set_pairs(pairs)
         watch.keys = keys
+        # A market set that only shrank keeps its streams: dropping a closed window's
+        # market at the open would otherwise restart the feed of the window just opened (its
+        # books were subscribed before the open). The next real change resubscribes exactly.
         restarted = [v for v, ids in (("kalshi", k_ids), ("pm", p_ids))
-                     if await streams.set(v, ids)]
+                     if not (ids and ids <= streams.ids.get(v, frozenset()))
+                     and await streams.set(v, ids)]
         log.info("live_process.pairs", pairs=len(pairs), resubscribed=restarted,
                  keys=[f"{k} / {p}" for k, p in keys])
         await quiet_moment()
@@ -541,6 +556,22 @@ async def run_live_process(
         log.info("live_process.matched", pairs=len(run.pairs), new=run.new_auto,
                  elapsed_s=round(run.elapsed_s, 1), full=run.full_fetch)
         await refresh_pairs()
+
+    async def prefetch(prevs) -> None:
+        """Fetches the next window's pairs ahead of the rollover (next_window.py)."""
+        try:
+            await upcoming.fetch(prevs, kalshi, pm, loop.time())
+        except Exception as exc:
+            log.warning("live_process.prefetch_failed", error=repr(exc)[:300])
+
+    async def resync(venues: set[str]) -> None:
+        """Restarts a venue's book stream once when an opened next-window book never synced."""
+        await quiet_moment()
+        for venue in sorted(venues):
+            ids = streams.ids.pop(venue, None)
+            if ids:
+                await streams.set(venue, set(ids))
+        log.info("live_process.next_window_resync", venues=sorted(venues))
 
     async def chores() -> None:
         """Rereads dry-run's virtual cash and order delays, off the event loop."""
@@ -564,11 +595,23 @@ async def run_live_process(
     pairs_task: asyncio.Task | None = None
     housekeeping: asyncio.Task | None = None
     matching: asyncio.Task | None = None
+    fetching: asyncio.Task | None = None
+    syncing: asyncio.Task | None = None
     try:
         while not stop.is_set() and (duration_s is None or loop.time() - started < duration_s):
             now = loop.time()
             wall = datetime.now(UTC)
             pairs = list(monitor.pairs.values())
+            if fetching is None or fetching.done():
+                wanted = upcoming.wanted(pairs, wall, now)
+                if wanted:
+                    fetching = asyncio.create_task(prefetch(wanted))
+            if upcoming.due_to_offer(wall):
+                watch.last_at = float("-inf")
+            if syncing is None or syncing.done():
+                stale = upcoming.unsynced(monitor.books, wall)
+                if stale:
+                    syncing = asyncio.create_task(resync(stale))
             if (pairs_task is None or pairs_task.done()) and watch.due(pairs, wall, now):
                 pairs_task = asyncio.create_task(refresh_pairs())
             if matcher is not None and (matching is None or matching.done()):
@@ -610,7 +653,8 @@ async def run_live_process(
             await asyncio.sleep(TICK_S)
     finally:
         log.info("live_process.stopping", in_flight=len(trader.tasks))
-        for task in (pairs_task, housekeeping, matching, trader_task, probe_task):
+        for task in (pairs_task, housekeeping, matching, fetching, syncing, trader_task,
+                     probe_task):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):

@@ -453,7 +453,8 @@ class KalshiClient:
             body = _json_or_text(resp)
             raise OrderRejected(f"kalshi: {resp.status_code} {body}", status=resp.status_code,
                                 body=body)
-        return resp.json() if resp.content else {}
+        # orjson parses the reply several times faster than the stdlib (resp.json()).
+        return orjson.loads(resp.content) if resp.content else {}
 
     async def place_order(self, req: OrderRequest) -> OrderAck:
         """Places a limit order and returns the venue's immediate answer."""
