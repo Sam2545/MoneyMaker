@@ -36,6 +36,7 @@ from typing import Any
 
 import structlog
 
+from moneymaker.execution.gate import GATE
 from moneymaker.models import Venue
 
 log = structlog.get_logger(__name__)
@@ -90,6 +91,8 @@ class FileWriter:
             with self.wake:
                 while not self.pending:
                     self.wake.wait()
+            GATE.wait("files")  # no writes while a trade is in flight; takes the latest after
+            with self.wake:
                 batch, self.pending = self.pending, {}
             for path, value in batch.items():
                 with contextlib.suppress(OSError):
@@ -158,6 +161,7 @@ class Outbox:
                 row = self.queue.get()
                 if row is None:
                     return
+                GATE.wait("outbox")  # alerts are inserted once the trade is done
                 try:
                     self._insert(db, row)
                 except Exception as exc:

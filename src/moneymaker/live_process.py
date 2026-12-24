@@ -47,6 +47,7 @@ from moneymaker.execution.bridge import (
     write_check,
     write_json,
 )
+from moneymaker.execution.gate import GATE
 from moneymaker.execution.live import (
     LiveTrader,
     no_fill_message,
@@ -177,6 +178,8 @@ class MatcherThread:
     async def _run(self):
         from moneymaker.matching.templates import TemplateMatcher
 
+        GATE.wait("matcher")  # a pass never starts while a trade is in flight
+
         if self.matcher is None:
             self.store = MatchStore(self.settings.match_db_path)
             self.kalshi = KalshiClient(self.settings)
@@ -240,6 +243,15 @@ class ProcessTrader(LiveTrader):
     desk: DeskWatch | None = None
     began: datetime = field(default_factory=lambda: datetime.now(UTC))
     started: int = 0
+
+    def on_edge(self, pair, edge, started_at, now) -> None:
+        """LiveTrader.on_edge, closing the trade gate (execution/gate.py) for each trade it
+        starts until that trade's task ends, so no background thread starts work meanwhile."""
+        before = set(self.tasks)
+        super().on_edge(pair, edge, started_at, now)
+        for task in self.tasks - before:
+            GATE.close()
+            task.add_done_callback(lambda _t: GATE.open())
 
     async def _trade(self, *args, **kwargs) -> None:
         """Counts each trade as it starts, for the desk's position checks."""
@@ -645,6 +657,7 @@ async def run_live_process(
                          updates=monitor.updates - last_updates, skipped=monitor.skipped,
                          feed_stale=",".join(sorted(monitor.stale)) or None,
                          stop=trader.stop_reason(wall), in_flight=len(trader.tasks),
+                         **GATE.stats(),
                          loop_lag_ms_max=round(probe.max_ms, 1),
                          loop_lag_ms_p99=probe.p99(), loop_lag_ms_p999=probe.quantile(0.999),
                          desk_silent_s=round((wall - trader.desk.seen()).total_seconds()),

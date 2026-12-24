@@ -26,6 +26,7 @@ from typing import Any
 import structlog
 import websockets
 
+from moneymaker.execution.gate import GATE
 from moneymaker.venues.tls import ws_ssl_for
 
 log = structlog.get_logger(__name__)
@@ -132,12 +133,9 @@ class PrivateOrderWatch:
                     log.info("pm_ws.subscribed")
                     delay = 1.0
                     async for raw in ws:
-                        at = time.time_ns()
-                        text = raw if isinstance(raw, str) else raw.decode(errors="replace")
-                        self.messages.append((at, text))
-                        if self.samples < SAMPLE_MESSAGES:
-                            self.samples += 1
-                            log.info("pm_ws.sample", message=text[:600])
+                        # Only the arrival time and the raw message here: decoding, logging
+                        # and comparing wait for the trade gate (compare).
+                        self.messages.append((time.time_ns(), raw))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -148,6 +146,7 @@ class PrivateOrderWatch:
     async def _compare_forever(self) -> None:
         while True:
             await asyncio.sleep(COMPARE_EVERY_S)
+            GATE.wait("pm_ws")
             try:
                 self.compare(time.time_ns())
             except Exception as exc:
@@ -156,7 +155,11 @@ class PrivateOrderWatch:
     def compare(self, now: int) -> None:
         """Logs a pm_ws.compare line for each order whose reply is COMPARE_AFTER_S old and not
         yet reported, then forgets messages older than KEEP_S."""
-        messages = list(self.messages)
+        messages = [(at, raw if isinstance(raw, str) else raw.decode(errors="replace"))
+                    for at, raw in list(self.messages)]
+        for _, text in messages[:SAMPLE_MESSAGES - self.samples]:
+            self.samples += 1
+            log.info("pm_ws.sample", message=text[:600])
         for order in list(self.client.order_times):
             order_id, _, _, replied = order
             if not order_id or order_id in self.reported:

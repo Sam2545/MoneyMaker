@@ -373,3 +373,25 @@ def test_the_file_writer_writes_the_latest_value_off_the_calling_thread(tmp_path
     w.flush()
     assert read_json(path) == {"n": 49}
     assert w.thread.name == "live-files" and w.thread is not threading.current_thread()
+
+
+async def test_a_live_trade_closes_the_trade_gate_until_its_task_ends(tmp_path):
+    """While the live process's trade runs, background threads must find the gate closed."""
+    from moneymaker.execution.gate import GATE
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, _, _ = process_trader(books, tmp_path)
+    seen = []
+    real = t.executor.execute
+
+    async def execute(*a, **k):
+        seen.append(GATE.is_open())
+        return await real(*a, **k)
+
+    t.executor.execute = execute
+    assert GATE.is_open()
+    t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=1))
+    assert not GATE.is_open()
+    await t.drain()
+    await asyncio.sleep(0)
+    assert seen == [False] and GATE.is_open() and GATE.in_flight == 0
