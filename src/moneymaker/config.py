@@ -125,6 +125,9 @@ class Settings(BaseSettings):
     # had it when the order arrived (by PM's timestamps, counting updates published late); a
     # trade the check would not have filled is journaled as a no fill. 0 turns it off.
     paper_pm_clock_check_s: float = 2.0
+    # The PM clock check reads each first leg this long after it reached PM (the replay's
+    # calibrated PM fill delay, `moneymaker research-calibrate`); 0 reads it at arrival.
+    paper_pm_fill_delay_ms: float = 0.0
     # Paper trades are refused while a venue's newest message was read more than this long
     # after the exchange stamped it (0 turns a check off). Typical p95: Kalshi 60-75 ms;
     # Polymarket 120 ms on the server, about 310 ms on the mini.

@@ -31,7 +31,7 @@ APPEND_TABLES = (
     "pair_marks",
     "episode_recordings", "opportunities", "episode_paths", "paper_trades",
     "paper_trades_shadow", "latency_probes", "monitor_heartbeats", "survival_fits",
-    "survival_predictions",
+    "survival_predictions", "trades",
 )
 # Rows change after insert and carry updated_at.
 SINCE_TABLES = ("matches", "markets")

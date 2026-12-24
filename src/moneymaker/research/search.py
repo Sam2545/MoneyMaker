@@ -73,6 +73,7 @@ class SearchConfig:
     seed: int = 1
     latency: str = "probe"
     feed_gate: bool = True
+    pm_fill_delay_ms: float = 0.0     # calibrate.py's competition delay on each PM fill
 
 
 @dataclass
@@ -263,7 +264,8 @@ def search(db: sqlite3.Connection, since: str, until: str, cfg: SearchConfig,
     episodes = load_episodes(db, since, until)
     gate = feedgate.build(episodes, feedgate.GateLimits.from_settings()) if cfg.feed_gate else None
     lag_pm, lag_k = tape_lags(episodes, 0.5, gate)
-    run_config = RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k, max(ages), cfg.seed, gate)
+    run_config = RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k, max(ages), cfg.seed, gate,
+                           pm_fill_delay_s=cfg.pm_fill_delay_ms / 1000)
     lat = Latencies(LatencyModel.parse(cfg.latency), ProbeRuns.load(db), ts(since), ts(until))
     m = profit_matrix(episodes, ages, lat.draw, run_config, exec_params or ExecParams(),
                       cfg.include_late)
@@ -334,7 +336,7 @@ def summary_lines(r: SearchResult) -> list[str]:
     gate = "" if r.config.feed_gate else ", feed gate off"
     lines = [f"entry-age search {r.since[:16]} to {r.until[:16]} UTC, recorder on {r.hours:.1f} h "
              f"({late} last 3 min; latency {r.config.latency}, PM fill lag "
-             f"{r.lag_pm_s * 1000:.0f} ms{gate})",
+             f"{r.lag_pm_s * 1000:.0f} ms, PM fill delay {r.config.pm_fill_delay_ms:.0f} ms{gate})",
              f"{'age':>5} {'trades':>7} {'1-sided':>7} {'$/day':>7}  {'90% range':>17}  "
              f"{'vs current (90%)':>19}"]
     star = r.a_star

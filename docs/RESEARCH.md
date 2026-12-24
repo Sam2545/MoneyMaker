@@ -131,6 +131,26 @@ tape, `exchange` called fill/no-fill right on 9 and `lagged` on 7, and over Dec 
 profit from $12.14 to $8.24 a day. It still cannot see races lost to other traders in the same few ms,
 so it remains optimistic. Kalshi legs fill as `lagged`.
 
+**PM fill delay** (`research/calibrate.py`, `moneymaker research-calibrate`, first step of
+`research-nightly` after the pull). Live PM legs fill far less than `exchange` predicts: of the 196 live
+attempts of Dec 22-24 with a tape, 9 filled, and `exchange` at each attempt's own send-to-book time
+predicted 56. Faster traders take a stale quote inside PM's ~100 ms feed batches before our order
+reaches it. The fix is one number: the order meets PM's book `pm_fill_delay` after it arrived. The
+calibration replays every live buy with a book time and a tape at 0-200 ms in 10 ms steps, counting
+mid-window and last-3-minute entries apart, and keeps the smallest delay whose predicted fills live
+cannot reject in either (within 1.645 Poisson standard deviations). The live `trades` table is pulled for
+this. Dec 22-24: **70 ms**, predicting 5 mid-window fills (live 2) and 9 late (live 7), against 33 and 23
+at 0 ms. Past ~70 ms the curve is flat. It fixes the totals, not which attempts fill: the 2 mid-window
+live fills are not among the predicted ones at any delay. `replay`, `research-search` and
+`research-stress` use the newest calibration by default (`--pm-fill-delay calibrated`, or a number of
+ms; 0 when none is stored), and their summaries print it. Paper's PM clock check takes the same delay
+from `PAPER_PM_FILL_DELAY_MS` (default 0, set by hand).
+
+With 70 ms, Dec 17-24 at probe latency: the current rule (0.05 s, 0.15 s in the last 2 min) makes
+$3.69/day instead of $11.33, `sched 0.02/0.15@120` drops from $21.56 to $3.09, fixed 0.02 s from
+$56.30 to $0.17, and late-only entries lose. Best: 0.04 s waiting for a 1 c edge, 0.15 s in the last
+2 min, $4.48/day (+$0.10 to +$1.51 over current, 90%).
+
 `--max-pm-book-ms N` refuses entries while the PM book is older than N ms on PM's clock (outcome
 `pm_stale`). Tested 2026-12-22 at 60-200 ms: every setting earned less than no gate (80 ms: $1.56 a day
 against $8.24), because a quiet PM book looks as old as a late one and no-fills cost nothing, so the
@@ -416,11 +436,12 @@ src/moneymaker/research/
 | `moneymaker replay --strategy fixed_age --age 0.05 [--days 7] [--latency probe\|p90\|70,15] [--fill-model exchange\|lagged\|paper] [--max-pm-book-ms N]` | one replay run, printed summary, stored in `replay_runs` / `replay_results` (built; see `--help` for the price and size options) |
 | `moneymaker research-features [--days N]` | build or extend `feature_rows` |
 | `moneymaker research-survival [--days 7]` | Kaplan-Meier curves per stratum of the 15-minute up/down series (built) |
-| `moneymaker research-search [--days 7]` | grid search and support (built) |
+| `moneymaker research-calibrate [--days 7] [--no-save]` | fits the PM fill delay on live attempts, stored in `calibration_runs` (built) |
+| `moneymaker research-search [--days 7] [--pm-fill-delay calibrated\|MS]` | grid search and support (built) |
 | `moneymaker research-stress [--age A]` | stress table for the current age and a* (built) |
 | `moneymaker research-report [--send]` | HTML report, optional ntfy |
 | `moneymaker research-report [--notify]` | the HTML report from the newest stored runs; `--notify` sends the headline (built) |
-| `moneymaker research-nightly` | pull, then features, search, stress and report, in order (today: pull, survival, search, stress, report with headline) |
+| `moneymaker research-nightly` | pull, then features, search, stress and report, in order (today: pull, calibrate, survival, search, stress, report with headline) |
 
 The launchd job `com.moneymaker.research` runs `research-nightly` at 07:00 Pacific.
 `scripts/install_launchd.sh {install|uninstall|status|render DIR}` manages it; it is the only job the

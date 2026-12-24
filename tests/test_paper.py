@@ -542,3 +542,29 @@ def test_the_background_journal_amends_a_row_after_its_insert(tmp_path):
         "SELECT status, reason, locked_net, detail FROM paper_trades").fetchall()
     assert (status, reason, net) == ("no_fill", "PM clock: best 0.70", 0.0)
     assert '"pm_clock": {"x": 1}' in detail
+
+
+async def test_the_pm_fill_delay_counts_a_move_pm_made_just_after_the_order_arrived(tmp_path):
+    """With a 200 ms fill delay the check reads PM's book 200 ms after the order arrived, so a
+    move PM stamped 100 ms after arrival (a faster trader taking the quote) makes it a no fill;
+    without the delay the same move is too late to matter."""
+    import asyncio
+    import json
+
+    for delay_s, want in ((0.2, "no_fill"), (0.0, "hedged")):
+        books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+        books["pm"].exchange_ts = datetime.now(UTC) - timedelta(milliseconds=30)
+        (tmp_path / str(delay_s)).mkdir()
+        t, db, clock = clocked(books, tmp_path / str(delay_s))
+        clock.fill_delay_s = delay_s
+        t.on_edge(pair(), live_edge(books), T0, T0 + timedelta(seconds=3))
+        await asyncio.gather(*list(t.tasks))
+        [check] = clock.pending["pm"]
+        arrived = check.target - timedelta(seconds=delay_s)
+        books["pm"].replace([(D("0.30"), D(100))], [(D("0.31"), D(100))],
+                            exchange_ts=arrived + timedelta(milliseconds=100))
+        clock.observe(books["pm"])
+        await t.drain()
+        [(status, detail)] = db.execute("SELECT status, detail FROM paper_trades").fetchall()
+        assert status == want, delay_s
+        assert json.loads(detail)["pm_clock"]["contracts"] == ("0" if delay_s else "5")

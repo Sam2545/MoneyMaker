@@ -338,6 +338,10 @@ class Timing:
     lag_pm_s: float
     lag_k_s: float
     model: str = "lagged"
+    # How much later than its arrival the PM order effectively meets the book: faster traders
+    # take a stale quote before we reach it, so live fills far less than the tape shows at
+    # arrival. Fitted on live attempts (research/calibrate.py); 0 reads the book at arrival.
+    pm_fill_delay_s: float = 0.0
 
     def read_after_send(self, venue: str) -> float:
         """Returns how long after sending an order the book it fills against is read."""
@@ -438,10 +442,10 @@ def simulate(ep: Episode, s: State, edge: PairEdge, params: ExecParams, timing: 
     limit = round(limit + params.leg1_extra, 6)
     out.pm_limit = limit
     if timing.model == "exchange":
-        arrive = s.t + timing.pm_s / 2
+        arrive = s.t + timing.pm_s / 2 + timing.pm_fill_delay_s
         b = "beyond" if arrive > ep.until + EPS else tape.pm_at_exchange(arrive)
     else:
-        b = book(s.t + timing.read_after_send("pm"))
+        b = book(s.t + timing.read_after_send("pm") + timing.pm_fill_delay_s)
     if b == "beyond":
         return replace(out, outcome="unknown")
     t = s.t + timing.pm_s
@@ -564,6 +568,8 @@ class RunConfig:
     # Refuse an entry while the PM book is older than this on PM's clock (receive time minus
     # its exchange time), then try again on the next state; None turns the gate off.
     max_pm_book_ms: float | None = None
+    # Timing.pm_fill_delay_s for every trade of the run (the calibrated competition delay).
+    pm_fill_delay_s: float = 0.0
 
 
 @dataclass
@@ -621,7 +627,8 @@ def replay_episode(ep: Episode, strategy: Strategy, draw: Callable[[float], tupl
                 params = None
             if params is not None:
                 pm_s, k_s = draw(s.t)
-                timing = Timing(pm_s, k_s, config.lag_pm_s, config.lag_k_s, config.fill_model)
+                timing = Timing(pm_s, k_s, config.lag_pm_s, config.lag_k_s, config.fill_model,
+                                config.pm_fill_delay_s)
                 result = simulate(ep, s, edge, params, timing)
                 return EpisodeResult(ep, True, result.outcome, state, timing, result)
         i += 1

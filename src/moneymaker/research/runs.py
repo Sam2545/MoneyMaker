@@ -101,14 +101,17 @@ def tape_lags(episodes: list[Episode], q: float, gate=None) -> tuple[float, floa
 def replay_window(db: sqlite3.Connection, strategy, *, since: str, until: str,
                   latency: LatencyModel, fill_model: str = DEFAULT_FILL_MODEL, lag_q: float = 0.5,
                   max_age: float = 1.0, seed: int = 1, check: bool = True,
-                  feed_gate: bool = True, max_pm_book_ms: float | None = None) -> ReplayRun:
+                  feed_gate: bool = True, max_pm_book_ms: float | None = None,
+                  pm_fill_delay_ms: float = 0.0) -> ReplayRun:
     """Loads the window's episodes, replays them under strategy and checks against paper.
     feed_gate refuses entries while the live trader would count a feed as behind;
-    max_pm_book_ms refuses them while the PM book is older than that on PM's clock."""
+    max_pm_book_ms refuses them while the PM book is older than that on PM's clock;
+    pm_fill_delay_ms reads each PM fill that much after the order arrived (calibrate.py)."""
     episodes = load_episodes(db, since, until)
     gate = feedgate.build(episodes, feedgate.GateLimits.from_settings()) if feed_gate else None
     lag_pm, lag_k = tape_lags(episodes, lag_q, gate)
-    config = RunConfig(fill_model, lag_pm, lag_k, max_age, seed, gate, max_pm_book_ms)
+    config = RunConfig(fill_model, lag_pm, lag_k, max_age, seed, gate, max_pm_book_ms,
+                       pm_fill_delay_ms / 1000)
     lat = Latencies(latency, ProbeRuns.load(db), ts(since), ts(until))
     results = run(episodes, strategy, lat.draw, config)
     return ReplayRun(results, paper_check(db, episodes, since, until) if check else None,
@@ -146,12 +149,18 @@ def totals(results: list[EpisodeResult], *, skip_late: bool = False) -> dict:
     return out
 
 
+def fill_label(c: RunConfig) -> str:
+    """Returns the run's fill model with its PM fill delay, e.g. "exchange+80ms"."""
+    ms = c.pm_fill_delay_s * 1000
+    return f"{c.fill_model}+{ms:.0f}ms" if ms > 0 else c.fill_model
+
+
 def summary_lines(rr: ReplayRun, strategy) -> list[str]:
     """Returns the printed summary of a run."""
     c = rr.config
     lines = [f"replay {strategy.name} {json.dumps(strategy.params())}",
              f"window {rr.since[:16]} to {rr.until[:16]} UTC, recorder on {rr.hours:.1f} h; "
-             f"latency {rr.latency.label()}, fill {c.fill_model} (feed lag PM "
+             f"latency {rr.latency.label()}, fill {fill_label(c)} (feed lag PM "
              f"{c.lag_pm_s * 1000:.0f} / Kalshi {c.lag_k_s * 1000:.0f} ms)"
              + (f", PM book gate {c.max_pm_book_ms:.0f} ms" if c.max_pm_book_ms is not None
                 else "")]
@@ -199,7 +208,7 @@ def save(db: sqlite3.Connection, rr: ReplayRun, strategy) -> int:
         "dataset_cutoff, episodes, summary, paper_check, status) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (datetime.now(UTC).isoformat(), strategy.name, json.dumps(strategy.params()),
-         rr.latency.label(), c.fill_model, c.lag_pm_s * 1000, c.lag_k_s * 1000, c.max_age,
+         rr.latency.label(), fill_label(c), c.lag_pm_s * 1000, c.lag_k_s * 1000, c.max_age,
          c.seed, rr.since, rr.until, rr.hours, code_version(), cutoff, len(rr.results),
          json.dumps(totals(rr.results)), json.dumps(check), status)).lastrowid
     linked = rr.check.paper_trade_by_episode() if rr.check else {}

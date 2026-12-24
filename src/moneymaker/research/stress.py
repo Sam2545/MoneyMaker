@@ -144,12 +144,14 @@ class StressResult:
     ages: dict[str, EntrySpec]
     table: dict[str, dict[str, dict]]
     extras: dict[str, dict]
+    pm_fill_delay_ms: float = 0.0
 
 
 def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, EntrySpec],
-           seed: int = 1) -> StressResult:
+           seed: int = 1, pm_fill_delay_ms: float = 0.0) -> StressResult:
     """Runs every scenario for each named entry: a fixed age (e.g. current and a*) or an
-    age schedule."""
+    age schedule, with every PM fill read pm_fill_delay_ms after the order arrived."""
+    delay = pm_fill_delay_ms / 1000
     episodes = load_episodes(db, since, until)
     probes = ProbeRuns.load(db)
     hours = recorded_hours(db, since, until)
@@ -172,7 +174,7 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, Entry
             results = run(eps, entry_strategy(age, params), lat.draw,
                           RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k,
                                     max(entry_max_age(age), 1.0), seed,
-                                    gate if sc.feed_gate else None))
+                                    gate if sc.feed_gate else None, pm_fill_delay_s=delay))
             table[label][sc.name] = scenario_row(results, hours)
             if sc is SCENARIOS[0]:
                 extras[label] = {**worst_periods(results), "peak_capital": peak_capital(results)}
@@ -185,11 +187,11 @@ def stress(db: sqlite3.Connection, since: str, until: str, ages: dict[str, Entry
             results = run(episodes, entry_strategy(age), lat.draw,
                           RunConfig(DEFAULT_FILL_MODEL, lag_pm, lag_k,
                                     max(entry_max_age(age), 1.0), seed,
-                                    gate), cache)
+                                    gate, pm_fill_delay_s=delay), cache)
             if scenario_row(results, hours)["per_day"] > 0:
                 breakeven = pm_ms
         extras.setdefault(label, {})["breakeven_pm_ms"] = breakeven
-    return StressResult(since, until, hours, ages, table, extras)
+    return StressResult(since, until, hours, ages, table, extras, pm_fill_delay_ms)
 
 
 def save(db: sqlite3.Connection, r: StressResult) -> int:
@@ -200,7 +202,8 @@ def save(db: sqlite3.Connection, r: StressResult) -> int:
         "VALUES (?, ?, ?, ?, ?, ?)",
         (datetime.now(UTC).isoformat(), r.since, r.until, r.hours,
          json.dumps({k: entry_record(v) for k, v in r.ages.items()}),
-         json.dumps({"table": r.table, "extras": r.extras}))).lastrowid
+         json.dumps({"table": r.table, "extras": r.extras,
+                     "pm_fill_delay_ms": r.pm_fill_delay_ms}))).lastrowid
     db.commit()
     return run_id
 
@@ -208,7 +211,7 @@ def save(db: sqlite3.Connection, r: StressResult) -> int:
 def summary_lines(r: StressResult) -> list[str]:
     """Returns the stress table per age and the extras."""
     lines = [f"stress tests {r.since[:16]} to {r.until[:16]} UTC, recorder on {r.hours:.1f} h "
-             "(excl. last 3 min; $ per recorded day)"]
+             f"(excl. last 3 min; $ per recorded day; PM fill delay {r.pm_fill_delay_ms:.0f} ms)"]
     for label, age in r.ages.items():
         lines.append(f"-- {label}: entry at {entry_text(age)}")
         lines.append(f"{'scenario':<36}{'$/day':>8}{'trades':>8}{'hedged':>8}{'1-sided':>8}"

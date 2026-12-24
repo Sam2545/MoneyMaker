@@ -615,12 +615,15 @@ def cmd_replay(args) -> None:
                      exec_params=exec_params, late_age=args.late_age, late_s=args.late_s)
     db = sqlite3.connect(get_settings().research_db, timeout=60)
     try:
+        from moneymaker.research.calibrate import resolve_delay
+
         rr = replay_window(db, strategy, since=since, until=until,
                            latency=LatencyModel.parse(args.latency), fill_model=args.fill_model,
                            lag_q=int(args.fill_lag[1:]) / 100, max_age=args.max_age,
                            seed=args.seed, check=not args.no_check,
                            feed_gate=not args.no_feed_gate,
-                           max_pm_book_ms=args.max_pm_book_ms)
+                           max_pm_book_ms=args.max_pm_book_ms,
+                           pm_fill_delay_ms=resolve_delay(db, args.pm_fill_delay))
         print("\n".join(summary_lines(rr, strategy)))
         if not args.no_save:
             print(f"stored as replay run {save(db, rr, strategy)}")
@@ -663,21 +666,43 @@ def cmd_research_survival(days: float | None) -> None:
         db.close()
 
 
+def cmd_research_calibrate(days: float | None, save: bool = True) -> None:
+    """Calibrates the PM fill delay on the window's live attempts, prints and stores it."""
+    import sqlite3
+
+    from moneymaker.config import get_settings
+    from moneymaker.research import calibrate
+
+    since, until = research_window(days)
+    db = sqlite3.connect(get_settings().research_db, timeout=60)
+    try:
+        c = calibrate.calibrate(db, since, until)
+        print("\n".join(calibrate.summary_lines(c)))
+        if save:
+            print(f"stored as calibration run {calibrate.save(db, c)}")
+    finally:
+        db.close()
+
+
 def cmd_research_search(args) -> None:
     """Runs the entry-age grid search, prints it and stores it."""
     import sqlite3
 
     from moneymaker.config import get_settings
     from moneymaker.research import search
+    from moneymaker.research.calibrate import resolve_delay
 
     s = get_settings()
     since, until = research_window(args.days)
     smooth = args.smooth if args.smooth is not None else s.research_smooth_s
-    cfg = search.SearchConfig(smooth_s=smooth, bootstrap=args.bootstrap or s.research_bootstrap,
-                              include_late=args.include_late, latency=args.latency,
-                              feed_gate=not args.no_feed_gate)
     db = sqlite3.connect(s.research_db, timeout=60)
     try:
+        cfg = search.SearchConfig(smooth_s=smooth,
+                                  bootstrap=args.bootstrap or s.research_bootstrap,
+                                  include_late=args.include_late, latency=args.latency,
+                                  feed_gate=not args.no_feed_gate,
+                                  pm_fill_delay_ms=resolve_delay(
+                                      db, getattr(args, "pm_fill_delay", None)))
         r = search.search(db, since, until, cfg, current=args.current)
         print("\n".join(search.summary_lines(r)))
         print(f"stored as search run {search.save(db, r)}")
@@ -686,7 +711,7 @@ def cmd_research_search(args) -> None:
 
 
 def cmd_research_stress(days: float | None, age: float | None, late_age: float | None = None,
-                        late_s: float = 300.0) -> None:
+                        late_s: float = 300.0, pm_fill_delay: str | None = None) -> None:
     """Runs the stress scenarios for the current age and a* (or --age), prints and stores them.
     With late_age, the other entry is a schedule: --age (or a*), then late_age in the last
     late_s seconds before close."""
@@ -709,7 +734,10 @@ def cmd_research_stress(days: float | None, age: float | None, late_age: float |
         elif other is not None and (isinstance(current, AgeSchedule)
                                     or abs(other - current) > 1e-9):
             ages["a*" if age is None else "requested"] = other
-        r = stress.stress(db, since, until, ages)
+        from moneymaker.research.calibrate import resolve_delay
+
+        r = stress.stress(db, since, until, ages,
+                          pm_fill_delay_ms=resolve_delay(db, pm_fill_delay))
         print("\n".join(stress.summary_lines(r)))
         print(f"stored as stress run {stress.save(db, r)}")
     finally:
@@ -746,8 +774,9 @@ def cmd_research_report(notify: bool) -> None:
 
 
 def cmd_research_nightly() -> None:
-    """Runs the nightly research steps in order: pull, survival, entry-age search, stress, and
-    the report, whose headline goes to the phone.
+    """Runs the nightly research steps in order: pull, PM fill calibration on live attempts,
+    survival, entry-age search, stress, and the report, whose headline goes to the phone. The
+    search and stress use the calibration's PM fill delay.
 
     Later steps still run on the data already held when the pull fails. Exits 1 if any step
     failed.
@@ -757,6 +786,7 @@ def cmd_research_nightly() -> None:
 
     ok = research_pull_once()
     steps = (
+        ("calibrate", lambda: cmd_research_calibrate(None)),
         ("survival", lambda: cmd_research_survival(None)),
         ("search", lambda: cmd_research_search(SimpleNamespace(
             days=None, smooth=None, bootstrap=None, include_late=False, latency="probe",
@@ -1078,6 +1108,9 @@ def print_match_summary(run) -> None:
     print("review with: uv run moneymaker review")
 
 
+PM_FILL_DELAY_HELP = "PM fill delay: calibrated (newest research-calibrate result, else 0) or ms"
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Parses CLI arguments, configures logging, and runs the selected command."""
     parser = argparse.ArgumentParser(prog="moneymaker")
@@ -1234,7 +1267,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="only compare the local copy with the server's row counts")
 
     sub.add_parser("research-nightly",
-                   help="the research box's nightly steps: pull, survival, search, stress, report")
+                   help="the research box's nightly steps: pull, calibrate, survival, search, "
+                        "stress, report")
 
     p = sub.add_parser("research-report", help="write the HTML research report")
     p.add_argument("--notify", action="store_true", help="also send the headline by ntfy")
@@ -1242,7 +1276,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("research-survival", help="survival curves of 15-minute episodes")
     p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
 
+    p = sub.add_parser("research-calibrate",
+                       help="fit the replay's and paper's PM fill delay on live attempts")
+    p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
+    p.add_argument("--no-save", action="store_true", help="print only; do not store the run")
+
     p = sub.add_parser("research-search", help="entry-age search 0-1 s with intervals")
+    p.add_argument("--pm-fill-delay", default="calibrated", help=PM_FILL_DELAY_HELP)
     p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
     p.add_argument("--smooth", type=float, help="neighbourhood half-width, s (RESEARCH_SMOOTH_S)")
     p.add_argument("--bootstrap", type=int, help="repetitions (RESEARCH_BOOTSTRAP)")
@@ -1255,6 +1295,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="the age to compare against (default: the paper trader's)")
 
     p = sub.add_parser("research-stress", help="stress scenarios for the current age and a*")
+    p.add_argument("--pm-fill-delay", default="calibrated", help=PM_FILL_DELAY_HELP)
     p.add_argument("--days", type=float, help="window length (default RESEARCH_WINDOW_DAYS)")
     p.add_argument("--age", type=float, help="age to test beside the current one (default a*)")
     p.add_argument("--late-age", type=float,
@@ -1281,6 +1322,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="exchange (default): fill the PM leg against PM's book on PM's clock")
     p.add_argument("--max-pm-book-ms", type=float,
                    help="refuse entries while the PM book is older than this on PM's clock")
+    p.add_argument("--pm-fill-delay", default="calibrated", help=PM_FILL_DELAY_HELP)
     p.add_argument("--fill-lag", default="p50", help="feed-lag quantile for lagged fills")
     p.add_argument("--max-age", type=float, default=1.0, help="stop looking after this age")
     p.add_argument("--seed", type=int, default=1)
@@ -1423,8 +1465,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_research_survival(args.days)
         elif args.cmd == "research-search":
             cmd_research_search(args)
+        elif args.cmd == "research-calibrate":
+            cmd_research_calibrate(args.days, save=not args.no_save)
         elif args.cmd == "research-stress":
-            cmd_research_stress(args.days, args.age, args.late_age, args.late_s)
+            cmd_research_stress(args.days, args.age, args.late_age, args.late_s,
+                                args.pm_fill_delay)
         elif args.cmd == "research-nightly":
             cmd_research_nightly()
         elif args.cmd == "opportunities":

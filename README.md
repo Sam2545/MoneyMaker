@@ -113,7 +113,9 @@ Polymarket can publish a move a few hundred milliseconds after it happened, so t
 has at its book moment may already be out of date on Polymarket's side. For
 `PAPER_PM_CLOCK_CHECK_S` (2 s) after each Polymarket buy, paper keeps the latest book state
 Polymarket stamped at or before the order arrived, including updates that reach us late, then
-refills the order against it. A trade that check would not have filled is rewritten as a no fill
+refills the order against it (`PAPER_PM_FILL_DELAY_MS` later than that, if set: the PM fill delay
+`research-calibrate` fits on live attempts; default 0). A trade that check would not have filled is
+rewritten as a no fill
 (a partial one is scaled down), with the check and what paper first recorded in `detail.pm_clock`.
 The live buys of the last 7 days that carry a book time count (unwinds are sells and are left
 out; orders before 2026-12-22's move to Polymarket's /v2 endpoint have none and drop out). With
@@ -342,6 +344,7 @@ and stores the run in `replay_runs` / `replay_results`. Short episodes kept only
 1 / sample share.
 
 ```bash
+uv run moneymaker research-calibrate       # PM fill delay that makes the replay fill as often as live
 uv run moneymaker research-survival        # share of 15-minute episodes still open at each age
 uv run moneymaker research-search          # $/day at every entry age 0-1 s, 90% ranges, a*, test verdict
 uv run moneymaker research-stress          # current age and a* under slow orders, lagging feeds, thin books...
@@ -352,7 +355,7 @@ shows $/recorded day with a 90% range from resampling whole market-close windows
 difference from the paper trader's current age. It picks a* on the oldest 70% of recorded time as the
 age whose worst nearby 5th percentile (within ±`RESEARCH_SMOOTH_S`, 0.03 s) is highest, and calls it
 supported only if it still beats the current age at the 5th percentile on the newest 30%.
-`research-nightly` runs pull, survival, search, stress and `research-report`, stores each in
+`research-nightly` runs pull, calibrate, survival, search, stress and `research-report`, stores each in
 `research.db`, writes `data/reports/YYYY-MM-DD/index.html` (open it in a browser; charts show values
 on hover) and sends a short headline by ntfy. `uv run moneymaker research-report` rebuilds today's page
 from the stored runs.

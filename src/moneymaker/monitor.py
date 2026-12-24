@@ -1711,7 +1711,8 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     }
     if settings.paper_pm_clock_check_s > 0:
         clock = VenueClock(settings.paper_pm_clock_check_s,
-                           sim[Venue.POLYMARKET_US].depth_fraction)
+                           sim[Venue.POLYMARKET_US].depth_fraction,
+                           fill_delay_s=settings.paper_pm_fill_delay_ms / 1000)
         sim[Venue.POLYMARKET_US].clock = clock
         monitor.pm_clocks.append(clock)
     budgets = HorizonBudgets()

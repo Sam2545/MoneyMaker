@@ -5,7 +5,7 @@ import contextvars
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import structlog
@@ -131,11 +131,15 @@ class VenueClock:
     horizon_s: float = 2.0
     depth_fraction: Decimal = Decimal("0.5")
     pending: dict[str, list[ClockCheck]] = field(default_factory=dict)
+    # The PM fill delay (research/calibrate.py): each order is checked against the book this
+    # long after it arrived, as faster traders take stale quotes before ours reaches them.
+    fill_delay_s: float = 0.0
 
     def start(self, book: OrderBook, req: OrderRequest, filled: Decimal,
               at: datetime) -> ClockCheck:
         """Starts checking req, which filled filled contracts against book at at."""
-        check = ClockCheck(req.market_id, req.side, req.price, req.contracts, filled, at)
+        check = ClockCheck(req.market_id, req.side, req.price, req.contracts, filled,
+                           at + timedelta(seconds=self.fill_delay_s))
         self._offer(check, book, at)
         self.pending.setdefault(req.market_id, []).append(check)
         return check
@@ -170,8 +174,9 @@ class VenueClock:
         """Stops check and returns its verdict, or None when no stamped state was seen.
 
         contracts is what the order fills against the state; book_ms is how long before the
-        order arrived the venue stamped that state, late_ms how long it took to reach us, and
-        unseen whether it reached us only after the order arrived (paper never saw it).
+        order arrived (plus fill_delay_s) the venue stamped that state, late_ms how long it
+        took to reach us, and unseen whether it reached us only after that moment (paper never
+        saw it).
         """
         checks = self.pending.get(check.market_id, [])
         if check in checks:
