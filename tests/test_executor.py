@@ -402,3 +402,119 @@ async def test_unwind_prices_from_the_streamed_book_over_the_rest_one(tmp_path):
     unwind = pm.sent[1]
     assert unwind.action is Action.SELL and unwind.price == D("0.03")  # 0.08 bid - 0.05 slip
     assert r.status == "unwound"
+
+
+def pm_book(yes_bid="0.40", yes_ask="0.55", size="50"):
+    """Returns a synced PM book; a NO holder sells into the YES asks (NO bid = 1 - YES ask)."""
+    book = OrderBook(P, "pm-slug")
+    book.replace([(D(yes_bid), D(size))], [(D(yes_ask), D(size))])
+    return book
+
+
+def unwind_loss(book, contracts=D(4), paid=D("0.525")):
+    """Returns what selling contracts of PM NO into book loses per contract after fees."""
+    fees, left, proceeds, fee = FeeModel(), contracts, D(0), D(0)
+    for price, size in book.sell_levels(Side.NO):
+        take = min(left, size)
+        proceeds, fee, left = proceeds + take * price, fee + fees.unrounded(PM, price, take), \
+            left - take
+    return paid - (proceeds - fee) / contracts
+
+
+async def run_failed_hedge(tmp_path, book, **limits):
+    """Runs a trade whose PM leg fills 4 at 0.50 (fee 0.10) and whose Kalshi tries all miss;
+    returns the result and the Kalshi orders sent."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.40", "0.08")], book=book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
+    ex = executor(kalshi, pm, tmp_path, **limits)
+    ex.books = lambda v, m: book if v is P else None
+    return await ex.execute(plan()), kalshi.sent
+
+
+async def test_cheaper_rule_lets_retries_hedge_up_to_the_unwind_loss(tmp_path):
+    """Selling the PM leg back at NO 0.45 would lose about 9.9c/ct, so the retries may pay
+    that far over break-even instead of the fixed 3c."""
+    book = pm_book()
+    loss = unwind_loss(book)
+    assert D("0.03") < loss < D("0.10")
+    r, sent = await run_failed_hedge(tmp_path, book, hedge_rule="cheaper")
+    budget = D(1) - D("0.525")
+    assert sent[0].price == max_buy_price(KM, FeeModel(), budget)
+    assert sent[1].price == max_buy_price(KM, FeeModel(), budget + loss)
+    assert sent[1].price > max_buy_price(KM, FeeModel(), budget + D("0.03"))
+    assert r.summary()["notes"]["leg2_1_allow"] == str(loss)
+    assert r.status == "unwound"
+
+
+async def test_cheaper_rule_caps_the_allowance(tmp_path):
+    """An unwind that would lose more than hedge_max_loss_cap allows only the cap."""
+    r, sent = await run_failed_hedge(tmp_path, pm_book("0.10", "0.80"), hedge_rule="cheaper",
+                                     hedge_max_loss_cap=D("0.08"))
+    assert r.notes["leg2_1_allow"] == "0.08"
+    assert sent[1].price == max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.08"))
+
+
+async def test_cheaper_rule_unwinds_rather_than_hedge_at_a_bigger_loss(tmp_path):
+    """When the PM leg sells back for about what it cost, the retries allow less than the
+    fixed 3c: hedging must beat that cheap unwind."""
+    book = pm_book("0.40", "0.45")  # NO bid 0.55: sells back at about cost
+    loss = unwind_loss(book)
+    assert loss < D("0.03")
+    _, sent = await run_failed_hedge(tmp_path, book, hedge_rule="cheaper")
+    assert sent[1].price == max_buy_price(KM, FeeModel(), D(1) - D("0.525") + loss)
+    assert sent[1].price < max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.03"))
+
+
+async def test_cheaper_rule_reads_the_venue_book_when_the_stream_is_not_synced(tmp_path):
+    """An unsynced streamed book is not used; the venue's own book, which the unwind would
+    also sell into, prices the allowance."""
+    venue_book = pm_book()
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.40", "0.08")],
+                   book=venue_book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
+    ex = executor(kalshi, pm, tmp_path, hedge_rule="cheaper")
+    unsynced = OrderBook(P, "pm-slug")
+    ex.books = lambda v, m: unsynced if v is P else None
+    r = await ex.execute(plan())
+    assert r.notes["leg2_1_allow"] == str(unwind_loss(venue_book))
+
+
+@pytest.mark.parametrize(("book", "why"), [
+    (pm_book(size="2"), "only 2 of 4 contracts bid"),
+    (None, "no book at all"),
+])
+async def test_cheaper_rule_allows_the_cap_when_the_unwind_cannot_complete(tmp_path, book, why):
+    """When the book could not take the whole unwind, unwinding would leave contracts
+    unhedged, so the retries may hedge up to the cap."""
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "2", "0.45", "0.02")], book=book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
+    ex = executor(kalshi, pm, tmp_path, hedge_rule="cheaper")
+    ex.books = lambda v, m: book if v is P else None
+    r = await ex.execute(plan())
+    assert r.notes["leg2_1_allow"] == "0.10", why
+    assert kalshi.sent[1].price == max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.10"))
+
+
+async def test_cheaper_rule_counts_only_bids_the_unwind_limit_reaches(tmp_path):
+    """Bids more than unwind_slippage below the best are out of the unwind's reach: with 2
+    contracts at NO 0.55 and the rest at NO 0.30, the unwind could not finish, so the cap."""
+    book = OrderBook(P, "pm-slug")
+    book.replace([(D("0.20"), D(50))], [(D("0.45"), D(2)), (D("0.70"), D(50))])
+    r, _ = await run_failed_hedge(tmp_path, book, hedge_rule="cheaper")
+    assert r.notes["leg2_1_allow"] == "0.10"
+
+
+async def test_fixed_rule_ignores_the_book(tmp_path):
+    """The default rule keeps the fixed 3c whatever the unwind would cost."""
+    r, sent = await run_failed_hedge(tmp_path, pm_book())
+    assert r.notes["leg2_1_allow"] == "0.03"
+    assert sent[1].price == max_buy_price(KM, FeeModel(), D(1) - D("0.525") + D("0.03"))
+
+
+async def test_cheaper_rule_reads_the_venue_book_when_no_stream_is_given(tmp_path):
+    """Paper's executor has no streamed books; its simulated venue's book prices the unwind."""
+    book = pm_book()
+    pm = FakeVenue(P, [ack(P, "4", "0.50", "0.10"), ack(P, "4", "0.40", "0.08")], book=book)
+    kalshi = FakeVenue(K, [ack(K, "0", "0")] * 3)
+    r = await executor(kalshi, pm, tmp_path, hedge_rule="cheaper").execute(plan())
+    assert r.notes["leg2_1_allow"] == str(unwind_loss(book))

@@ -244,6 +244,12 @@ class OrderBook:
             return sorted(self.yes_asks.items())
         return sorted(((ONE - p, s) for p, s in self.yes_bids.items()))
 
+    def sell_levels(self, side: Side) -> list[tuple[Decimal, Decimal]]:
+        """Returns the levels available to a seller of side, best price first."""
+        if side is Side.YES:
+            return sorted(self.yes_bids.items(), reverse=True)
+        return sorted(((ONE - p, s) for p, s in self.yes_asks.items()), reverse=True)
+
     def iter_buy_levels(self, side: Side) -> Iterator[tuple[Decimal, Decimal]]:
         """Yields the levels available to a buyer of side, best price first, as buy_levels
         returns them, without sorting the whole side unless the reader gets past the top.
