@@ -42,6 +42,8 @@ from moneymaker.venues.tls import ws_ssl, ws_ssl_for
 log = structlog.get_logger(__name__)
 
 GATEWAY_URL = "https://gateway.polymarket.us"
+# Rate-limit tokens reads leave for orders: a first leg and its unwind.
+ORDER_RESERVE = 2.0
 API_URL = "https://api.polymarket.us"
 WS_URL = "wss://api.polymarket.us/v1/ws/markets"
 WS_PATH = "/v1/ws/markets"
@@ -483,6 +485,9 @@ class PolymarketUSClient:
                                        http2=http2)
         self._api = httpx.AsyncClient(base_url=API_URL, timeout=timeout, limits=ORDER_LIMITS,
                                       event_hooks=self.keepalive.hooks(), http2=http2)
+        # Orders and reads share PM's request limit. Reads leave ORDER_RESERVE tokens in the
+        # bucket and orders go ahead of waiting reads, so a position check (3 reads) or a
+        # market listing never makes an order wait.
         self._limiter = TokenBucket(rate=rate_per_s, capacity=rate_per_s)
         s = self.settings
         self.signer = None
@@ -515,7 +520,7 @@ class PolymarketUSClient:
         """
         assert self.signer is not None
         ALLOWLIST.check("GET", KEEPALIVE_PATH)
-        if not self._limiter.try_acquire():
+        if not self._limiter.try_acquire(reserve=ORDER_RESERVE):
             return False
         headers = self.signer.headers("GET", KEEPALIVE_PATH)
         resp = await self._api.get(KEEPALIVE_PATH, headers=headers,
@@ -528,7 +533,7 @@ class PolymarketUSClient:
         Retries 429 and 5xx responses with backoff, up to 5 times.
         """
         for attempt in itertools.count():
-            await self._limiter.acquire()
+            await self._limiter.acquire(reserve=ORDER_RESERVE)
             resp = await self._http.get(path, params=params)
             if resp.status_code == 429 or resp.status_code >= 500:
                 if attempt >= 5:
@@ -553,7 +558,7 @@ class PolymarketUSClient:
             )
         ALLOWLIST.check("GET", path)
         for attempt in itertools.count():
-            await self._limiter.acquire()
+            await self._limiter.acquire(reserve=ORDER_RESERVE)
             headers = self.signer.headers("GET", path)
             resp = await self._api.get(path, params=params, headers=headers)
             if resp.status_code == 429 or resp.status_code >= 500:
@@ -578,8 +583,8 @@ class PolymarketUSClient:
         if self.signer is None:
             raise OrderNotSent("polymarket_us: order writes require API keys")
         ALLOWLIST.check("POST", path)
+        await self._limiter.acquire_first()
         headers = self.signer.headers("POST", path)
-        await self._limiter.acquire()
         try:
             resp = await self._api.post(path, json=body, headers=headers,
                                         timeout=self.settings.order_timeout_s + MAX_BLOCK_S)
