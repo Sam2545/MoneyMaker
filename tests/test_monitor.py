@@ -1471,3 +1471,18 @@ def test_market_lines_rank_markets_by_net_and_list_idle_ones():
     assert max(len(line) for line in lines) <= 40
     assert market_lines(store.db, T0 - timedelta(hours=2), (), "since 2:00 AM")[2:3] == [
         "  DOGE 15m: 1 trade +$0.60 (exp +$0.50)"]
+
+
+def test_feed_at_summarizes_each_venues_lag_around_a_decision():
+    """The journal's feed lag: newest before the decision, the most and count in the 250 ms
+    before, and the most in the 150 ms after once that has passed."""
+    clock = Clock()
+    mon = Monitor(MatchStore(":memory:"), clock=clock)
+    for ms, lag in ((-400, 300.0), (-200, 40.0), (-50, 90.0), (-10, 60.0), (100, 170.0)):
+        mon.lag_tape["kalshi"].append((T0 + timedelta(milliseconds=ms), lag))
+    clock.now = T0 + timedelta(milliseconds=100)
+    early = mon.feed_at(T0)
+    assert early == {"kalshi_lag_ms": 60.0, "kalshi_lag_max_ms": 90.0, "kalshi_msgs": 3,
+                     "kalshi_lag_after_ms": None}
+    clock.now = T0 + timedelta(seconds=1)
+    assert mon.feed_at(T0)["kalshi_lag_after_ms"] == 170.0

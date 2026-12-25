@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 
@@ -38,6 +40,9 @@ class TradeJournal:
             raise ValueError(f"unknown trade table {table}")
         self.db, self.table = db, table
         self.db.executescript(SCHEMA.format(table=table))
+        # Returns the venues' feed lag around a decision time (Monitor.feed_at), journaled in
+        # each row's detail.feed. None: no feed lag.
+        self.feed: Callable[[datetime], dict] | None = None
 
     def record(self, plan: PairPlan, result: TradeResult) -> None:
         """Writes one trade and its result."""
@@ -59,6 +64,10 @@ class TradeJournal:
             detail["available"] = plan.available
         if plan.speed is not None:
             detail["speed"] = plan.speed
+        if self.feed is not None:
+            # A lag summary must never lose the trade's row.
+            with contextlib.suppress(Exception):
+                detail["feed"] = self.feed(plan.detected_at)
         return (plan.detected_at.isoformat(timespec="milliseconds"),
                 plan.kalshi.market.venue_market_id, plan.pm.market.venue_market_id, plan.label,
                 result.status, result.reason, float(plan.contracts), float(plan.expected_net),

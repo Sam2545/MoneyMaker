@@ -319,6 +319,8 @@ class Monitor:
         self.listen_s = 0.0
         self.feed_lag_ms: dict[str, list[float]] = defaultdict(Reservoir)
         self.last_feed_lag_ms: dict[str, float] = {}
+        # Each venue's recent (read at, lag ms) for feed_at(): the journal's lag at a trade.
+        self.lag_tape: dict[str, deque] = defaultdict(lambda: deque(maxlen=LAG_TAPE_N))
         self.feed_cooldown: FeedCooldown | None = None
         # Book messages applied per book this session; the survival recorder stores them.
         self.book_updates: dict[BookKey, int] = defaultdict(int)
@@ -431,6 +433,7 @@ class Monitor:
             self.feed_lag_ms[venue].append(lag)
             if lag <= BACKLOG_MAX_MS:
                 self.last_feed_lag_ms[venue] = lag_ms = lag
+                self.lag_tape[venue].append((seen, lag))
         if self.feed_cooldown is not None:
             self.feed_cooldown.observe(venue, seen, lag_ms, gap_ms)
         pairs = self.by_book.get(key, ())
@@ -538,6 +541,36 @@ class Monitor:
         for the first subscription, so a feed that never connects is caught too."""
         for venue in venues:
             self.venue_seen.setdefault(venue, now + timedelta(seconds=grace_s))
+
+    def feed_at(self, at: datetime) -> dict[str, float | int | None]:
+        """Returns each venue's feed lag around a decision at `at`, from messages with a new
+        exchange stamp: the newest lag read by then, the most and the count in the
+        LAG_BEFORE_S before, and the most in the LAG_AFTER_S after (None until that has
+        passed). For the journal, worked out after a trade's orders are done."""
+        out: dict[str, float | int | None] = {}
+        now = self.clock()
+        lo, hi = at - timedelta(seconds=LAG_BEFORE_S), at + timedelta(seconds=LAG_AFTER_S)
+        for venue, tape in self.lag_tape.items():
+            last = before = after = None
+            n = 0
+            for seen, lag in reversed(tape):
+                if seen > hi:
+                    continue
+                if seen > at:
+                    after = lag if after is None else max(after, lag)
+                    continue
+                if last is None:
+                    last = lag
+                if seen < lo:
+                    break
+                before = lag if before is None else max(before, lag)
+                n += 1
+            out[f"{venue}_lag_ms"] = None if last is None else round(last, 1)
+            out[f"{venue}_lag_max_ms"] = None if before is None else round(before, 1)
+            out[f"{venue}_msgs"] = n
+            out[f"{venue}_lag_after_ms"] = (None if now < hi or after is None
+                                            else round(after, 1))
+        return out
 
     def behind(self, limits_ms: dict[str, float],
                silence_ms: dict[str, float] | None = None) -> str | None:
@@ -707,6 +740,14 @@ BookCallback = Callable[[str, OrderBook], None]
 
 PACIFIC = ZoneInfo("America/Los_Angeles")
 """Trade lines show Pacific time on any machine; the server's clock runs on UTC."""
+
+LAG_TAPE_N = 8192
+"""Feed lags kept per venue for the journal (feed_at): Kalshi sends about 850 a second."""
+LAG_BEFORE_S = 0.25
+LAG_AFTER_S = 0.15
+"""feed_at's windows before and after a decision: the most recent lag before it, and how late
+the messages read just after it were (the losing entries' Kalshi lag breached 7-128 ms
+after their start)."""
 
 BACKLOG_MAX_MS = 60_000.0
 """Feed lags above this are not a read backlog: Polymarket stamps a snapshot with the market's
@@ -1686,6 +1727,7 @@ def attach_live_trader(monitor: Monitor, store: MatchStore, settings: Settings, 
                                     drain_days=settings.live_drain_days, label=label,
                                     since=trader.cash_since)
     executor.journal = trader.journal
+    journal.feed = monitor.feed_at  # each row's feed lag at its decision
     trader.writer = journal   # closed at shutdown, flushing the queued rows
     trader.on_sizing = trader.sizing_hook
     lag_limits, silence = feed_limits(settings)
@@ -1797,7 +1839,9 @@ def attach_paper_trader(monitor: Monitor, store: MatchStore, settings: Settings,
     # Paper's rows are written on a thread, so its journal never holds the event loop that
     # the dry-run or live trader shares.
     journal = BackgroundJournal(store.db, "paper_trades_shadow" if shadow else "paper_trades")
-    executor = Executor(dict(sim), monitor.fee_model, treasury, risk, journal=journal.record,
+    journal.feed = monitor.feed_at
+    executor = Executor(dict(sim), monitor.fee_model, treasury, risk,
+                        journal=journal.record,
                         first_leg_limit=settings.paper_first_leg_limit)
     lag_limits, silence = feed_limits(settings)
     if monitor.feed_cooldown is None and settings.paper_feed_cooldown_factor > 0:
