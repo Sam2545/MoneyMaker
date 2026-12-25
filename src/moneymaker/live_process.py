@@ -216,6 +216,22 @@ class MatcherThread:
         await asyncio.to_thread(self.thread.join, 10)
 
 
+def kalshi_reader_fields(kalshi: Any) -> dict[str, Any]:
+    """Returns the heartbeat's fields on the Kalshi reader process, or none without one: the
+    changes each connection delivered first and the duplicates dropped (since the last
+    resubscribe), and the reader's CPU seconds since it started."""
+    reader = getattr(kalshi, "reader", None)
+    if reader is None:
+        return {}
+    return {
+        "kalshi_ws_first": " ".join(f"{chr(65 + i)}:{n}"
+                                    for i, n in sorted(reader.first.items())) or None,
+        "kalshi_ws_dropped": reader.dropped,
+        "kalshi_reader_cpu_s": round(reader.cpu_s, 1),
+        "kalshi_reader_off": kalshi.reader_off,
+    }
+
+
 def process_settings(settings: Settings, mode: str, trade_cap: int | None) -> Settings:
     """Returns settings for mode. Dry-run forces LIVE_TRADING off, so its clients refuse any
     real order even when the shared .env enables live trading for the live process."""
@@ -679,6 +695,7 @@ async def run_live_process(
                          check_failures=trader.reconciler.failures,
                          stalls=probe.stalls, gc_ms=round(gc_probe.total_s * 1000, 1),
                          gc_runs=gc_probe.runs, outbox_failed=outbox.failed,
+                         **kalshi_reader_fields(kalshi),
                          **cost_fields(monitor, monitor.updates - last_updates,
                                        time.process_time() - last_cpu))
                 probe.reset()

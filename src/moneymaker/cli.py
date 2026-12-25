@@ -1195,6 +1195,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                        help="time resting $0.01 orders on each venue and store the medians")
     p.add_argument("--orders", type=int, default=10, help="orders per venue (1-20)")
 
+    p = sub.add_parser("kalshi-feed-test",
+                       help="compare 1-N Kalshi book connections; places no orders")
+    p.add_argument("--connections", type=int, default=6, help="redundant connections (2-8)")
+    p.add_argument("--seconds", type=float, help="length (live 60; --local 3 for each case)")
+    p.add_argument("--local", action="store_true",
+                   help="measure CPU and stalls against a fake Kalshi; needs no keys")
+
     p = sub.add_parser("trades", help="summarize live or paper trades")
     p.add_argument("--paper", action="store_true", help="read the paper_trades table")
     p.add_argument("--shadow", action="store_true",
@@ -1407,6 +1414,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             asyncio.run(cmd_daily_report(args.send))
         elif args.cmd == "latency-probe":
             asyncio.run(cmd_latency_probe(max(1, min(args.orders, 20))))
+        elif args.cmd == "kalshi-feed-test":
+            from moneymaker.research.kalshi_feed import run_live, run_local
+
+            copies = max(2, min(args.connections, 8))
+            if args.local:
+                lines = run_local(copies, args.seconds or 3.0)
+            else:
+                import uvloop
+
+                lines = uvloop.run(run_live(copies, args.seconds or 60.0))
+            print("\n".join(lines))
         elif args.cmd == "notify-test":
             asyncio.run(cmd_notify_test())
         elif args.cmd == "trades":

@@ -196,6 +196,11 @@ class Settings(BaseSettings):
     kalshi_fee_quantum: Decimal = Decimal("0.01")
     ws_ping_interval_s: float = 10.0
     kalshi_ws_silence_s: float = 30.0
+    # Redundant connections on Kalshi's book feed. Above 1 they are read and merged in a process
+    # of their own (venues/kalshi/reader.py). Set it on moneymaker-live alone, once
+    # `moneymaker kalshi-feed-test` has shown on the server what more connections gain.
+    kalshi_ws_connections: int = 1
+    kalshi_ws_stagger_s: float = 3.0
     feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
     # Sockets on PM's book feed. Sockets land on PM backends that each sample the book on

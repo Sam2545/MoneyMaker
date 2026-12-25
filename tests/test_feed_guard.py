@@ -11,6 +11,7 @@ from moneymaker.config import Settings
 from moneymaker.matching.store import MatchStore
 from moneymaker.monitor import Monitor
 from moneymaker.venues.kalshi import client as kalshi_client
+from moneymaker.venues.kalshi import feed as kalshi_feed
 
 
 def guarded(stale_s: float | None = 10.0) -> tuple[Monitor, Clock, MatchStore]:
@@ -110,8 +111,8 @@ def stream(monkeypatch, sessions: list[list[dict]], silence_s: float = 30.0):
         connects.append(1)
         return FakeWS(sessions[len(connects) - 1])
 
-    monkeypatch.setattr(kalshi_client.websockets, "connect", connect)
-    monkeypatch.setattr(kalshi_client, "backoff_delay", lambda *a, **k: 0)
+    monkeypatch.setattr(kalshi_feed.websockets, "connect", connect)
+    monkeypatch.setattr(kalshi_feed, "backoff_delay", lambda *a, **k: 0)
     client = kalshi_client.KalshiClient(Settings(_env_file=None, kalshi_ws_silence_s=silence_s))
     client.signer = SimpleNamespace(headers=lambda *a: {})
     return client._stream_ws([ETH_K]), connects
@@ -270,7 +271,7 @@ def test_a_steady_feed_longer_than_the_silence_limit_is_kept(monkeypatch):
         connects.append(1)
         return SlowWS(frames, 0.04)
 
-    monkeypatch.setattr(kalshi_client.websockets, "connect", connect)
+    monkeypatch.setattr(kalshi_feed.websockets, "connect", connect)
     client = kalshi_client.KalshiClient(Settings(_env_file=None, kalshi_ws_silence_s=0.2))
     client.signer = SimpleNamespace(headers=lambda *a: {})
 

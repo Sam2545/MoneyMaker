@@ -260,6 +260,26 @@ as new as each one arrived, median / p99: 1 socket 112-117 / 238-259 ms, 2 socke
 208-220, 4 sockets 78-85 / 186-202, 6 sockets 74-80 / 177-194, 8 sockets 76 / 188 (measured from
 the mini, so only the differences carry over). Hence 6; the duplicates cost little to drop.
 
+Kalshi's book feed uses `KALSHI_WS_CONNECTIONS` connections (default 1). Kalshi sends every change
+to every connection, so each extra one repeats the whole feed; read on the trading loop, six
+doubled its CPU. Above 1 they are therefore read in a process of their own
+(`venues/kalshi/reader.py`), opened `KALSHI_WS_STAGGER_S` (3) seconds apart. It passes each change
+on once, from whichever connection had it first, by Kalshi's exchange `clock` (the same on every
+connection; `venues/kalshi/feed.py`). If the clocks are missing, go back or disagree, all books are
+dropped and every connection starts over; after three failures in a minute the process goes back to
+one connection until restarted (`kalshi_reader_off` in the live heartbeat, which also logs
+`kalshi_ws_first`, `kalshi_ws_dropped` and `kalshi_reader_cpu_s`).
+
+`moneymaker kalshi-feed-test` compares 1 to 6 connections on the open 15-minute markets for a
+minute: how long after each change it arrives, split into Kalshi's own delay and the network's, the
+share over 150 ms, and whether every connection sends the same changes, which the merge needs. A
+gap between messages is not a stall by itself, so it also sorts each connection's gaps over 150 ms
+into quiet (the next change was fresh) and late (it was already old), and counts the late ones
+another connection covered. It needs the Kalshi keys and places no orders. `--local` needs no keys: it measures the trading loop's
+CPU and stalls against a fake Kalshi. On an M3 laptop (2026-12-24, 3,000 changes/s) the loop used
+30% of a core with one connection, 60% with six on the loop, and 18% with six in the reader
+process, which used 36% itself.
+
 To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
 default). A second paper trader then gets every edge right after the first and enters at that
 age instead, with its own simulated cash, budgets and caps, journal (`paper_trades_shadow`) and

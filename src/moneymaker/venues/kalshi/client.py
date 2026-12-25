@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
-import json
 import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
@@ -13,7 +13,6 @@ from urllib.parse import urlparse
 import httpx
 import orjson
 import structlog
-import websockets
 
 from moneymaker.backoff import backoff_delay
 from moneymaker.config import Settings, get_settings
@@ -33,10 +32,12 @@ from moneymaker.orders import (
 from moneymaker.portfolio import Balance, Fill, Order, Position, Settlement
 from moneymaker.ratelimit import TokenBucket
 from moneymaker.venues.allowlist import Allowlist, Endpoint
-from moneymaker.venues.base import DEADLINE_RENEW_S, collect_books
+from moneymaker.venues.base import collect_books
 from moneymaker.venues.kalshi.auth import KalshiSigner
+from moneymaker.venues.kalshi.feed import ClockBroken, KalshiFeedLost, book_frames
+from moneymaker.venues.kalshi.reader import ReaderProcess
 from moneymaker.venues.keepalive import ORDER_LIMITS, KeepAlive
-from moneymaker.venues.tls import ws_ssl, ws_ssl_for
+from moneymaker.venues.tls import ws_ssl
 
 log = structlog.get_logger(__name__)
 
@@ -60,8 +61,8 @@ _TIF = {
     TimeInForce.FOK: "fill_or_kill",
     TimeInForce.GTC: "good_till_canceled",
 }
-WS_ALLOWLIST = Allowlist("kalshi-ws", [Endpoint("GET", "/trade-api/ws/v2")])
-KALSHI_WS_CLOSE_TIMEOUT_S = 1.0
+READER_TRIES = 3
+READER_WINDOW_S = 60.0
 KEEPALIVE_PATH = "/portfolio/orders"
 KEEPALIVE_PARAMS = {"status": "resting", "limit": 1}
 
@@ -75,14 +76,6 @@ _STATUS = {
     "amended": MarketStatus.SETTLED,
     "finalized": MarketStatus.SETTLED,
 }
-
-
-class KalshiSeqGap(Exception):
-    pass
-
-
-class KalshiFeedLost(Exception):
-    """The WebSocket is open but its book feed has stopped: a subscription error or silence."""
 
 
 def _ts(v: str | None) -> datetime | None:
@@ -142,6 +135,28 @@ def apply_ws_delta(book: OrderBook, msg: dict[str, Any]) -> None:
         book.apply_delta("bid", price, delta, exchange_ts=ts)
     else:
         book.apply_delta("ask", ONE - price, delta, exchange_ts=ts)
+
+
+def apply_frame(books: dict[str, OrderBook], frame: dict[str, Any]) -> OrderBook | None:
+    """Applies a snapshot or delta frame to its market's book and returns the book, or None
+    when the market is not one of books or a delta comes before any snapshot."""
+    msg = frame["msg"]
+    book = books.get(msg.get("market_ticker", ""))
+    if book is None:
+        return None
+    if frame["type"] == "orderbook_snapshot":
+        load_bids(book, msg.get("yes_dollars_fp"), msg.get("no_dollars_fp"))
+    elif book.synced:
+        apply_ws_delta(book, msg)
+    else:
+        return None
+    return book
+
+
+def invalidate_all(books: dict[str, OrderBook]) -> None:
+    """Marks every book unsynced until its next snapshot."""
+    for book in books.values():
+        book.invalidate()
 
 
 def _json_or_text(resp: httpx.Response) -> Any:
@@ -315,6 +330,9 @@ class KalshiClient:
             if s.kalshi_key_id and s.kalshi_private_key_path
             else None
         )
+        self.reader: ReaderProcess | None = None
+        self.reader_failures: list[float] = []
+        self.reader_off = False
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Sends a rate-limited GET and returns the JSON body.
@@ -536,6 +554,8 @@ class KalshiClient:
             raise RuntimeError(
                 "Kalshi WebSocket requires KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH"
             )
+        if self.settings.kalshi_ws_connections > 1 and not self.reader_off:
+            return self._stream_merged(venue_market_ids)
         return self._stream_ws(venue_market_ids)
 
     async def snapshot_books(
@@ -545,101 +565,99 @@ class KalshiClient:
 
         Markets with no snapshot before timeout_s are left out. Requires API keys.
         """
+        if self.signer is None:
+            raise RuntimeError(
+                "Kalshi WebSocket requires KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH"
+            )
         ids = sorted(set(venue_market_ids))
         if not ids:
             return {}
-        return await collect_books(self.stream_orderbooks(ids), ids, timeout_s, "kalshi")
+        return await collect_books(self._stream_ws(ids), ids, timeout_s, "kalshi")
 
     async def _stream_ws(self, venue_market_ids: Sequence[str]) -> AsyncIterator[OrderBook]:
-        """Subscribes to orderbook_delta and yields each book on change.
+        """Subscribes to orderbook_delta over one connection and yields each book on change.
         Reconnects with backoff on disconnect or sequence gap.
         """
         assert self.signer is not None
         books = {t: OrderBook(self.venue, t) for t in venue_market_ids}
-        silence_s = self.settings.kalshi_ws_silence_s
-        ws_url = self.settings.kalshi_ws_url
-        ws_path = urlparse(ws_url).path
-        WS_ALLOWLIST.check("GET", ws_path)
-        attempt = 0
+
+        def on_state(up: bool) -> None:
+            """Invalidates every book when the connection goes down."""
+            if not up:
+                invalidate_all(books)
+
+        s = self.settings
+        frames = book_frames(
+            s.kalshi_ws_url, self.signer.headers, list(books), silence_s=s.kalshi_ws_silence_s,
+            ping_interval_s=s.ws_ping_interval_s, max_backoff_s=s.reconnect_max_backoff_s,
+            on_state=on_state)
+        async with contextlib.aclosing(frames) as stream:
+            async for frame, _ in stream:
+                book = apply_frame(books, frame)
+                if book is not None:
+                    yield book
+
+    def _reader_config(self) -> dict[str, Any]:
+        """Returns what the reader process needs to open this client's connections."""
+        s = self.settings
+        return {
+            "url": s.kalshi_ws_url, "copies": s.kalshi_ws_connections,
+            "stagger_s": s.kalshi_ws_stagger_s, "silence_s": s.kalshi_ws_silence_s,
+            "ping_interval_s": s.ws_ping_interval_s, "max_backoff_s": s.reconnect_max_backoff_s,
+            "key_id": s.kalshi_key_id,
+            "key_path": str(s.kalshi_private_key_path) if s.kalshi_private_key_path else None,
+        }
+
+    async def _stream_merged(self, venue_market_ids: Sequence[str]) -> AsyncIterator[OrderBook]:
+        """Yields books from kalshi_ws_connections redundant connections, read and merged in a
+        process of their own (reader.py), so the trading loop applies each change once.
+
+        When the reader ends or cannot merge the connections, every book is invalidated and it
+        starts over; after READER_TRIES failures within READER_WINDOW_S the client goes back to
+        one connection on this loop until restarted.
+        """
+        books = {t: OrderBook(self.venue, t) for t in venue_market_ids}
         loop = asyncio.get_running_loop()
-        while True:
-            last_seq: dict[int, int] = {}
+        if self.reader is None:
+            self.reader = ReaderProcess(self._reader_config())
+        reader = self.reader
+        while not self.reader_off:
+            gen = None
             try:
-                async with websockets.connect(
-                    ws_url,
-                    ssl=ws_ssl_for(ws_url),
-                    additional_headers=self.signer.headers("GET", ws_path),
-                    ping_interval=self.settings.ws_ping_interval_s,
-                    max_size=None,
-                    # Kalshi sometimes never answers the close handshake; the default 10 s
-                    # wait only delays freeing the old socket.
-                    close_timeout=KALSHI_WS_CLOSE_TIMEOUT_S,
-                    # Messages are small and frequent: inflating each one cost more CPU than
-                    # the bandwidth it saved.
-                    compression=None,
-                ) as ws:
-                    await ws.send(json.dumps({
-                        "id": 1,
-                        "cmd": "subscribe",
-                        "params": {"channels": ["orderbook_delta"], "market_tickers": list(books)},
-                    }))
-                    renew_s = min(DEADLINE_RENEW_S, silence_s / 4)
-                    try:
-                        # One deadline for the connection, pushed forward at most every
-                        # renew_s, instead of a timer created and cancelled per message.
-                        async with asyncio.timeout(silence_s) as deadline:
-                            renewed = loop.time()
-                            while True:
-                                raw = await ws.recv()
-                                now = loop.time()
-                                if now - renewed >= renew_s:
-                                    deadline.reschedule(now + silence_s)
-                                    renewed = now
-                                frame = orjson.loads(raw)
-                                kind = frame.get("type")
-                                if kind == "error":
-                                    log.error("kalshi.ws_error", frame=frame)
-                                    if frame.get("sid") is not None:
-                                        # A subscription-level error (such as code 25, buffer
-                                        # overflow) ends that subscription's deltas while the
-                                        # socket stays open.
-                                        raise KalshiFeedLost(
-                                            f"subscription error: {frame.get('msg')}")
-                                    continue
-                                if kind not in ("orderbook_snapshot", "orderbook_delta"):
-                                    continue
-                                sid, seq = frame.get("sid"), frame.get("seq")
-                                if sid is not None and seq is not None:
-                                    prev = last_seq.get(sid)
-                                    if prev is not None and seq != prev + 1:
-                                        raise KalshiSeqGap(
-                                            f"sid {sid}: expected {prev + 1}, got {seq}")
-                                    last_seq[sid] = seq
-                                msg = frame["msg"]
-                                book = books.get(msg.get("market_ticker", ""))
-                                if book is None:
-                                    continue
-                                if kind == "orderbook_snapshot":
-                                    load_bids(book, msg.get("yes_dollars_fp"),
-                                              msg.get("no_dollars_fp"))
-                                elif book.synced:
-                                    apply_ws_delta(book, msg)
-                                else:
-                                    continue
-                                attempt = 0
+                gen = await reader.subscribe(list(books))
+                while True:
+                    await reader.wait(gen)
+                    while reader.lines and gen == reader.gen:
+                        kind, payload = reader.lines.popleft()
+                        if kind == b"F":
+                            book = apply_frame(books, orjson.loads(payload))
+                            if book is not None:
                                 yield book
-                    except TimeoutError:
-                        raise KalshiFeedLost(f"no frame for {silence_s:g} s") from None
-            except (OSError, TimeoutError, websockets.WebSocketException, KalshiSeqGap,
-                    KalshiFeedLost) as exc:
-                delay = backoff_delay(attempt, cap=self.settings.reconnect_max_backoff_s)
-                log.warning("kalshi.ws_reconnect", error=repr(exc), delay=round(delay, 2))
-                for book in books.values():
-                    book.invalidate()
-                attempt += 1
-                await asyncio.sleep(delay)
+                        elif kind == b"D":
+                            invalidate_all(books)
+                        else:
+                            raise ClockBroken(payload.decode())
+            except (OSError, KalshiFeedLost, ClockBroken) as exc:
+                if gen is not None and gen != reader.gen:
+                    return  # a newer stream of this client took the reader over
+                invalidate_all(books)
+                now = loop.time()
+                self.reader_failures = [t for t in self.reader_failures
+                                        if now - t < READER_WINDOW_S] + [now]
+                self.reader_off = len(self.reader_failures) >= READER_TRIES
+                log.error("kalshi.reader_failed", error=repr(exc),
+                          one_connection=self.reader_off)
+            finally:
+                if gen is not None:
+                    reader.unsubscribe(gen)
+        await reader.aclose()
+        async with contextlib.aclosing(self._stream_ws(venue_market_ids)) as stream:
+            async for book in stream:
+                yield book
 
     async def aclose(self) -> None:
-        """Stops the keep-alive and closes the underlying HTTP client."""
+        """Stops the keep-alive and the reader process, and closes the HTTP client."""
         await self.keepalive.stop()
+        if self.reader is not None:
+            await self.reader.aclose()
         await self._http.aclose()
