@@ -285,3 +285,75 @@ def test_a_steady_feed_longer_than_the_silence_limit_is_kept(monkeypatch):
         return n
 
     assert asyncio.run(run()) == 16 and connects == [1]
+
+
+def delta(seq: int, ts_ms: int, qty: str = "5") -> dict:
+    """Returns a Kalshi orderbook_delta frame adding qty YES bids at 0.39."""
+    return {"type": "orderbook_delta", "sid": 1, "seq": seq,
+            "msg": {"market_ticker": ETH_K, "price_dollars": "0.39", "delta_fp": qty,
+                    "side": "yes", "ts_ms": ts_ms}}
+
+
+class PacedWS(FakeWS):
+    """A FakeWS whose frames may include {"wait": seconds}, a pause before the next frame."""
+
+    async def recv(self) -> str:
+        """Waits out any pauses, then returns the next frame as FakeWS does."""
+        while self.frames and '"wait"' in self.frames[0]:
+            await asyncio.sleep(json.loads(self.frames.pop(0))["wait"])
+        return await super().recv()
+
+
+def redundant(monkeypatch, sessions: list[list[dict]], copies: int):
+    """Returns the redundant Kalshi stream over fake sockets (in connect order) and the client."""
+    connects: list[int] = []
+
+    def connect(*_a, **_k):
+        connects.append(1)
+        return PacedWS(sessions[len(connects) - 1])
+
+    monkeypatch.setattr(kalshi_client.websockets, "connect", connect)
+    monkeypatch.setattr(kalshi_client, "backoff_delay", lambda *a, **k: 0)
+    client = kalshi_client.KalshiClient(Settings(_env_file=None, kalshi_ws_stagger_s=0))
+    client.signer = SimpleNamespace(headers=lambda *a: {})
+    return client._stream_redundant([ETH_K], copies), client
+
+
+def test_kalshi_redundant_stream_yields_only_the_freshest_connections_book(monkeypatch):
+    """A connection's delta is yielded only when it moves the market past what the followed
+    connection has; the same delta arriving later on another connection is not."""
+    books, client = redundant(monkeypatch, [
+        [SNAPSHOT, delta(2, 100)],
+        [SNAPSHOT, delta(2, 100), delta(3, 200, "7")],
+    ], 2)
+
+    async def run():
+        got = [await asyncio.wait_for(anext(books), 5) for _ in range(3)]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(anext(books), 0.1)
+        await books.aclose()
+        return got
+
+    got = asyncio.run(run())
+    assert got[0] is got[1] and got[2] is not got[0]  # conn 0's snapshot and delta, then conn 1
+    assert got[2].best_bid() is not None and client.ws_first == [2, 1]
+
+
+def test_kalshi_redundant_stream_switches_when_the_followed_connection_drops(monkeypatch):
+    """When the connection being followed loses its feed, the stream should yield another
+    connection's synced book at once, so the consumer never holds an unsynced one."""
+    books, _ = redundant(monkeypatch, [
+        [SNAPSHOT, delta(2, 100), {"wait": 0.05}, OVERFLOW],  # conn 0, dropping after 50 ms
+        [SNAPSHOT, delta(2, 90)],  # conn 1, synced but behind
+        [{"wait": 3600}],  # conn 0's reconnect, which never comes back
+    ], 2)
+
+    async def run():
+        first = await asyncio.wait_for(anext(books), 5)
+        assert await asyncio.wait_for(anext(books), 5) is first  # conn 0's delta
+        switched = await asyncio.wait_for(anext(books), 5)
+        await books.aclose()
+        return first, switched
+
+    first, switched = asyncio.run(run())
+    assert switched is not first and switched.synced and not first.synced
