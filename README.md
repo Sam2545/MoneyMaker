@@ -277,7 +277,10 @@ over. In a server benchmark (2-minute runs, alternated) a reader on one direct c
 5.2 ms, and a hand-over took a median 41 µs. Over 6 connections the share of moments with the
 freshest connection more than 150 ms behind falls from 1.22% on one connection to 0.59% (a
 4.8M-message recording, averaged over connection choices). The default, `websockets`, reads one
-direct connection (`KALSHI_WS_CONNECTIONS` more in-process, not recommended).
+direct connection (`KALSHI_WS_CONNECTIONS` more in-process, not recommended). On the server
+both traders read the relay since 2026-12-25 05:15 UTC (a `kalshi-relay.conf` drop-in on each
+unit). In the first half hour the live loop's worst minute was 5 ms (1 connection: 10-19 ms),
+with no stalls, and relay and direct books agreed in all 11k settled comparisons.
 
 To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
 default). A second paper trader then gets every edge right after the first and enters at that
