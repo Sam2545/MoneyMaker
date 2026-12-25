@@ -18,6 +18,8 @@ USABLE = ("complete", "truncated")
 # End reasons that mean the opportunity itself ended (docs/SURVIVAL.md 2.1).
 TERMINATIONS = ("edge_gone", "depth_gone", "market_closed")
 DEFAULT_KEEP_MIN_S = 0.25
+# Marks are loaded from this long before a pair's first episode: the speed metrics look back 5 s.
+MARKS_BEFORE_S = 6.0
 DEFAULT_SHORT_SAMPLE = 0.10
 
 Levels = list[tuple[float, float]]
@@ -140,6 +142,9 @@ class Episode:
     opener: str | None
     open_cents: float | None
     tape: Tape
+    # The pair's 250 ms top-of-book marks around the episode, for the speed metrics; shared
+    # by the pair's episodes like the tape. None when there are none.
+    marks: Marks | None = None
 
     @property
     def terminated(self) -> bool:
@@ -210,6 +215,49 @@ def load_tape(db: sqlite3.Connection, kalshi_id: str, pm_id: str, lo: float, hi:
     return tape
 
 
+@dataclass
+class Marks:
+    """A pair's pair_marks in time order: receive times (epoch seconds) and each venue's YES
+    mid in cents (None while its book was unsynced or one-sided)."""
+
+    times: list[float] = field(default_factory=list)
+    k_mids: list[float | None] = field(default_factory=list)
+    pm_mids: list[float | None] = field(default_factory=list)
+
+
+def mark_pair_ids(db: sqlite3.Connection) -> dict[tuple[str, str], list[int]]:
+    """Returns the mark_pairs ids of each (kalshi id, pm id), across sessions; empty when the
+    database has no marks table."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pair_marks'"
+                  ).fetchone() is None:
+        return {}
+    out: dict[tuple[str, str], list[int]] = {}
+    for i, k, p in db.execute("SELECT id, kalshi_id, pm_id FROM mark_pairs"):
+        out.setdefault((k, p), []).append(i)
+    return out
+
+
+def load_marks(db: sqlite3.Connection, ids: list[int], lo: float, hi: float) -> Marks | None:
+    """Returns the marks of mark pairs ids taken in [lo, hi] (epoch seconds), or None."""
+    if not ids:
+        return None
+    rows = db.execute(
+        "SELECT at_ms, k_synced, pm_synced, k_bid_mil, k_ask_mil, pm_bid_mil, pm_ask_mil "
+        f"FROM pair_marks WHERE pair IN ({', '.join('?' for _ in ids)}) "
+        "AND at_ms BETWEEN ? AND ? ORDER BY at_ms",
+        (*ids, int(lo * 1000), int(hi * 1000) + 1)).fetchall()
+    if not rows:
+        return None
+    m = Marks()
+    for at, k_synced, pm_synced, kb, ka, pb, pa in rows:
+        m.times.append(at / 1000)
+        m.k_mids.append((kb + ka) / 20 if k_synced and kb is not None and ka is not None
+                        else None)
+        m.pm_mids.append((pb + pa) / 20 if pm_synced and pb is not None and pa is not None
+                         else None)
+    return m
+
+
 def load_episodes(db: sqlite3.Connection, since: str, until: str) -> list[Episode]:
     """Returns the episodes opened in [since, until) whose recording is usable, with their tapes.
 
@@ -237,12 +285,14 @@ def load_episodes(db: sqlite3.Connection, since: str, until: str) -> list[Episod
         ep = Episode(uid, session, info, st, en, reason, ts(rec_until), status, weight,
                      opener, open_cents, Tape())
         by_pair.setdefault((k, p), []).append(ep)
+    mark_ids = mark_pair_ids(db)
     out = []
     for (k, p), eps in by_pair.items():
-        tape = load_tape(db, k, p, min(e.start for e in eps) - 0.001,
-                         max(e.until for e in eps) + 0.001)
+        lo, hi = min(e.start for e in eps), max(e.until for e in eps)
+        tape = load_tape(db, k, p, lo - 0.001, hi + 0.001)
+        marks = load_marks(db, mark_ids.get((k, p), []), lo - MARKS_BEFORE_S, hi)
         for e in eps:
-            e.tape = tape
+            e.tape, e.marks = tape, marks
             out.append(e)
     out.sort(key=lambda e: e.start)
     return out

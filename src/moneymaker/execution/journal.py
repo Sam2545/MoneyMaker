@@ -57,6 +57,8 @@ class TradeJournal:
         }, **result.summary()}
         if plan.available is not None:
             detail["available"] = plan.available
+        if plan.speed is not None:
+            detail["speed"] = plan.speed
         return (plan.detected_at.isoformat(timespec="milliseconds"),
                 plan.kalshi.market.venue_market_id, plan.pm.market.venue_market_id, plan.label,
                 result.status, result.reason, float(plan.contracts), float(plan.expected_net),

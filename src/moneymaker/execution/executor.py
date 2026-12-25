@@ -72,6 +72,9 @@ class PairPlan:
     detected_at: datetime
     horizon: str = ""
     available: dict | None = None
+    # Market speed at the decision (moneymaker/speed.py), filled in after the trade by the
+    # live trader's journal, so working it out never delays an order.
+    speed: dict | None = None
 
     def leg(self, venue: Venue) -> LegPlan:
         """Returns the plan's leg on venue."""

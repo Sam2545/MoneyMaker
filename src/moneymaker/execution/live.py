@@ -23,7 +23,7 @@ import json
 import sqlite3
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -38,6 +38,7 @@ from moneymaker.models import Side, Venue
 from moneymaker.orderbook import OrderBook
 from moneymaker.orders import OrderAck, OrderNotSent, OrderRequest
 from moneymaker.portfolio import Fill, Order
+from moneymaker.speed import SpeedTape
 from moneymaker.treasury import Sizing, Treasury
 
 log = structlog.get_logger(__name__)
@@ -697,6 +698,9 @@ class LiveTrader(AutoTrader):
     # In the monitor while the live process trades (bridge.LivePeer): this trader never trades
     # and only checks, alerts and answers the phone; it is stopped while the live process is.
     peer: Any = None
+    # The live process's top-of-book samples: each journaled trade gets the market speed at
+    # its decision time (moneymaker/speed.py) in its detail. None: no speed metrics.
+    speed: SpeedTape | None = None
 
     @property
     def label(self) -> str:
@@ -793,6 +797,7 @@ class LiveTrader(AutoTrader):
 
     def journal(self, plan: PairPlan, result: TradeResult) -> None:
         """Journals a trade, then tracks its positions, round trips, the trade cap and alerts."""
+        plan = self.with_speed(plan)
         if self.record is not None:
             self.record(plan, result)
         if result.status == "refused":
@@ -818,6 +823,18 @@ class LiveTrader(AutoTrader):
         if self.trade_cap and self.filled >= self.trade_cap:
             self.executor.risk.halt(f"trade cap reached: {self.filled} {self.mode} trades filled "
                                     "since start; review them, then remove the HALT file")
+
+    def with_speed(self, plan: PairPlan) -> PairPlan:
+        """Returns plan with the market speed at its decision time, worked out now that its
+        orders are done; plan itself when there are no samples or they fail."""
+        if self.speed is None or plan.speed is not None:
+            return plan
+        try:
+            speed = self.speed.of(plan)
+        except Exception as exc:
+            log.warning("live.speed_failed", error=repr(exc)[:200])
+            return plan
+        return plan if speed is None else replace(plan, speed=speed)
 
     async def paper_twin(self, twin: asyncio.Future | None) -> list[str]:
         """Returns the alert's paper lines, waiting up to twin_wait_s for the paper outcome."""

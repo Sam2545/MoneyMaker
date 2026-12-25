@@ -80,6 +80,7 @@ from moneymaker.monitor import (
     touch_heartbeat,
 )
 from moneymaker.next_window import NextWindow, merge
+from moneymaker.speed import SpeedTape
 from moneymaker.venues.kalshi.client import KalshiClient
 from moneymaker.venues.polymarket_us.client import PolymarketUSClient
 
@@ -427,6 +428,17 @@ class StallProbe(LagProbe):
                      cpu_wait_ms=wait, in_flight=len(self.trades))
 
 
+def sample_speed(tape: SpeedTape | None, monitor: Monitor) -> None:
+    """Takes the speed tape's sample of every watched pair's books; the main loop calls it
+    once per TICK_S, which is the 250 ms the research marks use."""
+    if tape is None:
+        return
+    try:
+        tape.sample(time.time(), monitor.pairs, monitor.books)
+    except Exception as exc:
+        log.warning("live_process.speed_sample_failed", error=repr(exc)[:200])
+
+
 async def run_live_process(
     scope: str,
     *,
@@ -497,6 +509,7 @@ async def run_live_process(
     trader.resumes = ResumeWatch(resume_path)
     trader.desk = DeskWatch(desk_path, began=trader.began)
     trader.reconciler.compare = position_check
+    trader.speed = SpeedTape()
     log.warning("live_process.start", mode=mode, include=include,
                 trade_cap=settings.live_trade_cap, halt_file=str(trader.executor.risk.halt_path))
 
@@ -650,6 +663,7 @@ async def run_live_process(
                 housekeeping = asyncio.create_task(chores())
                 next_chores = now + CHORES_EVERY_S
             monitor.sweep()
+            sample_speed(trader.speed, monitor)
             if now >= next_beat:
                 log.info("live_process.heartbeat", mode=mode, pairs=len(monitor.pairs),
                          books_synced=monitor.synced_books(), books=len(monitor.books),

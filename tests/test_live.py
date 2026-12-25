@@ -1188,3 +1188,21 @@ def test_no_fills_are_summarized_once_their_pacific_hour_is_over():
         d.add(at, btc, [])
     _, body = d.due(at + timedelta(hours=1))
     assert body.splitlines()[-1] == "...and 3 more" and "not known 28" in body
+
+
+async def test_a_live_trade_journals_the_market_speed_at_its_decision(tmp_path):
+    from moneymaker.speed import METRICS, SpeedTape
+
+    books = {"KX": book(K, "KX", "0.39", "0.40"), "pm": book(P, "pm", "0.50", "0.51")}
+    t, db, _ = live_trader(books, tmp_path)
+    t.speed = SpeedTape()
+    decided = T0 + timedelta(seconds=1)
+    monitor_books = {("kalshi", "KX"): books["KX"], ("pm", "pm"): books["pm"]}
+    for i in range(9):
+        t.speed.sample(decided.timestamp() - 2 + i * 0.25, {("KX", "pm"): pair()},
+                       monitor_books)
+    t.on_edge(pair(), live_edge(books), T0, decided)
+    await t.drain()
+    [(detail,)] = db.execute("SELECT detail FROM trades").fetchall()
+    speed = json.loads(detail)["speed"]
+    assert set(speed) == set(METRICS) and speed["k_vol_5s"] == 0.0

@@ -25,6 +25,7 @@ from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal
 from typing import Protocol
 
 from moneymaker.research.tape import Episode, Levels, State, Tape
+from moneymaker.speed import speed_metrics
 
 EPS = 1e-9
 # The fill model the nightly search and stress runs use (and `moneymaker replay` by default).
@@ -180,10 +181,25 @@ def best_edge(s: State, ep: Episode) -> PairEdge:
 
 
 class EdgeCache:
-    """Caches each taped state's best edge; a pair's states are shared by its episodes."""
+    """Caches each taped state's best edge and market speed; a pair's states are shared by
+    its episodes."""
 
     def __init__(self) -> None:
         self._by_tape: dict[int, dict[int, PairEdge | None]] = {}
+        self._speed: dict[tuple[int, int, str], dict[str, float | None]] = {}
+
+    def speed(self, ep: Episode, i: int, edge: PairEdge) -> dict[str, float | None]:
+        """Returns the speed metrics at state i for edge's direction, empty without marks."""
+        m = ep.marks
+        if m is None:
+            return {}
+        key = (id(ep.tape), i, edge.label)
+        if key not in self._speed:
+            self._speed[key] = speed_metrics(
+                m.times, m.k_mids, m.pm_mids, ep.tape.times[i],
+                k_buys_yes=edge.k_side == "yes", pm_buys_yes=edge.pm_side == "yes",
+                inverted=ep.pair.polarity == "inverted")
+        return self._speed[key]
 
     def get(self, ep: Episode, i: int) -> PairEdge | None:
         """Returns state i's best edge, or None when either book is unsynced."""
@@ -233,6 +249,14 @@ class DecisionState:
     k_mid: float | None
     pm_mid: float | None
     strike_distance: float | None
+    # Market speed from the pair's 250 ms marks (moneymaker/speed.py), None without them.
+    k_vol_2s: float | None = None
+    k_vol_5s: float | None = None
+    pm_vol_2s: float | None = None
+    pm_vol_5s: float | None = None
+    k_adverse_1s: float | None = None
+    pm_adverse_1s: float | None = None
+    gap_move_2s: float | None = None
 
     def features(self) -> dict:
         """Returns the state as plain values, for storing."""
@@ -304,6 +328,7 @@ def decision_state(ep: Episode, i: int, edge: PairEdge, cache: EdgeCache) -> Dec
         ms_since_peak=(s.t - peak_t) * 1000, states_since_open=i - first,
         seconds_to_close=stc, minutes_into_window=15 - stc / 60 if stc is not None else None,
         k_mid=k_mid, pm_mid=pm_mid, strike_distance=abs(ref - 0.5) if ref is not None else None,
+        **cache.speed(ep, i, edge),
     )
 
 
