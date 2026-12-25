@@ -1236,6 +1236,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--log-dir", type=Path, default=Path("data/logs"),
                    help="directory for the daily opportunity summaries")
 
+    sub.add_parser("kalshi-relay",
+                   help="read Kalshi's book feed over several connections for the trading "
+                        "processes (KALSHI_WS_CLIENT=relay)")
+
     p = sub.add_parser("live-trader",
                        help="run the live (or dry-run) trader in a process of its own")
     p.add_argument("--scope", choices=sorted(SCOPES), required=True)
@@ -1444,6 +1448,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.scope, include=args.include, refresh_min=args.refresh_min,
                 match_min=args.match_min, duration_s=args.duration_s, log_dir=args.log_dir,
             ))
+        elif args.cmd == "kalshi-relay":
+            import uvloop
+
+            from moneymaker.venues.kalshi.relay import run_relay
+
+            uvloop.run(run_relay())
         elif args.cmd == "live-trader":
             import uvloop
 

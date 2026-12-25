@@ -200,8 +200,16 @@ class Settings(BaseSettings):
     # holds the newest state (venues/kalshi/client.py _stream_redundant). Kalshi delivers to
     # sockets at different times: in a 6-socket test (2026-12-25), when one was over 150 ms
     # late the first of six had the delta a median 105 ms after its stamp, against 247 ms.
-    kalshi_ws_connections: int = 6
+    kalshi_ws_connections: int = 1
     kalshi_ws_stagger_s: float = 0.5
+    # The Kalshi book feed's client: "websockets"; "picows" (frames parsed in C and applied
+    # in the read callback); or "relay", reading the moneymaker-kalshi-relay service's books
+    # (venues/kalshi/relay.py) and falling back to one direct connection while it is down.
+    kalshi_ws_client: str = "websockets"
+    # The Kalshi book relay (venues/kalshi/relay.py): its socket, which the "relay" client
+    # reads, and how many connections the relay process keeps to Kalshi.
+    kalshi_relay_socket: str = "data/kalshi-relay.sock"
+    kalshi_relay_connections: int = 6
     feed_stale_s: float = 10.0
     reconnect_max_backoff_s: float = 30.0
     # Sockets on PM's book feed. Sockets land on PM backends that each sample the book on

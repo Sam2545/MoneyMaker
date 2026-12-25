@@ -293,6 +293,130 @@ def parse_order_ack(req: OrderRequest, d: dict[str, Any]) -> OrderAck:
     )
 
 
+PUMP_SLICE_S = 0.001
+RELAY_CHECK_S = 0.5
+RELAY_SILENCE_S = 3.0
+"""A relay connection silent this long (the relay pings every second) is dropped."""
+RELAY_RETRY_S = 2.0
+"""How long one connection of the redundant book stream may read before yielding the loop."""
+
+
+def read_frame(frame: dict[str, Any], books: dict[str, OrderBook],
+               last_seq: dict[int, int]) -> tuple[OrderBook, int | None] | None:
+    """Applies one decoded orderbook frame to books and returns (book, ts_ms): ts_ms is the
+    delta's Kalshi stamp, None for a snapshot. Returns None for a frame that changed no book.
+    Raises KalshiFeedLost on a subscription error and KalshiSeqGap on a missed sequence."""
+    kind = frame.get("type")
+    if kind == "error":
+        log.error("kalshi.ws_error", frame=frame)
+        if frame.get("sid") is not None:
+            raise KalshiFeedLost(f"subscription error: {frame.get('msg')}")
+        return None
+    if kind not in ("orderbook_snapshot", "orderbook_delta"):
+        return None
+    sid, seq = frame.get("sid"), frame.get("seq")
+    if sid is not None and seq is not None:
+        prev = last_seq.get(sid)
+        if prev is not None and seq != prev + 1:
+            raise KalshiSeqGap(f"sid {sid}: expected {prev + 1}, got {seq}")
+        last_seq[sid] = seq
+    msg = frame["msg"]
+    book = books.get(msg.get("market_ticker", ""))
+    if book is None:
+        return None
+    if kind == "orderbook_snapshot":
+        load_bids(book, msg.get("yes_dollars_fp"), msg.get("no_dollars_fp"))
+        return book, None
+    if not book.synced:
+        return None
+    apply_ws_delta(book, msg)
+    return book, msg.get("ts_ms")
+
+
+def next_mark(old: tuple[int, int] | None, ts: int | None) -> tuple[int, int]:
+    """Returns a connection's mark for a market after a frame: (ts_ms of its last delta, how
+    many deltas of that millisecond it applied). A snapshot marks (-1, 0), older than any
+    stamped state. The count is 0 through the first millisecond after a snapshot, which may
+    already hold some of that millisecond's deltas: such a mark is never ahead of a counted
+    one of the same millisecond, and counts as unreliable (relay.py sends a whole book rather
+    than a delta when following it)."""
+    if ts is None:
+        return (-1, 0)
+    if old is None or old[0] == -1:
+        return (ts, 0)
+    if old[0] == ts:
+        return (ts, old[1] + 1) if old[1] else old
+    return (ts, 1)
+
+
+class Follower:
+    """Per market, follows whichever of several connections holds the newest book.
+
+    Each connection keeps its own complete books (its snapshot plus its own deltas). A
+    connection's state is marked by next_mark(): Kalshi's ts_ms of its last delta, then how
+    many deltas of that millisecond it has applied; a snapshot marks it synced but older than
+    any stamped state. saw() hands out a book only when its connection is the one followed
+    or has just moved ahead of it; lost() moves the markets a dropped connection led to the
+    freshest other synced book at once, handing it out, and leaves a market with none
+    unled.
+    """
+
+    def __init__(self, venue: Venue, ids: Sequence[str], copies: int,
+                 out: Callable[[OrderBook], None]) -> None:
+        """Creates each connection's books; out receives every book handed out."""
+        self.books = [{t: OrderBook(venue, t) for t in ids} for _ in range(copies)]
+        self.fresh: list[dict[str, tuple[int, int]]] = [{} for _ in range(copies)]
+        self.lead: dict[str, int] = {}
+        self.first = [0] * copies  # books each connection handed out
+        self.out = out
+
+    def saw(self, conn: int, book: OrderBook, ts: int | None, raw: Any = None) -> None:
+        """Records that conn applied a frame to book (ts: the delta's ts_ms, None for a
+        snapshot; raw: the frame's bytes, for the relay) and hands the book out when conn
+        now holds the newest state."""
+        t = book.venue_market_id
+        mine = self.fresh[conn]
+        mine[t] = mark = next_mark(mine.get(t), ts)
+        at = self.lead.get(t)
+        if at == conn or at is None or not self.books[at][t].synced or mark > self.fresh[at].get(
+                t, (-1, 0)):
+            self.lead[t] = conn
+            self.first[conn] += 1
+            self.out(book)
+
+    def lost(self, conn: int) -> None:
+        """Moves each market conn led to the freshest other synced book, handing it out."""
+        self.fresh[conn].clear()
+        for t, at in list(self.lead.items()):
+            if at != conn:
+                continue
+            others = [i for i in range(len(self.books))
+                      if i != conn and self.books[i][t].synced]
+            if not others:
+                del self.lead[t]
+                continue
+            best = max(others, key=lambda i: self.fresh[i].get(t, (-1, 0)))
+            self.lead[t] = best
+            self.out(self.books[best][t])
+
+
+async def _drain(queue: asyncio.Queue, tasks: list[asyncio.Task]) -> AsyncIterator[Any]:
+    """Yields the queue's items until one is an exception, which it raises; cancels tasks
+    when the consumer stops."""
+    try:
+        while True:
+            item = await queue.get()
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 class KalshiClient:
     venue = Venue.KALSHI
 
@@ -540,6 +664,10 @@ class KalshiClient:
                 "Kalshi WebSocket requires KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH"
             )
         copies = max(1, self.settings.kalshi_ws_connections)
+        if self.settings.kalshi_ws_client == "relay":
+            return self._stream_relay(venue_market_ids)
+        if self.settings.kalshi_ws_client == "picows":
+            return self._stream_picows(venue_market_ids, copies)
         if copies > 1:
             return self._stream_redundant(venue_market_ids, copies)
         return self._stream_ws(venue_market_ids)
@@ -587,26 +715,10 @@ class KalshiClient:
         consumer's book goes unsynced only while every connection is down. Connection i
         first connects i * kalshi_ws_stagger_s after the first.
         """
-        books = [{t: OrderBook(self.venue, t) for t in venue_market_ids} for _ in range(copies)]
-        fresh: list[dict[str, tuple[int, int]]] = [{} for _ in range(copies)]
-        lead: dict[str, int] = {}
         queue: asyncio.Queue[Any] = asyncio.Queue()
+        follow = Follower(self.venue, venue_market_ids, copies, queue.put_nowait)
+        self.ws_first = follow.first
         stagger = self.settings.kalshi_ws_stagger_s
-
-        def lost(conn: int) -> None:
-            """Moves each market the dropped connection led to the freshest other synced
-            book, and yields it; a market with none is left unled."""
-            fresh[conn].clear()
-            for t, at in list(lead.items()):
-                if at != conn:
-                    continue
-                others = [i for i in range(copies) if i != conn and books[i][t].synced]
-                if not others:
-                    del lead[t]
-                    continue
-                best = max(others, key=lambda i: fresh[i].get(t, (-1, 0)))
-                lead[t] = best
-                queue.put_nowait(books[best][t])
 
         async def pump(conn: int) -> None:
             """Applies one connection's frames to its books and queues each market's book when
@@ -614,44 +726,252 @@ class KalshiClient:
             try:
                 if conn and stagger > 0:
                     await asyncio.sleep(conn * stagger)
-                mine = fresh[conn]
-                source = self._conn_ws(venue_market_ids, books=books[conn],
-                                       on_lost=lambda: lost(conn), conn=conn)
+                source = self._conn_ws(venue_market_ids, books=follow.books[conn],
+                                       on_lost=lambda: follow.lost(conn), conn=conn)
+                started = time.perf_counter()
                 async with contextlib.aclosing(source) as stream:
                     async for book, ts in stream:
-                        t = book.venue_market_id
-                        if ts is None:  # a snapshot: synced, but older than any stamped state
-                            mark = (-1, 0)
-                        else:
-                            old = mine.get(t)
-                            mark = (ts, old[1] + 1) if old is not None and old[0] == ts else (ts, 1)
-                        mine[t] = mark
-                        at = lead.get(t)
-                        if at == conn:
-                            self.ws_first[conn] += 1
-                            queue.put_nowait(book)
-                        elif at is None or not books[at][t].synced or mark > fresh[at].get(
-                                t, (-1, 0)):
-                            lead[t] = conn
-                            self.ws_first[conn] += 1
-                            queue.put_nowait(book)
+                        # A connection reading a buffered burst never waits on its socket, so
+                        # it lets the loop run every PUMP_SLICE_S: six of them draining at
+                        # once otherwise held the loop 10-34 ms (2026-12-25).
+                        if time.perf_counter() - started >= PUMP_SLICE_S:
+                            await asyncio.sleep(0)
+                            started = time.perf_counter()
+                        follow.saw(conn, book, ts)
             except Exception as exc:
                 queue.put_nowait(exc)
 
-        self.ws_first = [0] * copies
         tasks = [asyncio.create_task(pump(i)) for i in range(copies)]
-        try:
+        async for item in _drain(queue, tasks):
+            yield item
+
+    async def _stream_picows(
+        self, venue_market_ids: Sequence[str], copies: int
+    ) -> AsyncIterator[OrderBook]:
+        """The redundant book stream (as _stream_redundant) over picows connections.
+
+        picows parses frames in C and calls on_ws_frame for each one inside the socket's read
+        callback, so a frame is decoded and applied there with no task switch, future or
+        async generator step per message; only a book that moved forward reaches the queue.
+        One connection behaves as the plain stream. Each connection reconnects on its own with
+        backoff after a disconnect, a sequence gap, a subscription error or kalshi_ws_silence_s
+        without a frame; picows pings when idle and answers pings itself.
+        """
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        follow = Follower(self.venue, venue_market_ids, copies, queue.put_nowait)
+        self.ws_first = follow.first
+        tasks = self.picows_connections(venue_market_ids, follow)
+        async for item in _drain(queue, tasks):
+            yield item
+
+    async def _stream_relay(self, venue_market_ids: Sequence[str]) -> AsyncIterator[OrderBook]:
+        """Reads the books from the Kalshi relay (venues/kalshi/relay.py), falling back to one
+        direct connection while the relay is unreachable or silent.
+
+        Messages are decoded and applied in the socket's read callback; each changed book is
+        queued for the consumer. The relay pings every second: RELAY_SILENCE_S without a
+        message ends the connection. While the relay is down the direct connection's books
+        are yielded; once the relay has every market synced again, the direct connection is
+        stopped, its books invalidated and the relay's books yielded at once, so the consumer
+        never holds a book nothing updates.
+        """
+        from moneymaker.venues.kalshi.relay import Frames, apply_message, encode
+
+        ids = list(venue_market_ids)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        books = {t: OrderBook(self.venue, t) for t in ids}
+        direct_books = {t: OrderBook(self.venue, t) for t in ids}
+        direct: asyncio.Task | None = None
+        path = self.settings.kalshi_relay_socket
+
+        async def run_direct() -> None:
+            """Feeds the direct connection's books to the queue."""
+            try:
+                async for book, _ in self._conn_ws(ids, books=direct_books, conn=-1):
+                    queue.put_nowait(book)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                queue.put_nowait(exc)
+
+        def start_direct() -> None:
+            """Starts the direct connection if it is not running."""
+            nonlocal direct
+            if direct is None:
+                log.warning("kalshi.relay_fallback", path=path)
+                direct = asyncio.create_task(run_direct())
+
+        def stop_direct() -> None:
+            """Stops the direct connection and hands out the relay's books instead."""
+            nonlocal direct
+            if direct is None:
+                return
+            direct.cancel()
+            direct = None
+            for book in direct_books.values():
+                book.invalidate()
+            for book in books.values():
+                queue.put_nowait(book)
+            log.info("kalshi.relay_resumed", path=path)
+
+        class Reader(asyncio.Protocol):
+            """Applies the relay's messages to the books."""
+
+            def __init__(self) -> None:
+                """Starts with nothing read."""
+                self.frames = Frames()
+                self.seen = loop.time()
+                self.closed = loop.create_future()
+
+            def connection_made(self, transport: asyncio.BaseTransport) -> None:
+                """Subscribes to the markets."""
+                transport.write(encode(orjson.dumps({"subscribe": ids})))  # type: ignore[attr-defined]
+
+            def data_received(self, data: bytes) -> None:
+                """Applies each complete message."""
+                self.seen = loop.time()
+                for payload in self.frames.feed(data):
+                    book = apply_message(books, payload)
+                    if book is None:
+                        continue
+                    if direct is not None:
+                        # On the direct connection still: switch once the relay has every
+                        # market synced again.
+                        if all(b.synced for b in books.values()):
+                            stop_direct()
+                        continue
+                    queue.put_nowait(book)
+
+            def connection_lost(self, exc: Exception | None) -> None:
+                """Marks the connection closed."""
+                if not self.closed.done():
+                    self.closed.set_result(exc)
+
+        async def run_relay() -> None:
+            """Keeps the relay connection open, falling back to the direct one meanwhile."""
             while True:
-                item = await queue.get()
-                if isinstance(item, Exception):
-                    raise item
+                transport = None
+                try:
+                    transport, reader = await loop.create_unix_connection(Reader, path)
+                    while not reader.closed.done():
+                        await asyncio.sleep(RELAY_CHECK_S)
+                        if loop.time() - reader.seen > RELAY_SILENCE_S:
+                            log.warning("kalshi.relay_silent", path=path)
+                            transport.close()
+                            break
+                except (OSError, ConnectionError) as exc:
+                    log.warning("kalshi.relay_unreachable", path=path, error=repr(exc)[:200])
+                finally:
+                    if transport is not None:
+                        transport.close()
+                for book in books.values():
+                    book.invalidate()
+                start_direct()
+                await asyncio.sleep(RELAY_RETRY_S)
+
+        tasks = [asyncio.create_task(run_relay())]
+        try:
+            async for item in _drain(queue, tasks):
                 yield item
         finally:
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+            if direct is not None:
+                direct.cancel()
+
+    def picows_connections(self, venue_market_ids: Sequence[str],
+                           follow: Follower) -> list[asyncio.Task]:
+        """Starts one task per connection of follow, each keeping a picows connection
+        subscribed to the markets and handing every frame it applies to follow.saw."""
+        from picows import WSListener, WSMsgType, ws_connect
+
+        assert self.signer is not None
+        settings = self.settings
+        copies = len(follow.books)
+        ws_url = settings.kalshi_ws_url
+        ws_path = urlparse(ws_url).path
+        WS_ALLOWLIST.check("GET", ws_path)
+        subscribe = orjson.dumps({"id": 1, "cmd": "subscribe", "params": {
+            "channels": ["orderbook_delta"], "market_tickers": list(venue_market_ids)}})
+        loop = asyncio.get_running_loop()
+
+        class Listener(WSListener):  # type: ignore[misc]
+            """Applies one connection's frames to its books."""
+
+            def __init__(self, conn: int) -> None:
+                """Starts with no frames read."""
+                self.conn, self.books = conn, follow.books[conn]
+                self.last_seq: dict[int, int] = {}
+                self.seen = loop.time()
+                self.frames = 0
+                self.error: BaseException | None = None
+                self.parts: list[bytes] = []
+
+            def on_ws_frame(self, transport: Any, frame: Any) -> None:
+                """Decodes and applies a text frame; ends the connection on a feed problem."""
+                self.seen = loop.time()
+                kind = frame.msg_type
+                if kind == WSMsgType.TEXT or kind == WSMsgType.CONTINUATION:
+                    if not frame.fin or self.parts:
+                        self.parts.append(frame.get_payload_as_bytes())
+                        if not frame.fin:
+                            return
+                        data: Any = b"".join(self.parts)
+                        self.parts = []
+                    else:
+                        data = frame.get_payload_as_memoryview()
+                    try:
+                        got = read_frame(orjson.loads(data), self.books, self.last_seq)
+                    except Exception as exc:
+                        self.error = exc
+                        transport.disconnect()
+                        return
+                    self.frames += 1
+                    if got is not None:
+                        follow.saw(self.conn, got[0], got[1], data)
+                elif kind == WSMsgType.CLOSE:
+                    self.error = KalshiFeedLost(f"closed by Kalshi: {frame.get_close_code()}")
+                    transport.disconnect()
+
+        async def run(conn: int) -> None:
+            """Keeps one connection subscribed, reconnecting with backoff."""
+            attempt = 0
+            if conn and settings.kalshi_ws_stagger_s > 0:
+                await asyncio.sleep(conn * settings.kalshi_ws_stagger_s)
+            while True:
+                transport = listener = None
+                try:
+                    transport, listener = await ws_connect(
+                        lambda: Listener(conn), ws_url, ssl_context=ws_ssl_for(ws_url),
+                        extra_headers=self.signer.headers("GET", ws_path),
+                        enable_auto_ping=True,
+                        auto_ping_idle_timeout=settings.ws_ping_interval_s,
+                        auto_ping_reply_timeout=settings.ws_ping_interval_s,
+                        websocket_handshake_timeout=10)
+                    transport.send(WSMsgType.TEXT, subscribe)
+                    while not transport.is_disconnected:
+                        await asyncio.sleep(1.0)
+                        if listener.frames:
+                            attempt = 0
+                        if loop.time() - listener.seen > settings.kalshi_ws_silence_s:
+                            listener.error = KalshiFeedLost(
+                                f"no frame for {settings.kalshi_ws_silence_s:g} s")
+                            transport.disconnect()
+                    raise listener.error or KalshiFeedLost("disconnected")
+                except asyncio.CancelledError:
+                    if transport is not None:
+                        transport.disconnect()
+                    raise
+                except Exception as exc:
+                    delay = backoff_delay(attempt, cap=settings.reconnect_max_backoff_s)
+                    log.warning("kalshi.ws_reconnect", error=repr(exc)[:200],
+                                delay=round(delay, 2), conn=conn, client="picows")
+                    for book in follow.books[conn].values():
+                        book.invalidate()
+                    follow.lost(conn)
+                    attempt += 1
+                    await asyncio.sleep(delay)
+
+        return [asyncio.create_task(run(i)) for i in range(copies)]
 
     async def _conn_ws(
         self, venue_market_ids: Sequence[str], *, books: dict[str, OrderBook] | None = None,

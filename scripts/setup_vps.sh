@@ -16,8 +16,9 @@ SCRIPT_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MONITOR_ARGS="${MONITOR_ARGS:---scope crypto --match btc|bitcoin|eth|sol|xrp}"
 PACKAGES=(git curl ca-certificates openssh-client sqlite3 rsync)
 LIVE_SERVICE="moneymaker-live"
+RELAY_SERVICE="moneymaker-kalshi-relay"
 UNITS=(
-    "$SERVICE.service" "$LIVE_SERVICE.service"
+    "$SERVICE.service" "$LIVE_SERVICE.service" "$RELAY_SERVICE.service"
     moneymaker-backup.service moneymaker-backup.timer
     moneymaker-healthcheck.service moneymaker-healthcheck.timer
     moneymaker-probe.service moneymaker-probe.timer
@@ -25,7 +26,7 @@ UNITS=(
 )
 TIMERS=(moneymaker-backup.timer moneymaker-healthcheck.timer moneymaker-probe.timer
     moneymaker-daily.timer)
-ENABLED=("$SERVICE.service" "$LIVE_SERVICE.service" "${TIMERS[@]}")
+ENABLED=("$SERVICE.service" "$LIVE_SERVICE.service" "$RELAY_SERVICE.service" "${TIMERS[@]}")
 
 usage() {
     cat >&2 <<EOF
@@ -263,11 +264,14 @@ WantedBy=multi-user.target"
 # Restarts the service and timers when .env exists, otherwise prints the files to copy.
 start_if_ready() {
     if [ -f "$REPO/.env" ]; then
+        # The relay first, so the monitor and live trader find it (they read it only with
+        # KALSHI_WS_CLIENT=relay, and fall back to a direct connection while it is down).
+        systemctl restart "$RELAY_SERVICE"
         systemctl restart "$SERVICE"
         # The live process exits at once, and stays stopped, unless LIVE_PROCESS is on.
         systemctl restart "$LIVE_SERVICE"
         systemctl restart "${TIMERS[@]}"
-        say "started $SERVICE, $LIVE_SERVICE and the timers; check with: sudo $0 status"
+        say "started $RELAY_SERVICE, $SERVICE, $LIVE_SERVICE and the timers; check with: sudo $0 status"
     else
         say "not starting: $REPO/.env is missing. Copy these from your laptop, then run"
         say "'sudo $0 restart':"

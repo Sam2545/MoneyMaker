@@ -15,6 +15,7 @@ dependencies = [
     "orjson>=3.13.0",
     "uvloop>=0.24.0",
     "h2>=4.1",
+    "picows>=2.3",
 ]
 
 [project.scripts]

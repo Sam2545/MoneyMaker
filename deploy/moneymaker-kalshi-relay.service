@@ -1,0 +1,41 @@
+# Rendered by scripts/setup_vps.sh into /etc/systemd/system/moneymaker-kalshi-relay.service.
+# Reads Kalshi's book feed over KALSHI_RELAY_CONNECTIONS connections and hands each change
+# once to the monitor and live trader over data/kalshi-relay.sock (venues/kalshi/relay.py),
+# for those started with KALSHI_WS_CLIENT=relay. They fall back to one direct connection
+# while it is down, so stopping it never stops trading.
+[Unit]
+Description=MoneyMaker Kalshi book relay (several Kalshi connections, one feed)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@REPO@
+Environment="PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="UV_CACHE_DIR=@HOME@/.cache/uv"
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@HOME@/.local/bin/uv run --no-sync moneymaker kalshi-relay
+Restart=always
+RestartSec=2
+# On the system CPUs, beside the monitor, so its work never lands on the live trader's
+# core; its priority matches the live trader's, since live reads its books.
+CPUAffinity=0 2
+Nice=-5
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=moneymaker-kalshi-relay
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@REPO@/data @HOME@/.cache/uv
+
+[Install]
+WantedBy=multi-user.target
