@@ -260,6 +260,25 @@ as new as each one arrived, median / p99: 1 socket 112-117 / 238-259 ms, 2 socke
 208-220, 4 sockets 78-85 / 186-202, 6 sockets 74-80 / 177-194, 8 sockets 76 / 188 (measured from
 the mini, so only the differences carry over). Hence 6; the duplicates cost little to drop.
 
+Kalshi's book feed can come from a relay, `moneymaker kalshi-relay` (unit
+`moneymaker-kalshi-relay`, on the system CPUs). It reads Kalshi over `KALSHI_RELAY_CONNECTIONS`
+(default 6) connections with picows, follows per market whichever connection is freshest, and
+hands each change once to the monitor and live trader over a Unix socket
+(`KALSHI_RELAY_SOCKET`, `data/kalshi-relay.sock`); `KALSHI_WS_CLIENT=relay` reads it. A change
+goes as Kalshi's own delta when the reader's book can take it, otherwise as the whole book
+(13 of 56k messages in a 30 s check). A new market set starts beside the old one and is served
+once one connection has every market, so a rollover never leaves a kept market without a book.
+While the relay is down or silent for 3 s, a reader falls back to one direct connection and
+switches back once the relay has all its markets again; stopping the relay never stops trading.
+Why a separate process: in the trading process 6 connections stalled the loop 10-34 ms, 15
+times in 2 minutes, because the websocket library spends about 35 µs on each message, 6 times
+over. In a server benchmark (2-minute runs, alternated) a reader on one direct connection used
+8.6-8.7% of a core with loop delays up to 9-10 ms; a relay reader used 3.4-4.0% with none over
+5.2 ms, and a hand-over took a median 41 µs. Over 6 connections the share of moments with the
+freshest connection more than 150 ms behind falls from 1.22% on one connection to 0.59% (a
+4.8M-message recording, averaged over connection choices). The default, `websockets`, reads one
+direct connection (`KALSHI_WS_CONNECTIONS` more in-process, not recommended).
+
 To compare two entry ages on the same signals, set `PAPER_SHADOW_MIN_SIGNAL_AGE_S` (0, off, by
 default). A second paper trader then gets every edge right after the first and enters at that
 age instead, with its own simulated cash, budgets and caps, journal (`paper_trades_shadow`) and
